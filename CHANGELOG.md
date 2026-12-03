@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.0](https://github.com/BeamFoundry/rays/compare/v0.5.0-rc4...v0.5.0) (2026-12-03)
+
+
+### Miscellaneous Chores
+
+* **docs:** have hugo regenerate the documentation only on release tags ([#37](https://github.com/BeamFoundry/rays/issues/37)) ([366d70f](https://github.com/BeamFoundry/rays/commit/366d70f9e40fcc922634102180e522663c64f105))
+
 ## [0.5.0-rc4](https://github.com/BeamFoundry/rays/compare/v0.5.0-rc3...v0.5.0-rc4) (2026-11-29)
 
 
