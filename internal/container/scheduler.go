@@ -6,6 +6,7 @@ import (
 
 	"github.com/BeamFoundry/rays/internal/boot"
 	"github.com/BeamFoundry/rays/internal/services"
+	"github.com/BeamFoundry/rays/internal/utils"
 	. "github.com/BeamFoundry/rays/pkg/core"
 	. "github.com/BeamFoundry/rays/pkg/lang"
 )
@@ -30,9 +31,17 @@ type pendingScheduledTask struct {
 	spec       scheduledSpec
 }
 
-func (this *Container) registerScheduledTasks() Error {
+type pendingLaunchTask struct {
+	beamType   reflect.Type
+	task       func() Error
+	methodName string
+}
+
+func (this *Container) registerSchedulerTasks() Error {
 	singleton := BeamScope{}.New().SINGLETON
-	var tasks []pendingScheduledTask
+	errType := reflect.TypeFor[error]()
+	var launchTasks []pendingLaunchTask
+	var scheduledTasks []pendingScheduledTask
 
 	for _, beam := range this.GetAllBeams() {
 		t := beam.Type()
@@ -43,19 +52,59 @@ func (this *Container) registerScheduledTasks() Error {
 		}
 
 		for mt := range t.Methods() {
-			if mt.Type.NumIn() != 2 || mt.Type.NumOut() != 0 {
+			if mt.Type.NumIn() != 2 {
 				continue
 			}
 			aType, aValue := this.GetMethodAnnotedType(&mt)
 			if !aValue.IsValid() {
 				continue
 			}
-			field := FindFieldWithAnnotation[Scheduled](aType)
-			if field == nil {
+
+			scheduledField := FindFieldWithAnnotation[Scheduled](aType)
+			launchField := FindFieldWithAnnotation[LaunchTask](aType)
+			if scheduledField == nil && launchField == nil {
+				continue
+			}
+			if scheduledField != nil && launchField != nil {
+				return NewError("InitializationError", "Method cannot declare both Scheduled and LaunchTask annotations", "beam", beam.Type(), "method", mt.Name)
+			}
+
+			if launchField != nil {
+				if mt.Type.NumOut() > 1 || (mt.Type.NumOut() == 1 && !mt.Type.Out(0).Implements(errType)) {
+					return NewError("InitializationError", "LaunchTask method must return nothing, error, or Error", "beam", beam.Type(), "method", mt.Name)
+				}
+				if strings.TrimSpace(string(launchField.Tag)) != "" {
+					return NewError("InitializationError", "LaunchTask annotation does not support struct tags", "beam", beam.Type(), "method", mt.Name, "tag", string(launchField.Tag))
+				}
+
+				instance := this.GetBeamDefaultInstance(beam).Get()
+				if err := this.InjectMethodAnnotedValue(aValue, instance); err != nil {
+					return err
+				}
+
+				methodVal := reflect.ValueOf(instance).Method(mt.Index)
+				args := []reflect.Value{aValue}
+				beamType := beam.Type()
+				methodName := mt.Name
+				launchTasks = append(launchTasks, pendingLaunchTask{
+					beamType:   beamType,
+					methodName: methodName,
+					task: func() Error {
+						err := extractLaunchTaskError(methodVal.Call(args))
+						if err != nil {
+							err.LogError("beam", beamType, "method", methodName)
+						}
+						return err
+					},
+				})
 				continue
 			}
 
-			spec, err := parseScheduledTag(field.Tag)
+			if mt.Type.NumOut() != 0 {
+				continue
+			}
+
+			spec, err := parseScheduledTag(scheduledField.Tag)
 			if err != nil {
 				return err
 			}
@@ -67,7 +116,7 @@ func (this *Container) registerScheduledTasks() Error {
 
 			methodVal := reflect.ValueOf(instance).Method(mt.Index)
 			args := []reflect.Value{aValue}
-			tasks = append(tasks, pendingScheduledTask{
+			scheduledTasks = append(scheduledTasks, pendingScheduledTask{
 				beamType:   beam.Type(),
 				methodName: mt.Name,
 				spec:       spec,
@@ -79,30 +128,53 @@ func (this *Container) registerScheduledTasks() Error {
 	}
 
 	sched := this.Scheduler()
-	for _, entry := range tasks {
-		var err Error
-		if entry.spec.scheduled {
-			services.Get().Logger.Debug("Registering scheduled task", "beam", entry.beamType, "method", entry.methodName, "type", entry.spec.scheduleType.String(), "param", entry.spec.param, "initialDelay", entry.spec.initialDelay)
-			if entry.spec.initialDelay != "" {
-				err = sched.ScheduleTaskWithInitialDelay(entry.task, entry.spec.scheduleType, entry.spec.param, entry.spec.initialDelay)
-			} else {
-				err = sched.ScheduleTask(entry.task, entry.spec.scheduleType, entry.spec.param)
-			}
-		} else {
-			services.Get().Logger.Debug("Registering launch task", "beam", entry.beamType, "method", entry.methodName, "initialDelay", entry.spec.initialDelay)
-			if entry.spec.initialDelay != "" {
-				err = sched.LaunchTaskWithInitialDelay(entry.task, entry.spec.initialDelay)
-			} else {
-				err = sched.LaunchTask(entry.task)
+	if this.launchTasksEnabled() {
+		for _, entry := range launchTasks {
+			services.Get().Logger.Debug("Registering boot LaunchTask", "beam", entry.beamType, "method", entry.methodName)
+			if err := sched.ScheduleBootTask(entry.task); err != nil {
+				sched.Stop()
+				return err
 			}
 		}
-		if err != nil {
-			sched.Stop()
-			return err
+	}
+
+	if this.schedulerEnabled() {
+		for _, entry := range scheduledTasks {
+			var err Error
+			if entry.spec.scheduled {
+				services.Get().Logger.Debug("Registering scheduled task", "beam", entry.beamType, "method", entry.methodName, "type", entry.spec.scheduleType.String(), "param", entry.spec.param, "initialDelay", entry.spec.initialDelay)
+				if entry.spec.initialDelay != "" {
+					err = sched.ScheduleTaskWithInitialDelay(entry.task, entry.spec.scheduleType, entry.spec.param, entry.spec.initialDelay)
+				} else {
+					err = sched.ScheduleTask(entry.task, entry.spec.scheduleType, entry.spec.param)
+				}
+			} else {
+				services.Get().Logger.Debug("Registering launch task", "beam", entry.beamType, "method", entry.methodName, "initialDelay", entry.spec.initialDelay)
+				if entry.spec.initialDelay != "" {
+					err = sched.LaunchTaskWithInitialDelay(entry.task, entry.spec.initialDelay)
+				} else {
+					err = sched.LaunchTask(entry.task)
+				}
+			}
+			if err != nil {
+				sched.Stop()
+				return err
+			}
 		}
 	}
 
 	return nil
+}
+
+func extractLaunchTaskError(ret []reflect.Value) Error {
+	if len(ret) == 0 || utils.IsNil(ret[0].Interface()) {
+		return nil
+	}
+	raw := ret[0].Interface()
+	if err, ok := raw.(Error); ok {
+		return err
+	}
+	return NewErrorFrom(raw.(error))
 }
 
 func parseScheduledTag(tag reflect.StructTag) (scheduledSpec, Error) {

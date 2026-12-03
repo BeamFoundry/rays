@@ -351,14 +351,38 @@ func (this *Container) Initialize() Error {
 	}
 
 	services.Get().Logger.Info("All beam initialized")
-	// Look for Scheduled tasks.
-	if err := this.registerScheduledTasks(); err != nil {
+	// Look for LaunchTask and Scheduled tasks.
+	if err := this.registerSchedulerTasks(); err != nil {
 		return err
+	}
+
+	if this.launchTasksEnabled() {
+		ctx, stopSignals := notifySignalContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		bootErr := this.Scheduler().RunBootTasks(ctx.Done())
+		stopSignals()
+		if bootErr != nil {
+			services.Get().Logger.Error("LaunchTask failed, aborting Initialize()", "error", bootErr)
+			//nolint:errcheck // Teardown errors are already logged inside cleanup
+			_ = this.cleanup()
+			return bootErr
+		}
 	}
 
 	// Set Initialized
 	this.initialized.Store(1)
 	return nil
+}
+
+func (this *Container) schedulerEnabled() bool {
+	return this.SchedulerProperties().Enabled()
+}
+
+func (this *Container) launchTasksEnabled() bool {
+	return this.SchedulerProperties().Launch().Enabled()
+}
+
+func (this *Container) exitAfterLaunchTasks() bool {
+	return this.SchedulerProperties().Launch().ExitAfter()
 }
 
 func (this *Container) filterConditionalBeams() {
@@ -444,9 +468,11 @@ func (this *Container) Reset() {
 	this.scanfor = reflect.TypeFor[Stereotype]()
 }
 
-// Run starts all [BeamRunner] Beams and the task scheduler, blocking until all runners exit,
+// Run starts the task scheduler (when enabled) and all [BeamRunner] Beams, blocking until all runners exit,
 // an OS termination signal (SIGINT/SIGTERM) arrives, or [Container.Shutdown] is invoked.
-// Run aborts without starting runners if the container is not initialized, has already been
+// When "rays.scheduler.launch.exitAfter" is true, Run skips starting the scheduler and [BeamRunner]s,
+// executes container teardown, and returns immediately.
+// Run aborts without starting tasks or runners if the container is not initialized, has already been
 // started or shut down (until [Container.Reset] is called), or if the scheduler is already stopped.
 func (this *Container) Run() {
 	if !this.isInitialized() {
@@ -463,15 +489,20 @@ func (this *Container) Run() {
 		services.Get().Logger.Error("Container is already running or shut down, aborting Run()")
 		return
 	}
-	// Start the scheduler synchronously before launching BeamRunners so recurring
-	// Schedule*Task calls are rejected and dynamic LaunchTask calls execute immediately.
-	// Checked before claiming cleanupDone so a stopped scheduler leaves Shutdown() unblocked.
 	sched := this.Scheduler()
-	hasTasks := sched.HasTasks()
-	if !sched.StartAsync() {
-		this.runLock.Unlock()
-		services.Get().Logger.Error("Scheduler is already stopped, aborting Run()")
-		return
+	exitAfter := this.exitAfterLaunchTasks()
+	schedEnabled := this.schedulerEnabled()
+	hasTasks := false
+	if !exitAfter && schedEnabled {
+		// Start the scheduler synchronously before launching BeamRunners so recurring
+		// Schedule*Task calls are rejected and dynamic LaunchTask calls execute immediately.
+		// Checked before claiming cleanupDone so a stopped scheduler leaves Shutdown() unblocked.
+		hasTasks = sched.HasTasks()
+		if !sched.StartAsync() {
+			this.runLock.Unlock()
+			services.Get().Logger.Error("Scheduler is already stopped, aborting Run()")
+			return
+		}
 	}
 	this.shutdownCh = shutdownCh
 	this.cleanupDone = cleanupDone
@@ -481,21 +512,28 @@ func (this *Container) Run() {
 	this.runLocal.Set(true)
 	defer this.runLocal.Remove()
 
+	if exitAfter {
+		err := this.cleanup()
+		this.runLock.Lock()
+		this.shutdownErr = err
+		this.shutdownCh = nil
+		this.runLock.Unlock()
+		close(cleanupDone)
+		return
+	}
+
 	ctx, stopSignals := notifySignalContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
 
 	var wg sync.WaitGroup
 	runner := reflect.TypeFor[BeamRunner]()
 
-runLoop:
 	for _, beam := range this.FindBeams(runner) {
 		instance := this.GetBeamDefaultInstance(beam)
 		if run, ok := instance.Get().(BeamRunner); ok {
 			run.Run(&wg)
-			select {
-			case <-shutdownCh:
-				break runLoop
-			default:
+			if isClosed(shutdownCh) {
+				break
 			}
 		}
 	}
@@ -532,6 +570,15 @@ runLoop:
 	this.shutdownCh = nil
 	this.runLock.Unlock()
 	close(cleanupDone)
+}
+
+func isClosed(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
 }
 
 // Shutdown triggers and waits for container teardown (stopping the scheduler and invoking

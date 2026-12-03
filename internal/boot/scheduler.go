@@ -1,6 +1,8 @@
 package boot
 
 import (
+	"errors"
+
 	"github.com/BeamFoundry/rays/internal/boot/scheduler"
 	. "github.com/BeamFoundry/rays/pkg/core"
 	. "github.com/BeamFoundry/rays/pkg/lang"
@@ -20,17 +22,48 @@ type ScheduleTypeEnum struct {
 	FIXED_DELAY ScheduleType
 }
 
+// LaunchTaskProperties holds configuration properties under the "rays.scheduler.launch" namespace.
+type LaunchTaskProperties struct {
+	enabled   bool
+	exitAfter bool
+}
+
+// Enabled reports whether [LaunchTask] boot tasks are enabled.
+func (this *LaunchTaskProperties) Enabled() bool {
+	return this.enabled
+}
+
+// ExitAfter reports whether [Container.Run] should return immediately after [LaunchTask] execution
+// without starting scheduled tasks or [BeamRunner]s.
+func (this *LaunchTaskProperties) ExitAfter() bool {
+	return this.exitAfter
+}
+
 // SchedulerProperties holds configuration properties under the "rays.scheduler" namespace.
 type SchedulerProperties struct {
 	ConfigurationProperties `Name:"rays.scheduler"`
 	// Maximum number of tasks that can run concurrently in the scheduler pool.
 	// Defaults to scheduler.DefaultPoolSize.
-	pool int `validate:"gte=1"`
+	pool    int `validate:"gte=1"`
+	launch  LaunchTaskProperties
+	enabled bool
 }
+
+var _, _ = any(&SchedulerProperties{}).(Stereotype)
 
 // Pool returns the configured maximum concurrent task pool size.
 func (this *SchedulerProperties) Pool() int {
 	return this.pool
+}
+
+// Enabled reports whether [Scheduled] tasks are enabled.
+func (this *SchedulerProperties) Enabled() bool {
+	return this.enabled
+}
+
+// Launch returns the [LaunchTask] configuration properties.
+func (this *SchedulerProperties) Launch() *LaunchTaskProperties {
+	return &this.launch
 }
 
 // TaskScheduler proxies [scheduler.Scheduler] using the [ScheduleType] enum and Rays [Error].
@@ -53,9 +86,39 @@ func (this *TaskScheduler) HasTasks() bool {
 	return this.scheduler.HasTasks()
 }
 
+// IsStopped reports whether [TaskScheduler.Stop] has been called.
+func (this *TaskScheduler) IsStopped() bool {
+	return this.scheduler.IsStopped()
+}
+
 // InWorker reports whether the calling goroutine is currently executing a task in this scheduler.
 func (this *TaskScheduler) InWorker() bool {
 	return this.scheduler.InWorker()
+}
+
+// ScheduleBootTask registers a one-shot boot task to be executed by [TaskScheduler.RunBootTasks]
+// inside the scheduler's fixed worker pool before [TaskScheduler.Start] or [TaskScheduler.StartAsync].
+func (this *TaskScheduler) ScheduleBootTask(task func() Error) Error {
+	if task == nil {
+		return NewErrorFrom(this.scheduler.ScheduleBootTask(nil))
+	}
+	return NewErrorFrom(this.scheduler.ScheduleBootTask(func() error {
+		return task()
+	}))
+}
+
+// RunBootTasks executes all registered boot tasks concurrently within the scheduler's fixed worker pool
+// and blocks until all started boot tasks complete or cancelCh is closed.
+func (this *TaskScheduler) RunBootTasks(cancelCh <-chan struct{}) Error {
+	err := this.scheduler.RunBootTasks(cancelCh)
+	if err == nil {
+		return nil
+	}
+	var raysErr Error
+	if errors.As(err, &raysErr) {
+		return raysErr
+	}
+	return NewErrorFrom(err)
 }
 
 // StartAsync transitions the scheduler to the started state and launches all queued tasks without blocking.

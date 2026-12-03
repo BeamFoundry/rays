@@ -1,0 +1,717 @@
+package container_test
+
+import (
+	"context"
+	"errors"
+	"os"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/BeamFoundry/rays/internal/container"
+	. "github.com/BeamFoundry/rays/pkg/core"
+	. "github.com/BeamFoundry/rays/pkg/lang"
+	. "github.com/BeamFoundry/rays/pkg/testing"
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+)
+
+type launchDep struct {
+	Component
+	IgnoreScanning
+	label string
+}
+
+type launchService struct {
+	Service
+	IgnoreScanning
+	injected      atomic.Value
+	voidRan       atomic.Bool
+	errNilRan     atomic.Bool
+	raysNilRan    atomic.Bool
+	typedNilRan   atomic.Bool
+	ptrStructRan  atomic.Bool
+	scheduledRan  atomic.Bool
+	postDoneAt    atomic.Int64
+	firstBootAt   atomic.Int64
+	allBootDoneAt atomic.Int64
+	schedStartAt  atomic.Int64
+	activeBoot    atomic.Int32
+	maxConcurrent atomic.Int32
+}
+
+func (this *launchService) PostConstruct() Error {
+	this.postDoneAt.Store(time.Now().UnixNano())
+	return nil
+}
+
+func (this *launchService) trackConcurrency() {
+	this.firstBootAt.CompareAndSwap(0, time.Now().UnixNano())
+	cur := this.activeBoot.Add(1)
+	for {
+		prev := this.maxConcurrent.Load()
+		if cur <= prev || this.maxConcurrent.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	time.Sleep(25 * time.Millisecond)
+	this.allBootDoneAt.Store(time.Now().UnixNano())
+	this.activeBoot.Add(-1)
+}
+
+func (this *launchService) VoidBoot(
+	args struct {
+		LaunchTask
+		dep *launchDep `@:"Inject"`
+	},
+) {
+	this.trackConcurrency()
+	this.injected.Store(args.dep.label)
+	this.voidRan.Store(true)
+}
+
+func (this *launchService) ErrNilBoot(
+	_ struct {
+		LaunchTask
+	},
+) error {
+	this.trackConcurrency()
+	this.errNilRan.Store(true)
+	return nil
+}
+
+func (this *launchService) RaysErrNilBoot(
+	_ struct {
+		LaunchTask
+	},
+) Error {
+	this.trackConcurrency()
+	this.raysNilRan.Store(true)
+	return nil
+}
+
+func (this *launchService) TypedNilBoot(
+	_ struct {
+		LaunchTask
+	},
+) *DefaultError {
+	this.trackConcurrency()
+	this.typedNilRan.Store(true)
+	return nil
+}
+
+func (this *launchService) PtrStructBoot(
+	_ *struct {
+		LaunchTask
+	},
+) {
+	this.trackConcurrency()
+	this.ptrStructRan.Store(true)
+}
+
+func (this *launchService) ScheduledAfterBoot(
+	_ struct {
+		Scheduled
+	},
+) {
+	this.schedStartAt.Store(time.Now().UnixNano())
+	this.scheduledRan.Store(true)
+}
+
+type launchOrderRunner struct {
+	Component
+	IgnoreScanning
+	startedAt atomic.Int64
+	ran       atomic.Bool
+}
+
+func (this *launchOrderRunner) Run(wg *sync.WaitGroup) {
+	this.startedAt.Store(time.Now().UnixNano())
+	this.ran.Store(true)
+	wg.Go(func() {})
+}
+
+type launchOnlyBeam struct {
+	Service
+	IgnoreScanning
+	ran       atomic.Bool
+	schedRan  atomic.Bool
+	destroyed atomic.Bool
+	shutDown  atomic.Bool
+}
+
+func (this *launchOnlyBeam) Boot(
+	_ struct {
+		LaunchTask
+	},
+) {
+	this.ran.Store(true)
+}
+
+func (this *launchOnlyBeam) Periodic(
+	_ struct {
+		Scheduled
+	},
+) {
+	this.schedRan.Store(true)
+}
+
+func (this *launchOnlyBeam) PreDestroy() Error {
+	this.destroyed.Store(true)
+	return nil
+}
+
+func (this *launchOnlyBeam) Shutdown() Error {
+	this.shutDown.Store(true)
+	return nil
+}
+
+type launchOnlyNoSchedBeam struct {
+	Service
+	IgnoreScanning
+	ran       atomic.Bool
+	destroyed atomic.Bool
+	shutDown  atomic.Bool
+}
+
+func (this *launchOnlyNoSchedBeam) Boot(
+	_ struct {
+		LaunchTask
+	},
+) {
+	this.ran.Store(true)
+}
+
+func (this *launchOnlyNoSchedBeam) PreDestroy() Error {
+	this.destroyed.Store(true)
+	return nil
+}
+
+func (this *launchOnlyNoSchedBeam) Shutdown() Error {
+	this.shutDown.Store(true)
+	return nil
+}
+
+type launchPrototypeBeam struct {
+	Component
+	Prototype
+	IgnoreScanning
+	ran atomic.Bool
+}
+
+func (this *launchPrototypeBeam) Boot(
+	_ struct {
+		LaunchTask
+	},
+) {
+	this.ran.Store(true)
+}
+
+type launchNonStereotypeBeam struct {
+	ran atomic.Bool
+}
+
+func (this *launchNonStereotypeBeam) Boot(
+	_ struct {
+		LaunchTask
+	},
+) {
+	this.ran.Store(true)
+}
+
+type launchChildConfig struct {
+	Configuration
+	IgnoreScanning
+}
+
+func (this *launchChildConfig) ProvideChild() *launchOnlyNoSchedBeam {
+	return &launchOnlyNoSchedBeam{}
+}
+
+type taggedLaunchBeam struct {
+	Service
+	IgnoreScanning
+}
+
+func (this *taggedLaunchBeam) BadBoot(
+	_ struct {
+		LaunchTask `initialDelay:"10ms"`
+	},
+) {
+}
+
+type bothAnnotationsBeam struct {
+	Service
+	IgnoreScanning
+}
+
+func (this *bothAnnotationsBeam) BadBoot(
+	_ struct {
+		Scheduled
+		LaunchTask
+	},
+) {
+}
+
+type invalidReturnLaunchBeam struct {
+	Service
+	IgnoreScanning
+}
+
+func (this *invalidReturnLaunchBeam) BadBoot(
+	_ struct {
+		LaunchTask
+	},
+) int {
+	return 1
+}
+
+type multiReturnLaunchBeam struct {
+	Service
+	IgnoreScanning
+}
+
+func (this *multiReturnLaunchBeam) BadBoot(
+	_ struct {
+		LaunchTask
+	},
+) (int, error) {
+	return 0, nil
+}
+
+type invalidInjectLaunchBeam struct {
+	Service
+	IgnoreScanning
+}
+
+func (this *invalidInjectLaunchBeam) BadBoot(
+	_ struct {
+		LaunchTask
+		missing *missingDep `@:"Inject"`
+	},
+) {
+}
+
+type stopSchedulerInPostConstructBeam struct {
+	Service
+	IgnoreScanning
+}
+
+func (this *stopSchedulerInPostConstructBeam) PostConstruct() Error {
+	container.GetContainer().Scheduler().Stop()
+	return nil
+}
+
+func (this *stopSchedulerInPostConstructBeam) Boot(
+	_ struct {
+		LaunchTask
+	},
+) {
+}
+
+type failingRaysErrLaunchBeam struct {
+	Service
+	IgnoreScanning
+	destroyed atomic.Bool
+	shutDown  atomic.Bool
+	schedRan  atomic.Bool
+}
+
+func (this *failingRaysErrLaunchBeam) FailBoot(
+	_ struct {
+		LaunchTask
+	},
+) Error {
+	return NewError("MigrationError", "schema migration failed")
+}
+
+func (this *failingRaysErrLaunchBeam) ShouldNotRunScheduled(
+	_ struct {
+		Scheduled
+	},
+) {
+	this.schedRan.Store(true)
+}
+
+func (this *failingRaysErrLaunchBeam) PreDestroy() Error {
+	this.destroyed.Store(true)
+	return nil
+}
+
+func (this *failingRaysErrLaunchBeam) Shutdown() Error {
+	this.shutDown.Store(true)
+	return nil
+}
+
+type failingStdErrLaunchBeam struct {
+	Service
+	IgnoreScanning
+	destroyed atomic.Bool
+}
+
+func (this *failingStdErrLaunchBeam) FailBoot(
+	_ struct {
+		LaunchTask
+	},
+) error {
+	return errors.New("std migration failure")
+}
+
+func (this *failingStdErrLaunchBeam) PreDestroy() Error {
+	this.destroyed.Store(true)
+	return nil
+}
+
+type panickingLaunchBeam struct {
+	Service
+	IgnoreScanning
+	destroyed atomic.Bool
+}
+
+func (this *panickingLaunchBeam) PanicBoot(
+	_ struct {
+		LaunchTask
+	},
+) {
+	panic("migration boom")
+}
+
+func (this *panickingLaunchBeam) PreDestroy() Error {
+	this.destroyed.Store(true)
+	return nil
+}
+
+type blockingLaunchBeam struct {
+	Service
+	IgnoreScanning
+	started      chan struct{}
+	release      chan struct{}
+	startedOnce  sync.Once
+	startedCount atomic.Int32
+	destroyed    atomic.Bool
+	shutDown     atomic.Bool
+}
+
+func (this *blockingLaunchBeam) runBlocked() {
+	this.startedCount.Add(1)
+	this.startedOnce.Do(func() {
+		close(this.started)
+	})
+	<-this.release
+}
+
+func (this *blockingLaunchBeam) FirstBoot(
+	_ struct {
+		LaunchTask
+	},
+) {
+	this.runBlocked()
+}
+
+func (this *blockingLaunchBeam) SecondBoot(
+	_ struct {
+		LaunchTask
+	},
+) {
+	this.runBlocked()
+}
+
+func (this *blockingLaunchBeam) PreDestroy() Error {
+	this.destroyed.Store(true)
+	return nil
+}
+
+func (this *blockingLaunchBeam) Shutdown() Error {
+	this.shutDown.Store(true)
+	return nil
+}
+
+var _ = Describe("Container LaunchTask", func() {
+	It("runs all LaunchTask methods within the scheduler pool during Initialize before Scheduled tasks and BeamRunners", func() {
+		Expect(GetContainer().LoadConfigAt(map[string]any{"pool": 2}, "rays.scheduler")).NotTo(HaveOccurred())
+
+		dep := &launchDep{label: "launch-injected"}
+		svc := &launchService{}
+		runner := &launchOrderRunner{}
+		proto := &launchPrototypeBeam{}
+		plain := &launchNonStereotypeBeam{}
+		childCfg := &launchChildConfig{}
+
+		_, err := GetContainer().AddBeamFor(dep)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = GetContainer().AddBeamFor(svc)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = GetContainer().AddBeamFor(runner)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = GetContainer().AddBeamFor(proto)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = GetContainer().AddBeamFor(plain)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = GetContainer().AddBeamFor(childCfg)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+
+		// All LaunchTasks have already completed at the end of Initialize(), after PostConstruct.
+		Expect(svc.voidRan.Load()).To(BeTrue())
+		Expect(svc.errNilRan.Load()).To(BeTrue())
+		Expect(svc.raysNilRan.Load()).To(BeTrue())
+		Expect(svc.typedNilRan.Load()).To(BeTrue())
+		Expect(svc.ptrStructRan.Load()).To(BeTrue())
+		Expect(svc.injected.Load()).To(Equal("launch-injected"))
+		Expect(svc.maxConcurrent.Load()).To(BeNumerically("<=", int32(2)))
+		Expect(svc.maxConcurrent.Load()).To(Equal(int32(2)))
+		Expect(svc.firstBootAt.Load()).To(BeNumerically(">=", svc.postDoneAt.Load()))
+
+		// Scheduled tasks and BeamRunners must NOT have started during Initialize().
+		Expect(svc.scheduledRan.Load()).To(BeFalse())
+		Expect(runner.ran.Load()).To(BeFalse())
+
+		// Prototype, non-stereotype, and child beams must be skipped.
+		Expect(proto.ran.Load()).To(BeFalse())
+		Expect(plain.ran.Load()).To(BeFalse())
+
+		runDone := make(chan struct{})
+		go func() {
+			GetContainer().Run()
+			close(runDone)
+		}()
+
+		Eventually(svc.scheduledRan.Load, 2*time.Second, 5*time.Millisecond).Should(BeTrue())
+		Eventually(runner.ran.Load, 2*time.Second, 5*time.Millisecond).Should(BeTrue())
+
+		Expect(svc.schedStartAt.Load()).To(BeNumerically(">=", svc.allBootDoneAt.Load()))
+		Expect(runner.startedAt.Load()).To(BeNumerically(">=", svc.allBootDoneAt.Load()))
+
+		Expect(GetContainer().Shutdown()).NotTo(HaveOccurred())
+		Eventually(runDone, time.Second).Should(BeClosed())
+	})
+
+	It("exits Run cleanly when only LaunchTasks exist and there are no Scheduled tasks or BeamRunners", func() {
+		beam := &launchOnlyNoSchedBeam{}
+		_, err := GetContainer().AddBeamFor(beam)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+		Expect(beam.ran.Load()).To(BeTrue())
+
+		GetContainer().Run()
+		Expect(beam.destroyed.Load()).To(BeTrue())
+		Expect(beam.shutDown.Load()).To(BeTrue())
+	})
+
+	It("supports Kubernetes Job mode (rays.scheduler.launch.exitAfter=true): runs LaunchTasks in Initialize and returns immediately from Run with teardown", func() {
+		Expect(GetContainer().LoadConfigAt(map[string]any{
+			"enabled": true,
+			"launch": map[string]any{
+				"enabled":   true,
+				"exitAfter": true,
+			},
+		}, "rays.scheduler")).NotTo(HaveOccurred())
+
+		beam := &launchOnlyBeam{}
+		runner := &launchOrderRunner{}
+		_, err := GetContainer().AddBeamFor(beam)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = GetContainer().AddBeamFor(runner)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+		Expect(beam.ran.Load()).To(BeTrue())
+
+		GetContainer().Run()
+		Expect(beam.schedRan.Load()).To(BeFalse())
+		Expect(runner.ran.Load()).To(BeFalse())
+		Expect(beam.destroyed.Load()).To(BeTrue())
+		Expect(beam.shutDown.Load()).To(BeTrue())
+	})
+
+	It("supports Kubernetes StatefulSet non-leader mode (launch.enabled=false, scheduler.enabled=false): skips LaunchTasks and Scheduled tasks while running BeamRunners", func() {
+		Expect(GetContainer().LoadConfigAt(map[string]any{
+			"enabled": false,
+			"launch": map[string]any{
+				"enabled":   false,
+				"exitAfter": false,
+			},
+		}, "rays.scheduler")).NotTo(HaveOccurred())
+
+		beam := &launchOnlyBeam{}
+		runner := &launchOrderRunner{}
+		_, err := GetContainer().AddBeamFor(beam)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = GetContainer().AddBeamFor(runner)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+		Expect(beam.ran.Load()).To(BeFalse())
+
+		GetContainer().Run()
+		Expect(beam.ran.Load()).To(BeFalse())
+		Expect(beam.schedRan.Load()).To(BeFalse())
+		Expect(runner.ran.Load()).To(BeTrue())
+		Expect(beam.destroyed.Load()).To(BeTrue())
+		Expect(beam.shutDown.Load()).To(BeTrue())
+	})
+
+	It("supports Kubernetes StatefulSet leader mode (launch.enabled=false, scheduler.enabled=true): skips LaunchTasks while running Scheduled tasks and BeamRunners", func() {
+		Expect(GetContainer().LoadConfigAt(map[string]any{
+			"enabled": true,
+			"launch": map[string]any{
+				"enabled":   false,
+				"exitAfter": false,
+			},
+		}, "rays.scheduler")).NotTo(HaveOccurred())
+
+		beam := &launchOnlyBeam{}
+		runner := &launchOrderRunner{}
+		_, err := GetContainer().AddBeamFor(beam)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = GetContainer().AddBeamFor(runner)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+		Expect(beam.ran.Load()).To(BeFalse())
+
+		runDone := make(chan struct{})
+		go func() {
+			GetContainer().Run()
+			close(runDone)
+		}()
+
+		Eventually(beam.schedRan.Load, time.Second, 5*time.Millisecond).Should(BeTrue())
+		Eventually(runner.ran.Load, time.Second, 5*time.Millisecond).Should(BeTrue())
+		Expect(beam.ran.Load()).To(BeFalse())
+
+		Expect(GetContainer().Shutdown()).NotTo(HaveOccurred())
+		Eventually(runDone, time.Second).Should(BeClosed())
+	})
+
+	It("rejects struct tags on LaunchTask during Initialize even when launch tasks are disabled", func() {
+		Expect(GetContainer().LoadConfigAt(map[string]any{
+			"launch": map[string]any{"enabled": false},
+		}, "rays.scheduler")).NotTo(HaveOccurred())
+
+		_, err := GetContainer().AddBeamFor(&taggedLaunchBeam{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(GetContainer().Initialize()).To(HaveOccurred())
+	})
+
+	It("rejects methods declaring both Scheduled and LaunchTask during Initialize", func() {
+		_, err := GetContainer().AddBeamFor(&bothAnnotationsBeam{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(GetContainer().Initialize()).To(HaveOccurred())
+	})
+
+	It("rejects LaunchTask methods with unsupported return types during Initialize", func() {
+		_, err := GetContainer().AddBeamFor(&invalidReturnLaunchBeam{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(GetContainer().Initialize()).To(HaveOccurred())
+	})
+
+	It("rejects LaunchTask methods with multiple return values during Initialize", func() {
+		_, err := GetContainer().AddBeamFor(&multiReturnLaunchBeam{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(GetContainer().Initialize()).To(HaveOccurred())
+	})
+
+	It("returns an error when LaunchTask anonymous struct injection fails during Initialize", func() {
+		_, err := GetContainer().AddBeamFor(&invalidInjectLaunchBeam{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(GetContainer().Initialize()).To(HaveOccurred())
+	})
+
+	It("returns an error during Initialize if the scheduler is stopped before registering LaunchTasks", func() {
+		_, err := GetContainer().AddBeamFor(&stopSchedulerInPostConstructBeam{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(GetContainer().Initialize()).To(HaveOccurred())
+	})
+
+	It("fails Initialize with teardown and prevents Run when a LaunchTask returns lang.Error", func() {
+		failing := &failingRaysErrLaunchBeam{}
+		runner := &launchOrderRunner{}
+		_, err := GetContainer().AddBeamFor(failing)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = GetContainer().AddBeamFor(runner)
+		Expect(err).NotTo(HaveOccurred())
+
+		initErr := GetContainer().Initialize()
+		Expect(initErr).To(HaveOccurred())
+		Expect(initErr.Name()).To(Equal("MigrationError"))
+		Expect(failing.destroyed.Load()).To(BeTrue())
+		Expect(failing.shutDown.Load()).To(BeTrue())
+
+		// Run() must abort because Initialize() failed.
+		GetContainer().Run()
+		Expect(failing.schedRan.Load()).To(BeFalse())
+		Expect(runner.ran.Load()).To(BeFalse())
+	})
+
+	It("fails Initialize with teardown when a LaunchTask returns a standard error", func() {
+		failing := &failingStdErrLaunchBeam{}
+		runner := &launchOrderRunner{}
+		_, err := GetContainer().AddBeamFor(failing)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = GetContainer().AddBeamFor(runner)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(GetContainer().Initialize()).To(HaveOccurred())
+		Expect(failing.destroyed.Load()).To(BeTrue())
+
+		GetContainer().Run()
+		Expect(runner.ran.Load()).To(BeFalse())
+	})
+
+	It("fails Initialize with teardown when a LaunchTask panics", func() {
+		panicking := &panickingLaunchBeam{}
+		runner := &launchOrderRunner{}
+		_, err := GetContainer().AddBeamFor(panicking)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = GetContainer().AddBeamFor(runner)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(GetContainer().Initialize()).To(HaveOccurred())
+		Expect(panicking.destroyed.Load()).To(BeTrue())
+
+		GetContainer().Run()
+		Expect(runner.ran.Load()).To(BeFalse())
+	})
+
+	It("cancels remaining LaunchTasks, runs cleanup, and fails Initialize on OS signal during LaunchTask", func() {
+		sigCtx, cancelSig := context.WithCancel(context.Background())
+		restore := container.SetNotifySignalContext(func(_ context.Context, _ ...os.Signal) (context.Context, context.CancelFunc) {
+			return sigCtx, cancelSig
+		})
+		defer restore()
+
+		Expect(GetContainer().LoadConfigAt(map[string]any{"pool": 1}, "rays.scheduler")).NotTo(HaveOccurred())
+
+		beam := &blockingLaunchBeam{
+			started: make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		runner := &launchOrderRunner{}
+		_, err := GetContainer().AddBeamFor(beam)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = GetContainer().AddBeamFor(runner)
+		Expect(err).NotTo(HaveOccurred())
+
+		initErrCh := make(chan Error, 1)
+		go func() {
+			initErrCh <- GetContainer().Initialize()
+		}()
+
+		Eventually(beam.started, time.Second).Should(BeClosed())
+		cancelSig()
+		time.Sleep(15 * time.Millisecond)
+		close(beam.release)
+
+		var initErr Error
+		Eventually(initErrCh, time.Second).Should(Receive(&initErr))
+		Expect(initErr).To(HaveOccurred())
+		Expect(beam.startedCount.Load()).To(Equal(int32(1)))
+		Expect(beam.destroyed.Load()).To(BeTrue())
+		Expect(beam.shutDown.Load()).To(BeTrue())
+
+		GetContainer().Run()
+		Expect(runner.ran.Load()).To(BeFalse())
+	})
+})

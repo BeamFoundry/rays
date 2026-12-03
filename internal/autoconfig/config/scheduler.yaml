@@ -1,0 +1,7 @@
+rays:
+  scheduler:
+    enabled: true
+    pool: 10
+    launch:
+      enabled: true
+      exitAfter: false
