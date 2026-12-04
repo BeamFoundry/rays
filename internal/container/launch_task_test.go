@@ -26,18 +26,26 @@ type launchService struct {
 	Service
 	IgnoreScanning
 	injected      atomic.Value
+	bothActive    chan struct{}
+	postDoneAt    atomic.Int64
+	firstBootAt   atomic.Int64
+	allBootDoneAt atomic.Int64
+	schedStartAt  atomic.Int64
+	barrierOnce   sync.Once
+	activeBoot    atomic.Int32
+	maxConcurrent atomic.Int32
 	voidRan       atomic.Bool
 	errNilRan     atomic.Bool
 	raysNilRan    atomic.Bool
 	typedNilRan   atomic.Bool
 	ptrStructRan  atomic.Bool
 	scheduledRan  atomic.Bool
-	postDoneAt    atomic.Int64
-	firstBootAt   atomic.Int64
-	allBootDoneAt atomic.Int64
-	schedStartAt  atomic.Int64
-	activeBoot    atomic.Int32
-	maxConcurrent atomic.Int32
+}
+
+func (this *launchService) releaseBarrier() {
+	this.barrierOnce.Do(func() {
+		close(this.bothActive)
+	})
 }
 
 func (this *launchService) PostConstruct() Error {
@@ -54,7 +62,10 @@ func (this *launchService) trackConcurrency() {
 			break
 		}
 	}
-	time.Sleep(25 * time.Millisecond)
+	if cur >= 2 {
+		this.releaseBarrier()
+	}
+	<-this.bothActive
 	this.allBootDoneAt.Store(time.Now().UnixNano())
 	this.activeBoot.Add(-1)
 }
@@ -431,7 +442,8 @@ var _ = Describe("Container LaunchTask", func() {
 		Expect(GetContainer().LoadConfigAt(map[string]any{"pool": 2}, "rays.scheduler")).NotTo(HaveOccurred())
 
 		dep := &launchDep{label: "launch-injected"}
-		svc := &launchService{}
+		svc := &launchService{bothActive: make(chan struct{})}
+		defer svc.releaseBarrier()
 		runner := &launchOrderRunner{}
 		proto := &launchPrototypeBeam{}
 		plain := &launchNonStereotypeBeam{}
@@ -450,7 +462,20 @@ var _ = Describe("Container LaunchTask", func() {
 		_, err = GetContainer().AddBeamFor(childCfg)
 		Expect(err).NotTo(HaveOccurred())
 
-		Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+		initErrCh := make(chan Error, 1)
+		initDone := make(chan struct{})
+		go func() {
+			defer close(initDone)
+			initErrCh <- GetContainer().Initialize()
+		}()
+		defer func() {
+			svc.releaseBarrier()
+			<-initDone
+		}()
+
+		var initErr Error
+		Eventually(initErrCh, time.Second).Should(Receive(&initErr))
+		Expect(initErr).NotTo(HaveOccurred())
 
 		// All LaunchTasks have already completed at the end of Initialize(), after PostConstruct.
 		Expect(svc.voidRan.Load()).To(BeTrue())

@@ -373,15 +373,16 @@ func (this *Container) Initialize() Error {
 			_ = this.Shutdown()
 			return NewError("InitializationError", "Container is shut down")
 		}
+		bootCancelCh := make(chan struct{})
 		state := &bootState{
-			cancelCh: make(chan struct{}),
+			cancelCh: bootCancelCh,
 			done:     make(chan struct{}),
 		}
 		this.boot = state
 		this.runLock.Unlock()
 
 		ctx, stopSignals := notifySignalContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		bootErr := this.Scheduler().RunBootTasks(ctx.Done(), state.cancelCh)
+		bootErr := this.Scheduler().RunBootTasks(ctx.Done(), bootCancelCh)
 		stopSignals()
 
 		if bootErr == nil {

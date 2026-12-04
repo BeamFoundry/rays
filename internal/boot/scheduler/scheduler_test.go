@@ -130,6 +130,15 @@ var _ = Describe("Scheduler", func() {
 			s, cleanup := newStartedScheduler(poolSize)
 			defer cleanup()
 
+			bothActive := make(chan struct{})
+			var releaseOnce sync.Once
+			releaseBarrier := func() {
+				releaseOnce.Do(func() {
+					close(bothActive)
+				})
+			}
+			defer releaseBarrier()
+
 			var active atomic.Int32
 			var maxObserved atomic.Int32
 			var completed atomic.Int32
@@ -143,7 +152,10 @@ var _ = Describe("Scheduler", func() {
 							break
 						}
 					}
-					time.Sleep(20 * time.Millisecond)
+					if cur >= poolSize {
+						releaseBarrier()
+					}
+					<-bothActive
 					active.Add(-1)
 					completed.Add(1)
 				})
@@ -637,6 +649,15 @@ var _ = Describe("Scheduler", func() {
 			s := scheduler.NewScheduler(poolSize)
 			defer s.Stop()
 
+			bothActive := make(chan struct{})
+			var releaseOnce sync.Once
+			releaseBarrier := func() {
+				releaseOnce.Do(func() {
+					close(bothActive)
+				})
+			}
+			defer releaseBarrier()
+
 			var active atomic.Int32
 			var maxObserved atomic.Int32
 			var completed atomic.Int32
@@ -654,7 +675,10 @@ var _ = Describe("Scheduler", func() {
 							break
 						}
 					}
-					time.Sleep(20 * time.Millisecond)
+					if cur >= poolSize {
+						releaseBarrier()
+					}
+					<-bothActive
 					active.Add(-1)
 					completed.Add(1)
 					return nil
@@ -662,7 +686,20 @@ var _ = Describe("Scheduler", func() {
 			}
 
 			Expect(s.HasTasks()).To(BeFalse())
-			Expect(s.RunBootTasks(nil)).NotTo(HaveOccurred())
+			bootErrCh := make(chan error, 1)
+			bootDone := make(chan struct{})
+			go func() {
+				defer close(bootDone)
+				bootErrCh <- s.RunBootTasks(nil)
+			}()
+			defer func() {
+				releaseBarrier()
+				<-bootDone
+			}()
+
+			var bootErr error
+			Eventually(bootErrCh, time.Second).Should(Receive(&bootErr))
+			Expect(bootErr).NotTo(HaveOccurred())
 			Expect(completed.Load()).To(Equal(int32(totalTasks)))
 			Expect(inWorkerCount.Load()).To(Equal(int32(totalTasks)))
 			Expect(maxObserved.Load()).To(Equal(int32(poolSize)))
