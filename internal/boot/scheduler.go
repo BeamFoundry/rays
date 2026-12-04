@@ -107,12 +107,17 @@ func (this *TaskScheduler) ScheduleBootTask(task func() Error) Error {
 	}))
 }
 
-// RunBootTasks executes all registered boot tasks concurrently within the scheduler's fixed worker pool
-// and blocks until all started boot tasks complete or any cancelCh is closed.
+// RunBootTasks executes all registered boot tasks concurrently within the scheduler's fixed worker pool.
+// At most two cancellation channels may be supplied; closing a cancellation channel prevents queued tasks
+// from starting, while RunBootTasks still waits for any already running tasks to complete before returning.
 func (this *TaskScheduler) RunBootTasks(cancelChs ...<-chan struct{}) Error {
 	err := this.scheduler.RunBootTasks(cancelChs...)
 	if err == nil {
 		return nil
+	}
+	var panicErr *scheduler.BootPanicError
+	if errors.As(err, &panicErr) {
+		return NewWrappedError("PanicError", err)
 	}
 	var raysErr Error
 	if errors.As(err, &raysErr) {

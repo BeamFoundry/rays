@@ -770,7 +770,9 @@ var _ = Describe("Container LaunchTask", func() {
 			shutdownErrCh <- GetContainer().Shutdown()
 		}()
 
-		time.Sleep(15 * time.Millisecond)
+		Eventually(func() bool {
+			return container.IsBootCanceled(container.GetContainer())
+		}, time.Second, time.Millisecond).Should(BeTrue())
 		release()
 
 		var initErr, shutdownErr Error
@@ -781,6 +783,29 @@ var _ = Describe("Container LaunchTask", func() {
 		Expect(beam.startedCount.Load()).To(Equal(int32(1)))
 		Expect(teardownCount.preDestroyCount.Load()).To(Equal(int32(1)))
 		Expect(teardownCount.shutdownCount.Load()).To(Equal(int32(1)))
+	})
+
+	It("skips LaunchTask and Scheduled dependency injection when disabled while still validating annotations", func() {
+		Expect(GetContainer().LoadConfigAt(map[string]any{
+			"enabled": false,
+			"launch":  map[string]any{"enabled": false},
+		}, "rays.scheduler")).NotTo(HaveOccurred())
+
+		_, err := GetContainer().AddBeamFor(&invalidInjectLaunchBeam{})
+		Expect(err).NotTo(HaveOccurred())
+		_, err = GetContainer().AddBeamFor(&invalidInjectScheduledBeam{})
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(GetContainer().Initialize()).To(Succeed())
+	})
+
+	It("ignores Container.Reset invoked from inside a LaunchTask worker without deadlocking", func() {
+		beam := &resetInLaunchTaskBeam{}
+		_, err := GetContainer().AddBeamFor(beam)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(GetContainer().Initialize()).To(Succeed())
+		Expect(beam.ran.Load()).To(BeTrue())
 	})
 
 	It("aborts LaunchTask execution in Initialize when Shutdown was already invoked before boot tasks start", func() {
@@ -946,4 +971,19 @@ type shutdownInPostConstructLaunchBeam struct {
 
 func (this *shutdownInPostConstructLaunchBeam) PostConstruct() Error {
 	return GetContainer().Shutdown()
+}
+
+type resetInLaunchTaskBeam struct {
+	Service
+	IgnoreScanning
+	ran atomic.Bool
+}
+
+func (this *resetInLaunchTaskBeam) Boot(
+	_ struct {
+		LaunchTask
+	},
+) {
+	GetContainer().Reset()
+	this.ran.Store(true)
 }

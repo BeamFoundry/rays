@@ -23,20 +23,25 @@ import (
 
 const defaultShutdownTimeout = 30 * time.Second
 
+type bootState struct {
+	teardownErr Error
+	cancelCh    chan struct{}
+	done        chan struct{}
+}
+
 type Container struct {
 	*boot.BootLoader
 	*Registry
-	scanfor      reflect.Type
-	shutdownErr  Error
-	runLocal     routine.ThreadLocal[bool]
-	shutdownCh   chan struct{}
-	cleanupDone  chan struct{}
-	bootCancelCh chan struct{}
-	bootDone     chan struct{}
-	lock         sync.Mutex
-	runLock      sync.Mutex
-	initialized  atomic.Int32
-	scanning     bool
+	scanfor     reflect.Type
+	shutdownErr Error
+	runLocal    routine.ThreadLocal[bool]
+	shutdownCh  chan struct{}
+	cleanupDone chan struct{}
+	boot        *bootState
+	lock        sync.Mutex
+	runLock     sync.Mutex
+	initialized atomic.Int32
+	scanning    bool
 	// filterScan  func(pkgName string) bool
 }
 
@@ -361,9 +366,6 @@ func (this *Container) Initialize() Error {
 	}
 
 	if this.launchTasksEnabled() {
-		bootCancelCh := make(chan struct{})
-		bootDone := make(chan struct{})
-
 		this.runLock.Lock()
 		if this.cleanupDone != nil {
 			this.runLock.Unlock()
@@ -371,26 +373,36 @@ func (this *Container) Initialize() Error {
 			_ = this.Shutdown()
 			return NewError("InitializationError", "Container is shut down")
 		}
-		this.bootCancelCh = bootCancelCh
-		this.bootDone = bootDone
+		state := &bootState{
+			cancelCh: make(chan struct{}),
+			done:     make(chan struct{}),
+		}
+		this.boot = state
 		this.runLock.Unlock()
 
 		ctx, stopSignals := notifySignalContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		bootErr := this.Scheduler().RunBootTasks(ctx.Done(), bootCancelCh)
+		bootErr := this.Scheduler().RunBootTasks(ctx.Done(), state.cancelCh)
 		stopSignals()
 
-		this.runLock.Lock()
-		this.bootCancelCh = nil
-		this.bootDone = nil
-		this.runLock.Unlock()
-		close(bootDone)
+		if bootErr == nil {
+			this.initialized.Store(1)
+		}
 
-		if bootErr != nil {
-			services.Get().Logger.Error("LaunchTask failed, aborting Initialize()", "error", bootErr)
-			//nolint:errcheck // Teardown errors are already logged inside cleanup
-			_ = this.Shutdown()
+		this.runLock.Lock()
+		shutdownRequested := state.cancelCh == nil
+		this.boot = nil
+		this.runLock.Unlock()
+
+		if bootErr != nil || shutdownRequested {
+			if bootErr != nil {
+				services.Get().Logger.Error("LaunchTask failed, aborting Initialize()", "error", bootErr)
+			}
+			state.teardownErr = this.Shutdown()
+			close(state.done)
 			return bootErr
 		}
+		close(state.done)
+		return nil
 	}
 
 	// Set Initialized
@@ -464,11 +476,16 @@ func (this *Container) WrapLoggingHandler(wrapper func(slog.Handler) slog.Handle
 
 // Reset drains any active [Container.Run] or in-progress [Container.Shutdown], stops the
 // scheduler, and restores the container, registry, and bootloader to their initial uninitialized
-// state. Reset is intended for test teardown and must not be called concurrently with a new
-// [Container.Initialize] or [Container.Run] call.
+// state. Reset is intended for test teardown and must not be called from inside a scheduler
+// worker or concurrently with a new [Container.Initialize] or [Container.Run] call.
 func (this *Container) Reset() {
+	if this.Scheduler().InWorker() {
+		services.Get().Logger.Error("Container.Reset() cannot be called from inside a scheduler worker, ignoring")
+		return
+	}
+
 	this.runLock.Lock()
-	active := this.cleanupDone != nil || this.bootDone != nil
+	active := this.cleanupDone != nil || this.boot != nil
 	this.runLock.Unlock()
 	if active {
 		//nolint:errcheck // Teardown errors are already logged inside cleanup
@@ -486,8 +503,7 @@ func (this *Container) Reset() {
 	this.runLock.Lock()
 	this.shutdownCh = nil
 	this.cleanupDone = nil
-	this.bootCancelCh = nil
-	this.bootDone = nil
+	this.boot = nil
 	this.shutdownErr = nil
 	this.runLock.Unlock()
 	this.initialized.Store(0)
@@ -623,44 +639,42 @@ func isClosed(ch <-chan struct{}) bool {
 //     the recorded teardown error without rerunning singleton hooks.
 //   - If [Container.Run] was never called, Shutdown runs teardown directly once and records the result.
 func (this *Container) Shutdown() Error {
-	for {
-		this.runLock.Lock()
-		if bootDone := this.bootDone; bootDone != nil {
-			if this.bootCancelCh != nil {
-				close(this.bootCancelCh)
-				this.bootCancelCh = nil
-			}
-			this.runLock.Unlock()
-			if this.Scheduler().InWorker() || this.runLocal.Get() {
-				return nil
-			}
-			<-bootDone
-			continue
+	this.runLock.Lock()
+	if state := this.boot; state != nil {
+		if state.cancelCh != nil {
+			close(state.cancelCh)
+			state.cancelCh = nil
 		}
-
-		done := this.cleanupDone
-		if done != nil {
-			if this.shutdownCh != nil {
-				close(this.shutdownCh)
-				this.shutdownCh = nil
-			}
-			this.runLock.Unlock()
-			if this.Scheduler().InWorker() || this.runLocal.Get() {
-				return nil
-			}
-			<-done
-			this.runLock.Lock()
-			err := this.shutdownErr
-			this.runLock.Unlock()
-			return err
-		}
-
-		cleanupDone := make(chan struct{})
-		this.cleanupDone = cleanupDone
 		this.runLock.Unlock()
-
-		return this.runDirectTeardown(cleanupDone)
+		if this.Scheduler().InWorker() || this.runLocal.Get() {
+			return nil
+		}
+		<-state.done
+		return state.teardownErr
 	}
+
+	done := this.cleanupDone
+	if done != nil {
+		if this.shutdownCh != nil {
+			close(this.shutdownCh)
+			this.shutdownCh = nil
+		}
+		this.runLock.Unlock()
+		if this.Scheduler().InWorker() || this.runLocal.Get() {
+			return nil
+		}
+		<-done
+		this.runLock.Lock()
+		err := this.shutdownErr
+		this.runLock.Unlock()
+		return err
+	}
+
+	cleanupDone := make(chan struct{})
+	this.cleanupDone = cleanupDone
+	this.runLock.Unlock()
+
+	return this.runDirectTeardown(cleanupDone)
 }
 
 func (this *Container) runDirectTeardown(cleanupDone chan struct{}) Error {

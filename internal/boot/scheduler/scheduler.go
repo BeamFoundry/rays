@@ -114,13 +114,37 @@ func (this *Scheduler) ScheduleBootTask(task func() error) error {
 	return nil
 }
 
+// BootPanicError represents a panic recovered during boot task execution,
+// retaining panic context while preserving access to any panicked error via [BootPanicError.Unwrap].
+type BootPanicError struct {
+	cause error
+	value any
+}
+
+// Error implements the error interface.
+func (this *BootPanicError) Error() string {
+	if this.cause != nil {
+		return fmt.Sprintf("boot task panicked: %v", this.cause)
+	}
+	return fmt.Sprintf("boot task panicked: %v", this.value)
+}
+
+// Unwrap returns the panicked error cause, or nil if the panic value did not implement error.
+func (this *BootPanicError) Unwrap() error {
+	return this.cause
+}
+
 // RunBootTasks executes all registered boot tasks concurrently within the scheduler's fixed worker pool
 // and blocks until all started boot tasks complete.
-// If any channel in cancelChs is closed, [Scheduler.Stop] is called, or any boot task returns a non-nil
-// error or panics, remaining queued boot tasks are not started, in-flight boot tasks are waited on, and
-// the first error is returned. Nil or omitted cancel channels disable external cancellation.
+// At most two cancellation channels may be supplied; omitted or nil channels disable external cancellation.
+// If any supplied cancellation channel is closed, [Scheduler.Stop] is called, or any boot task returns a
+// non-nil error or panics, remaining queued boot tasks are not started, in-flight boot tasks are waited on,
+// and the first error is returned.
 // Must be called before [Scheduler.Start] or [Scheduler.StartAsync].
 func (this *Scheduler) RunBootTasks(cancelChs ...<-chan struct{}) error {
+	if len(cancelChs) > 2 {
+		return errors.New("at most two cancel channels are supported")
+	}
 	var cancel1, cancel2 <-chan struct{}
 	if len(cancelChs) > 0 {
 		cancel1 = cancelChs[0]
@@ -237,7 +261,8 @@ func (this *Scheduler) Start() {
 }
 
 // Stop signals all scheduled and pending tasks to stop and waits for active tasks to finish
-// without starting any new tasks. Calling Stop multiple times is safe and idempotent.
+// without starting any new tasks (unless invoked from inside a scheduler worker, in which case
+// it signals stop without waiting on its own completion). Calling Stop multiple times is safe and idempotent.
 func (this *Scheduler) Stop() {
 	this.mu.Lock()
 	if !this.stopped {
@@ -247,7 +272,9 @@ func (this *Scheduler) Stop() {
 		close(this.stopCh)
 	}
 	this.mu.Unlock()
-	this.wg.Wait()
+	if !this.InWorker() {
+		this.wg.Wait()
+	}
 }
 
 // ScheduleCronTask schedules task according to a 6-field cron expression starting with seconds.
@@ -504,9 +531,9 @@ func (this *Scheduler) executeBootTask(task func() error) (err error) {
 				slog.Default().Error("Boot task panicked", "panic", r, "stack", stack)
 			}
 			if panicErr, ok := r.(error); ok {
-				err = fmt.Errorf("boot task panicked: %w", panicErr)
+				err = &BootPanicError{cause: panicErr}
 			} else {
-				err = fmt.Errorf("boot task panicked: %v", r)
+				err = &BootPanicError{value: r}
 			}
 		}
 	}()

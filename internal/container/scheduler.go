@@ -77,6 +77,9 @@ func (this *Container) registerSchedulerTasks() Error {
 				if launchField.Tag != "" {
 					return NewError("InitializationError", "LaunchTask annotation does not support struct tags", "beam", beam.Type(), "method", mt.Name, "tag", string(launchField.Tag))
 				}
+				if !this.launchTasksEnabled() {
+					continue
+				}
 
 				instance := this.GetBeamDefaultInstance(beam).Get()
 				if err := this.InjectMethodAnnotedValue(aValue, instance); err != nil {
@@ -109,6 +112,9 @@ func (this *Container) registerSchedulerTasks() Error {
 			if err != nil {
 				return err
 			}
+			if !this.schedulerEnabled() {
+				continue
+			}
 
 			instance := this.GetBeamDefaultInstance(beam).Get()
 			if err := this.InjectMethodAnnotedValue(aValue, instance); err != nil {
@@ -129,38 +135,34 @@ func (this *Container) registerSchedulerTasks() Error {
 	}
 
 	sched := this.Scheduler()
-	if this.launchTasksEnabled() {
-		for _, entry := range launchTasks {
-			services.Get().Logger.Debug("Registering boot LaunchTask", "beam", entry.beamType, "method", entry.methodName)
-			if err := sched.ScheduleBootTask(entry.task); err != nil {
-				sched.Stop()
-				return err
-			}
+	for _, entry := range launchTasks {
+		services.Get().Logger.Debug("Registering boot LaunchTask", "beam", entry.beamType, "method", entry.methodName)
+		if err := sched.ScheduleBootTask(entry.task); err != nil {
+			sched.Stop()
+			return err
 		}
 	}
 
-	if this.schedulerEnabled() {
-		for _, entry := range scheduledTasks {
-			var err Error
-			if entry.spec.scheduled {
-				services.Get().Logger.Debug("Registering scheduled task", "beam", entry.beamType, "method", entry.methodName, "type", entry.spec.scheduleType.String(), "param", entry.spec.param, "initialDelay", entry.spec.initialDelay)
-				if entry.spec.initialDelay != "" {
-					err = sched.ScheduleTaskWithInitialDelay(entry.task, entry.spec.scheduleType, entry.spec.param, entry.spec.initialDelay)
-				} else {
-					err = sched.ScheduleTask(entry.task, entry.spec.scheduleType, entry.spec.param)
-				}
+	for _, entry := range scheduledTasks {
+		var err Error
+		if entry.spec.scheduled {
+			services.Get().Logger.Debug("Registering scheduled task", "beam", entry.beamType, "method", entry.methodName, "type", entry.spec.scheduleType.String(), "param", entry.spec.param, "initialDelay", entry.spec.initialDelay)
+			if entry.spec.initialDelay != "" {
+				err = sched.ScheduleTaskWithInitialDelay(entry.task, entry.spec.scheduleType, entry.spec.param, entry.spec.initialDelay)
 			} else {
-				services.Get().Logger.Debug("Registering launch task", "beam", entry.beamType, "method", entry.methodName, "initialDelay", entry.spec.initialDelay)
-				if entry.spec.initialDelay != "" {
-					err = sched.LaunchTaskWithInitialDelay(entry.task, entry.spec.initialDelay)
-				} else {
-					err = sched.LaunchTask(entry.task)
-				}
+				err = sched.ScheduleTask(entry.task, entry.spec.scheduleType, entry.spec.param)
 			}
-			if err != nil {
-				sched.Stop()
-				return err
+		} else {
+			services.Get().Logger.Debug("Registering launch task", "beam", entry.beamType, "method", entry.methodName, "initialDelay", entry.spec.initialDelay)
+			if entry.spec.initialDelay != "" {
+				err = sched.LaunchTaskWithInitialDelay(entry.task, entry.spec.initialDelay)
+			} else {
+				err = sched.LaunchTask(entry.task)
 			}
+		}
+		if err != nil {
+			sched.Stop()
+			return err
 		}
 	}
 

@@ -439,6 +439,26 @@ var _ = Describe("BootLoader", func() {
 		Expect(gotErr).To(Equal(expectedErr))
 		Expect(gotErr.Name()).To(Equal("MigrationError"))
 
+		// Verify panicking with a lang.Error retains panic context while preserving original Error identity and Name
+		bl.Reset()
+		Expect(bl.Boot()).NotTo(HaveOccurred())
+		ts = bl.Scheduler()
+		panickedRaysErr := lang.NewError("MigrationError", "panic migration failure")
+		Expect(ts.ScheduleBootTask(func() lang.Error {
+			panic(panickedRaysErr)
+		})).NotTo(HaveOccurred())
+		gotPanicErr := ts.RunBootTasks()
+		Expect(gotPanicErr).To(HaveOccurred())
+		Expect(gotPanicErr.Name()).To(Equal("PanicError"))
+		Expect(gotPanicErr.Message()).To(ContainSubstring("boot task panicked"))
+		Expect(errors.Is(gotPanicErr, panickedRaysErr)).To(BeTrue())
+		var unwrappedCause *scheduler.BootPanicError
+		Expect(errors.As(gotPanicErr, &unwrappedCause)).To(BeTrue())
+		var origRaysErr lang.Error
+		Expect(errors.As(unwrappedCause.Unwrap(), &origRaysErr)).To(BeTrue())
+		Expect(origRaysErr).To(Equal(panickedRaysErr))
+		Expect(origRaysErr.Name()).To(Equal("MigrationError"))
+
 		// Verify standard error (e.g. canceled channel) is wrapped into lang.Error
 		bl.Reset()
 		Expect(bl.Boot()).NotTo(HaveOccurred())

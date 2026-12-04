@@ -715,6 +715,7 @@ var _ = Describe("Scheduler", func() {
 			})).NotTo(HaveOccurred())
 			err = sCustom.RunBootTasks(nil)
 			Expect(err).To(MatchError(panicErr))
+			Expect(err.Error()).To(ContainSubstring("boot task panicked: boot error boom"))
 			Expect(buf.String()).To(ContainSubstring("boot error boom"))
 
 			// Verify pool slot was released after panic
@@ -850,6 +851,41 @@ var _ = Describe("Scheduler", func() {
 				}, func(error) {})
 			}
 			Expect(ran.Load()).To(BeFalse())
+		})
+
+		It("rejects more than two cancel channels without claiming the boot queue", func() {
+			s := scheduler.NewScheduler(1)
+			defer s.Stop()
+			var ran atomic.Bool
+			Expect(s.ScheduleBootTask(func() error {
+				ran.Store(true)
+				return nil
+			})).NotTo(HaveOccurred())
+
+			Expect(s.RunBootTasks(nil, nil, nil)).To(HaveOccurred())
+			Expect(ran.Load()).To(BeFalse())
+
+			// Queue must still be intact and runnable after rejected call
+			Expect(s.RunBootTasks()).NotTo(HaveOccurred())
+			Expect(ran.Load()).To(BeTrue())
+		})
+
+		It("allows a boot worker to call Stop without deadlocking and prevents queued tasks from starting", func() {
+			s := scheduler.NewScheduler(1)
+			defer s.Stop()
+			var started atomic.Int32
+			for range 2 {
+				Expect(s.ScheduleBootTask(func() error {
+					started.Add(1)
+					s.Stop()
+					return nil
+				})).NotTo(HaveOccurred())
+			}
+
+			err := s.RunBootTasks()
+			Expect(err).To(HaveOccurred())
+			Expect(s.IsStopped()).To(BeTrue())
+			Expect(started.Load()).To(Equal(int32(1)))
 		})
 	})
 })
