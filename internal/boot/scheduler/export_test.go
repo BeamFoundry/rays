@@ -15,8 +15,8 @@ func RunInPool(s *Scheduler, task func()) bool {
 }
 
 // RunBootTaskInPool exposes runBootTaskInPool for deterministic unit tests.
-func RunBootTaskInPool(s *Scheduler, abortCh <-chan struct{}, task func() error) error {
-	return s.runBootTaskInPool(abortCh, task)
+func RunBootTaskInPool(s *Scheduler, cancel1, cancel2, abortCh <-chan struct{}, task func() error, onErr func(error)) {
+	s.runBootTaskInPool(cancel1, cancel2, abortCh, task, onErr)
 }
 
 // Wait exposes wait for deterministic unit tests.

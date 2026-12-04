@@ -1,6 +1,7 @@
 package container
 
 import (
+	"fmt"
 	"reflect"
 	"strings"
 
@@ -73,7 +74,7 @@ func (this *Container) registerSchedulerTasks() Error {
 				if mt.Type.NumOut() > 1 || (mt.Type.NumOut() == 1 && !mt.Type.Out(0).Implements(errType)) {
 					return NewError("InitializationError", "LaunchTask method must return nothing, error, or Error", "beam", beam.Type(), "method", mt.Name)
 				}
-				if strings.TrimSpace(string(launchField.Tag)) != "" {
+				if launchField.Tag != "" {
 					return NewError("InitializationError", "LaunchTask annotation does not support struct tags", "beam", beam.Type(), "method", mt.Name, "tag", string(launchField.Tag))
 				}
 
@@ -167,10 +168,22 @@ func (this *Container) registerSchedulerTasks() Error {
 }
 
 func extractLaunchTaskError(ret []reflect.Value) Error {
-	if len(ret) == 0 || utils.IsNil(ret[0].Interface()) {
+	if len(ret) == 0 {
 		return nil
 	}
-	raw := ret[0].Interface()
+	val := ret[0]
+	if val.Kind() == reflect.Interface {
+		if val.IsNil() {
+			return nil
+		}
+		raw := val.Interface()
+		if utils.IsNil(raw) {
+			return NewError("LaunchTaskError", fmt.Sprintf("LaunchTask returned non-nil %s with nil value (%T)", val.Type(), raw))
+		}
+	} else if utils.IsNil(val.Interface()) {
+		return nil
+	}
+	raw := val.Interface()
 	if err, ok := raw.(Error); ok {
 		return err
 	}

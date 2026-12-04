@@ -116,11 +116,19 @@ func (this *Scheduler) ScheduleBootTask(task func() error) error {
 
 // RunBootTasks executes all registered boot tasks concurrently within the scheduler's fixed worker pool
 // and blocks until all started boot tasks complete.
-// If cancelCh is closed, [Scheduler.Stop] is called, or any boot task returns a non-nil error or panics,
-// remaining queued boot tasks are not started, in-flight boot tasks are waited on, and the first error is returned.
-// A nil cancelCh disables external cancellation.
+// If any channel in cancelChs is closed, [Scheduler.Stop] is called, or any boot task returns a non-nil
+// error or panics, remaining queued boot tasks are not started, in-flight boot tasks are waited on, and
+// the first error is returned. Nil or omitted cancel channels disable external cancellation.
 // Must be called before [Scheduler.Start] or [Scheduler.StartAsync].
-func (this *Scheduler) RunBootTasks(cancelCh <-chan struct{}) error {
+func (this *Scheduler) RunBootTasks(cancelChs ...<-chan struct{}) error {
+	var cancel1, cancel2 <-chan struct{}
+	if len(cancelChs) > 0 {
+		cancel1 = cancelChs[0]
+	}
+	if len(cancelChs) > 1 {
+		cancel2 = cancelChs[1]
+	}
+
 	this.mu.Lock()
 	if this.stopped {
 		this.mu.Unlock()
@@ -139,7 +147,7 @@ func (this *Scheduler) RunBootTasks(cancelCh <-chan struct{}) error {
 	this.bootTasks = nil
 	if len(tasks) == 0 {
 		this.mu.Unlock()
-		if isChanClosed(cancelCh) {
+		if isChanClosed(cancel1) || isChanClosed(cancel2) {
 			return errors.New(errBootTasksCanceled)
 		}
 		return nil
@@ -154,22 +162,6 @@ func (this *Scheduler) RunBootTasks(cancelCh <-chan struct{}) error {
 			close(abortCh)
 		})
 	}
-	doneWatch := make(chan struct{})
-	watchDone := make(chan struct{})
-	go func() {
-		defer close(watchDone)
-		select {
-		case <-this.stopCh:
-			abort()
-		case <-cancelCh:
-			abort()
-		case <-doneWatch:
-		}
-	}()
-	defer func() {
-		close(doneWatch)
-		<-watchDone
-	}()
 
 	var errMu sync.Mutex
 	var firstErr error
@@ -188,9 +180,7 @@ func (this *Scheduler) RunBootTasks(cancelCh <-chan struct{}) error {
 		go func(fn func() error) {
 			defer this.wg.Done()
 			defer bootWg.Done()
-			if err := this.runBootTaskInPool(abortCh, fn); err != nil {
-				recordErr(err)
-			}
+			this.runBootTaskInPool(cancel1, cancel2, abortCh, fn, recordErr)
 		}(task)
 	}
 	bootWg.Wait()
@@ -201,7 +191,7 @@ func (this *Scheduler) RunBootTasks(cancelCh <-chan struct{}) error {
 	if this.isStopped() {
 		return errors.New(errSchedulerStopped)
 	}
-	if isChanClosed(cancelCh) {
+	if isChanClosed(cancel1) || isChanClosed(cancel2) {
 		return errors.New(errBootTasksCanceled)
 	}
 	return nil
@@ -470,19 +460,27 @@ func (this *Scheduler) executeTask(task func()) {
 	task()
 }
 
-func (this *Scheduler) runBootTaskInPool(abortCh <-chan struct{}, task func() error) error {
+func (this *Scheduler) runBootTaskInPool(cancel1, cancel2, abortCh <-chan struct{}, task func() error, onErr func(error)) {
 	select {
+	case <-this.stopCh:
+		return
+	case <-cancel1:
+		return
+	case <-cancel2:
+		return
 	case <-abortCh:
-		return nil
+		return
 	case this.sem <- struct{}{}:
 	}
 	defer func() { <-this.sem }()
 
-	if isChanClosed(abortCh) {
-		return nil
+	if this.isStopped() || isChanClosed(cancel1) || isChanClosed(cancel2) || isChanClosed(abortCh) {
+		return
 	}
 
-	return this.executeBootTask(task)
+	if err := this.executeBootTask(task); err != nil {
+		onErr(err)
+	}
 }
 
 func isChanClosed(ch <-chan struct{}) bool {

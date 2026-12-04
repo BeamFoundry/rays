@@ -675,6 +675,128 @@ var _ = Describe("Container LaunchTask", func() {
 		Expect(runner.ran.Load()).To(BeFalse())
 	})
 
+	It("rejects whitespace-only struct tags on LaunchTask and runs single-owner teardown on registration failure", func() {
+		teardownCount := &countingTeardownBeam{}
+		_, err := GetContainer().AddBeamFor(teardownCount)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = GetContainer().AddBeamFor(&whitespaceTaggedLaunchBeam{})
+		Expect(err).NotTo(HaveOccurred())
+
+		initErr := GetContainer().Initialize()
+		Expect(initErr).To(HaveOccurred())
+		Expect(teardownCount.preDestroyCount.Load()).To(Equal(int32(1)))
+		Expect(teardownCount.shutdownCount.Load()).To(Equal(int32(1)))
+
+		// Subsequent Shutdown reuses recorded teardown result without rerunning hooks.
+		Expect(GetContainer().Shutdown()).NotTo(HaveOccurred())
+		Expect(teardownCount.preDestroyCount.Load()).To(Equal(int32(1)))
+		Expect(teardownCount.shutdownCount.Load()).To(Equal(int32(1)))
+	})
+
+	It("fails Initialize when LaunchTask returns a non-nil error or Error interface holding a typed-nil pointer", func() {
+		_, err := GetContainer().AddBeamFor(&typedNilStdErrIfaceLaunchBeam{})
+		Expect(err).NotTo(HaveOccurred())
+		initErr := GetContainer().Initialize()
+		Expect(initErr).To(HaveOccurred())
+		Expect(initErr.Name()).To(Equal("LaunchTaskError"))
+
+		GetContainer().Reset()
+
+		_, err = GetContainer().AddBeamFor(&typedNilRaysErrIfaceLaunchBeam{})
+		Expect(err).NotTo(HaveOccurred())
+		initErr = GetContainer().Initialize()
+		Expect(initErr).To(HaveOccurred())
+		Expect(initErr.Name()).To(Equal("LaunchTaskError"))
+	})
+
+	It("allows a LaunchTask to call Container.Shutdown during Initialize without deadlocking and runs single-owner teardown", func() {
+		Expect(GetContainer().LoadConfigAt(map[string]any{"pool": 1}, "rays.scheduler")).NotTo(HaveOccurred())
+
+		beam := &selfShutdownInitLaunchBeam{}
+		teardownCount := &countingTeardownBeam{}
+		_, err := GetContainer().AddBeamFor(beam)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = GetContainer().AddBeamFor(teardownCount)
+		Expect(err).NotTo(HaveOccurred())
+
+		initErr := GetContainer().Initialize()
+		Expect(initErr).To(HaveOccurred())
+		Expect(beam.shutdownErr).NotTo(HaveOccurred())
+		Expect(beam.ranCount.Load()).To(Equal(int32(1)))
+		Expect(teardownCount.preDestroyCount.Load()).To(Equal(int32(1)))
+		Expect(teardownCount.shutdownCount.Load()).To(Equal(int32(1)))
+
+		// Subsequent Shutdown must not rerun teardown hooks.
+		Expect(GetContainer().Shutdown()).NotTo(HaveOccurred())
+		Expect(teardownCount.preDestroyCount.Load()).To(Equal(int32(1)))
+		Expect(teardownCount.shutdownCount.Load()).To(Equal(int32(1)))
+	})
+
+	It("cancels remaining LaunchTasks and runs single-owner teardown when external Shutdown is called during Initialize", func() {
+		Expect(GetContainer().LoadConfigAt(map[string]any{"pool": 1}, "rays.scheduler")).NotTo(HaveOccurred())
+
+		beam := &blockingLaunchBeam{
+			started: make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		teardownCount := &countingTeardownBeam{}
+		_, err := GetContainer().AddBeamFor(beam)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = GetContainer().AddBeamFor(teardownCount)
+		Expect(err).NotTo(HaveOccurred())
+
+		var releaseOnce sync.Once
+		release := func() {
+			releaseOnce.Do(func() {
+				close(beam.release)
+			})
+		}
+
+		initErrCh := make(chan Error, 1)
+		initDone := make(chan struct{})
+		go func() {
+			defer close(initDone)
+			initErrCh <- GetContainer().Initialize()
+		}()
+		defer func() {
+			release()
+			<-initDone
+		}()
+
+		Eventually(beam.started, time.Second).Should(BeClosed())
+
+		shutdownErrCh := make(chan Error, 1)
+		go func() {
+			shutdownErrCh <- GetContainer().Shutdown()
+		}()
+
+		time.Sleep(15 * time.Millisecond)
+		release()
+
+		var initErr, shutdownErr Error
+		Eventually(initErrCh, time.Second).Should(Receive(&initErr))
+		Eventually(shutdownErrCh, time.Second).Should(Receive(&shutdownErr))
+		Expect(initErr).To(HaveOccurred())
+		Expect(shutdownErr).NotTo(HaveOccurred())
+		Expect(beam.startedCount.Load()).To(Equal(int32(1)))
+		Expect(teardownCount.preDestroyCount.Load()).To(Equal(int32(1)))
+		Expect(teardownCount.shutdownCount.Load()).To(Equal(int32(1)))
+	})
+
+	It("aborts LaunchTask execution in Initialize when Shutdown was already invoked before boot tasks start", func() {
+		teardownCount := &countingTeardownBeam{}
+		beam := &shutdownInPostConstructLaunchBeam{}
+		_, err := GetContainer().AddBeamFor(teardownCount)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = GetContainer().AddBeamFor(beam)
+		Expect(err).NotTo(HaveOccurred())
+
+		initErr := GetContainer().Initialize()
+		Expect(initErr).To(HaveOccurred())
+		Expect(teardownCount.preDestroyCount.Load()).To(Equal(int32(1)))
+		Expect(teardownCount.shutdownCount.Load()).To(Equal(int32(1)))
+	})
+
 	It("cancels remaining LaunchTasks, runs cleanup, and fails Initialize on OS signal during LaunchTask", func() {
 		sigCtx, cancelSig := context.WithCancel(context.Background())
 		restore := container.SetNotifySignalContext(func(_ context.Context, _ ...os.Signal) (context.Context, context.CancelFunc) {
@@ -694,15 +816,28 @@ var _ = Describe("Container LaunchTask", func() {
 		_, err = GetContainer().AddBeamFor(runner)
 		Expect(err).NotTo(HaveOccurred())
 
+		var releaseOnce sync.Once
+		release := func() {
+			releaseOnce.Do(func() {
+				close(beam.release)
+			})
+		}
+
 		initErrCh := make(chan Error, 1)
+		initDone := make(chan struct{})
 		go func() {
+			defer close(initDone)
 			initErrCh <- GetContainer().Initialize()
+		}()
+		defer func() {
+			cancelSig()
+			release()
+			<-initDone
 		}()
 
 		Eventually(beam.started, time.Second).Should(BeClosed())
 		cancelSig()
-		time.Sleep(15 * time.Millisecond)
-		close(beam.release)
+		release()
 
 		var initErr Error
 		Eventually(initErrCh, time.Second).Should(Receive(&initErr))
@@ -715,3 +850,100 @@ var _ = Describe("Container LaunchTask", func() {
 		Expect(runner.ran.Load()).To(BeFalse())
 	})
 })
+
+type whitespaceTaggedLaunchBeam struct {
+	Service
+	IgnoreScanning
+}
+
+func (this *whitespaceTaggedLaunchBeam) BadBoot(
+	_ struct {
+		LaunchTask `   `
+	},
+) {
+}
+
+type countingTeardownBeam struct {
+	Component
+	IgnoreScanning
+	preDestroyCount atomic.Int32
+	shutdownCount   atomic.Int32
+}
+
+func (this *countingTeardownBeam) PreDestroy() Error {
+	this.preDestroyCount.Add(1)
+	return nil
+}
+
+func (this *countingTeardownBeam) Shutdown() Error {
+	this.shutdownCount.Add(1)
+	return nil
+}
+
+type customStdErr struct{}
+
+func (this *customStdErr) Error() string {
+	return "custom std error"
+}
+
+type typedNilStdErrIfaceLaunchBeam struct {
+	Service
+	IgnoreScanning
+}
+
+func (this *typedNilStdErrIfaceLaunchBeam) Boot(
+	_ struct {
+		LaunchTask
+	},
+) error {
+	var err *customStdErr
+	return err
+}
+
+type typedNilRaysErrIfaceLaunchBeam struct {
+	Service
+	IgnoreScanning
+}
+
+func (this *typedNilRaysErrIfaceLaunchBeam) Boot(
+	_ struct {
+		LaunchTask
+	},
+) Error {
+	var err *DefaultError
+	return err
+}
+
+type selfShutdownInitLaunchBeam struct {
+	Service
+	IgnoreScanning
+	shutdownErr Error
+	ranCount    atomic.Int32
+}
+
+func (this *selfShutdownInitLaunchBeam) FirstBoot(
+	_ struct {
+		LaunchTask
+	},
+) {
+	this.ranCount.Add(1)
+	this.shutdownErr = GetContainer().Shutdown()
+}
+
+func (this *selfShutdownInitLaunchBeam) SecondBoot(
+	_ struct {
+		LaunchTask
+	},
+) {
+	this.ranCount.Add(1)
+	this.shutdownErr = GetContainer().Shutdown()
+}
+
+type shutdownInPostConstructLaunchBeam struct {
+	Service
+	IgnoreScanning
+}
+
+func (this *shutdownInPostConstructLaunchBeam) PostConstruct() Error {
+	return GetContainer().Shutdown()
+}

@@ -108,9 +108,9 @@ func (this *TaskScheduler) ScheduleBootTask(task func() Error) Error {
 }
 
 // RunBootTasks executes all registered boot tasks concurrently within the scheduler's fixed worker pool
-// and blocks until all started boot tasks complete or cancelCh is closed.
-func (this *TaskScheduler) RunBootTasks(cancelCh <-chan struct{}) Error {
-	err := this.scheduler.RunBootTasks(cancelCh)
+// and blocks until all started boot tasks complete or any cancelCh is closed.
+func (this *TaskScheduler) RunBootTasks(cancelChs ...<-chan struct{}) Error {
+	err := this.scheduler.RunBootTasks(cancelChs...)
 	if err == nil {
 		return nil
 	}

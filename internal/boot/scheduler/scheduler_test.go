@@ -734,6 +734,13 @@ var _ = Describe("Scheduler", func() {
 			var cancelOnce sync.Once
 			cancelStarted := make(chan struct{})
 			cancelRelease := make(chan struct{})
+			var releaseCancelOnce sync.Once
+			releaseCancel := func() {
+				releaseCancelOnce.Do(func() {
+					close(cancelRelease)
+				})
+			}
+			defer releaseCancel()
 			var cancelCount atomic.Int32
 			for range 2 {
 				Expect(sCancel.ScheduleBootTask(func() error {
@@ -749,8 +756,7 @@ var _ = Describe("Scheduler", func() {
 			}()
 			Eventually(cancelStarted, time.Second).Should(BeClosed())
 			close(cancelCh)
-			time.Sleep(15 * time.Millisecond)
-			close(cancelRelease)
+			releaseCancel()
 			var cancelErr error
 			Eventually(cancelErrCh, time.Second).Should(Receive(&cancelErr))
 			Expect(cancelErr).To(HaveOccurred())
@@ -758,9 +764,17 @@ var _ = Describe("Scheduler", func() {
 
 			// 2. Stop() during boot task
 			sStop := scheduler.NewScheduler(1)
+			defer sStop.Stop()
 			var stopOnce sync.Once
 			stopStarted := make(chan struct{})
 			stopRelease := make(chan struct{})
+			var releaseStopOnce sync.Once
+			releaseStop := func() {
+				releaseStopOnce.Do(func() {
+					close(stopRelease)
+				})
+			}
+			defer releaseStop()
 			var stopCount atomic.Int32
 			for range 2 {
 				Expect(sStop.ScheduleBootTask(func() error {
@@ -780,25 +794,60 @@ var _ = Describe("Scheduler", func() {
 				sStop.Stop()
 				close(stopDone)
 			}()
-			time.Sleep(15 * time.Millisecond)
-			close(stopRelease)
+			Eventually(sStop.IsStopped, time.Second, time.Millisecond).Should(BeTrue())
+			releaseStop()
 			Eventually(stopDone, time.Second).Should(BeClosed())
 			var stopErr error
 			Eventually(stopErrCh, time.Second).Should(Receive(&stopErr))
 			Expect(stopErr).To(HaveOccurred())
 			Expect(stopCount.Load()).To(Equal(int32(1)))
 
-			// 3. Deterministic TOCTOU recheck after semaphore acquisition
+			// 3. Secondary cancel channel during boot task
+			sCancel2 := scheduler.NewScheduler(1)
+			defer sCancel2.Stop()
+			cancelCh2 := make(chan struct{})
+			var cancel2Once sync.Once
+			cancel2Started := make(chan struct{})
+			cancel2Release := make(chan struct{})
+			var releaseCancel2Once sync.Once
+			releaseCancel2 := func() {
+				releaseCancel2Once.Do(func() {
+					close(cancel2Release)
+				})
+			}
+			defer releaseCancel2()
+			var cancel2Count atomic.Int32
+			for range 2 {
+				Expect(sCancel2.ScheduleBootTask(func() error {
+					cancel2Count.Add(1)
+					cancel2Once.Do(func() { close(cancel2Started) })
+					<-cancel2Release
+					return nil
+				})).NotTo(HaveOccurred())
+			}
+			cancel2ErrCh := make(chan error, 1)
+			go func() {
+				cancel2ErrCh <- sCancel2.RunBootTasks(nil, cancelCh2)
+			}()
+			Eventually(cancel2Started, time.Second).Should(BeClosed())
+			close(cancelCh2)
+			releaseCancel2()
+			var cancel2Err error
+			Eventually(cancel2ErrCh, time.Second).Should(Receive(&cancel2Err))
+			Expect(cancel2Err).To(HaveOccurred())
+			Expect(cancel2Count.Load()).To(Equal(int32(1)))
+
+			// 4. Deterministic TOCTOU recheck after semaphore acquisition
 			sToctou := scheduler.NewScheduler(1)
 			defer sToctou.Stop()
 			alreadyCanceled := make(chan struct{})
 			close(alreadyCanceled)
 			var ran atomic.Bool
 			for range 64 {
-				Expect(scheduler.RunBootTaskInPool(sToctou, alreadyCanceled, func() error {
+				scheduler.RunBootTaskInPool(sToctou, alreadyCanceled, nil, nil, func() error {
 					ran.Store(true)
 					return nil
-				})).NotTo(HaveOccurred())
+				}, func(error) {})
 			}
 			Expect(ran.Load()).To(BeFalse())
 		})
