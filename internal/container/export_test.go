@@ -34,5 +34,12 @@ func ParseScheduledTag(tag reflect.StructTag) Error {
 	return err
 }
 
+// IsBootCanceled reports whether an active Initialize boot phase has had its cancellation channel closed.
+func IsBootCanceled(c *Container) bool {
+	c.runLock.Lock()
+	defer c.runLock.Unlock()
+	return c.boot != nil && c.boot.cancelCh == nil
+}
+
 // DefaultNotifySignalContext exposes signal.NotifyContext for test restoration.
 var DefaultNotifySignalContext = signal.NotifyContext

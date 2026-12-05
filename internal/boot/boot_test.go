@@ -78,7 +78,10 @@ var _ = Describe("BootLoader", func() {
 		Expect(bl.LoggingProperties().Format()).To(Equal(logger.DefaultFormat))
 		Expect(bl.LoggingProperties().MapLevels()).To(BeEmpty())
 		Expect(bl.SchedulerProperties()).NotTo(BeNil())
+		Expect(bl.SchedulerProperties().Enabled()).To(BeTrue())
 		Expect(bl.SchedulerProperties().Pool()).To(Equal(scheduler.DefaultPoolSize))
+		Expect(bl.SchedulerProperties().Launch().Enabled()).To(BeTrue())
+		Expect(bl.SchedulerProperties().Launch().ExitAfter()).To(BeFalse())
 		Expect(bl.Scheduler()).NotTo(BeNil())
 		Expect(bl.Scheduler().PoolSize()).To(Equal(scheduler.DefaultPoolSize))
 		Expect(services.Get().Scheduler).NotTo(BeNil())
@@ -407,5 +410,65 @@ var _ = Describe("BootLoader", func() {
 
 		Eventually(resetDone, time.Second).Should(BeClosed())
 		Eventually(startDone, time.Second).Should(BeClosed())
+	})
+
+	It("proxies boot task scheduling, execution, error preservation, and IsStopped through TaskScheduler", func() {
+		Expect(bl.Boot()).NotTo(HaveOccurred())
+		ts := bl.Scheduler()
+		Expect(ts.IsStopped()).To(BeFalse())
+		Expect(ts.ScheduleBootTask(nil)).To(HaveOccurred())
+
+		var ran atomic.Bool
+		Expect(ts.ScheduleBootTask(func() lang.Error {
+			ran.Store(true)
+			return nil
+		})).NotTo(HaveOccurred())
+		Expect(ts.HasTasks()).To(BeFalse())
+		Expect(ts.RunBootTasks(nil)).NotTo(HaveOccurred())
+		Expect(ran.Load()).To(BeTrue())
+
+		// Verify lang.Error returned from a boot task is preserved directly
+		bl.Reset()
+		Expect(bl.Boot()).NotTo(HaveOccurred())
+		ts = bl.Scheduler()
+		expectedErr := lang.NewError("MigrationError", "migration failed")
+		Expect(ts.ScheduleBootTask(func() lang.Error {
+			return expectedErr
+		})).NotTo(HaveOccurred())
+		gotErr := ts.RunBootTasks(nil)
+		Expect(gotErr).To(Equal(expectedErr))
+		Expect(gotErr.Name()).To(Equal("MigrationError"))
+
+		// Verify panicking with a lang.Error retains panic context while preserving original Error identity and Name
+		bl.Reset()
+		Expect(bl.Boot()).NotTo(HaveOccurred())
+		ts = bl.Scheduler()
+		panickedRaysErr := lang.NewError("MigrationError", "panic migration failure")
+		Expect(ts.ScheduleBootTask(func() lang.Error {
+			panic(panickedRaysErr)
+		})).NotTo(HaveOccurred())
+		gotPanicErr := ts.RunBootTasks()
+		Expect(gotPanicErr).To(HaveOccurred())
+		Expect(gotPanicErr.Name()).To(Equal("PanicError"))
+		Expect(gotPanicErr.Message()).To(ContainSubstring("boot task panicked"))
+		Expect(errors.Is(gotPanicErr, panickedRaysErr)).To(BeTrue())
+		var unwrappedCause *scheduler.BootPanicError
+		Expect(errors.As(gotPanicErr, &unwrappedCause)).To(BeTrue())
+		var origRaysErr lang.Error
+		Expect(errors.As(unwrappedCause.Unwrap(), &origRaysErr)).To(BeTrue())
+		Expect(origRaysErr).To(Equal(panickedRaysErr))
+		Expect(origRaysErr.Name()).To(Equal("MigrationError"))
+
+		// Verify standard error (e.g. canceled channel) is wrapped into lang.Error
+		bl.Reset()
+		Expect(bl.Boot()).NotTo(HaveOccurred())
+		ts = bl.Scheduler()
+		canceledCh := make(chan struct{})
+		close(canceledCh)
+		cancelErr := ts.RunBootTasks(canceledCh)
+		Expect(cancelErr).To(HaveOccurred())
+
+		ts.Stop()
+		Expect(ts.IsStopped()).To(BeTrue())
 	})
 })

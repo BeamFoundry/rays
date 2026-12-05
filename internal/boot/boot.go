@@ -48,7 +48,12 @@ func NewBootLoader() *BootLoader {
 	cfg.LoadDefaultConfigAt(loggingDefaults, "rays.logging")
 
 	schedulerDefaults := map[string]any{
-		"pool": scheduler.DefaultPoolSize,
+		"enabled": true,
+		"pool":    scheduler.DefaultPoolSize,
+		"launch": map[string]any{
+			"enabled":   true,
+			"exitAfter": false,
+		},
 	}
 	//nolint:errcheck // default config load at path cannot fail
 	cfg.LoadDefaultConfigAt(schedulerDefaults, "rays.scheduler")
