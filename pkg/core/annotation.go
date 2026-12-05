@@ -280,3 +280,24 @@ type Server interface {
 type Scheduled interface {
 	_Scheduled()
 }
+
+// LaunchTask is a marker interface for startup tasks executed at the end of [ContainerConfiguration.Initialize],
+// after all Beams are initialized ([BeamPostConstruct.PostConstruct]) and before [ContainerConfiguration.Run] starts
+// the task scheduler or any [BeamRunner].
+//
+// It must be placed in an anonymous struct as the first and only argument of a [Stereotype]d [Singleton] Beam method.
+// The method may return nothing, a standard Go error, or a [github.com/BeamFoundry/rays/pkg/lang.Error].
+//
+// Unlike [Scheduled], [LaunchTask] does not accept any struct tags (no "fixedRate", "fixedDelay", "cron", or "initialDelay").
+// Defining any struct tag on [LaunchTask], or combining [LaunchTask] with [Scheduled] on the same method, fails container initialization.
+//
+// When enabled via "rays.scheduler.launch.enabled" (default: true), all discovered [LaunchTask] methods execute concurrently
+// within the scheduler's worker pool size limit ("rays.scheduler.pool"), and initialization waits until all of them complete.
+// If any [LaunchTask] returns a non-nil error, panics, or is interrupted by SIGINT/SIGTERM, remaining queued launch tasks
+// are canceled, container teardown runs, and [ContainerConfiguration.Initialize] returns the error.
+//
+// Setting "rays.scheduler.launch.exitAfter" to true causes [ContainerConfiguration.Run] to perform teardown and return
+// immediately without starting scheduled tasks or [BeamRunner]s (useful for one-shot migration jobs).
+type LaunchTask interface {
+	_LaunchTask()
+}

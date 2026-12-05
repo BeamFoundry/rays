@@ -19,14 +19,20 @@ const (
 	// DefaultPoolSize is the default maximum number of tasks that can run concurrently.
 	DefaultPoolSize = 10
 
-	errTaskNil = "task function cannot be nil"
+	errTaskNil           = "task function cannot be nil"
+	errSchedulerStopped  = "scheduler is stopped"
+	errSchedulerStarted  = "scheduler is already started"
+	errBootTasksStarted  = "boot tasks already started"
+	errBootTasksCanceled = "boot tasks canceled"
 )
 
 // Scheduler manages concurrent task execution within a fixed-size worker pool,
-// supporting one-shot, delayed, cron, fixed-rate, and fixed-delay tasks.
-// Recurring tasks (CRON, FIXED_RATE, FIXED_DELAY) must be registered before
-// [Scheduler.Start] or [Scheduler.StartAsync] is called; one-shot [Scheduler.LaunchTask]
-// calls are queued before start and executed immediately once started.
+// supporting pre-start boot tasks as well as one-shot, delayed, cron, fixed-rate, and fixed-delay tasks.
+// Boot tasks ([Scheduler.ScheduleBootTask]) and recurring tasks (CRON, FIXED_RATE, FIXED_DELAY)
+// must be registered before [Scheduler.Start] or [Scheduler.StartAsync] is called;
+// [Scheduler.RunBootTasks] executes all registered boot tasks within the worker pool until completion
+// before starting scheduled tasks, while one-shot [Scheduler.LaunchTask] calls are queued before start
+// and executed immediately once started.
 type Scheduler struct {
 	workerLocal routine.ThreadLocal[bool]
 	sem         chan struct{}
@@ -34,9 +40,11 @@ type Scheduler struct {
 	now         func() time.Time
 	logger      atomic.Pointer[logger.Logger]
 	pending     []func()
+	bootTasks   []func() error
 	wg          sync.WaitGroup
 	mu          sync.Mutex
 	poolSize    int
+	booted      bool
 	started     bool
 	stopped     bool
 	hasTasks    bool
@@ -75,9 +83,142 @@ func (this *Scheduler) HasTasks() bool {
 	return this.hasTasks
 }
 
+// IsStopped reports whether [Scheduler.Stop] has been called.
+func (this *Scheduler) IsStopped() bool {
+	return this.isStopped()
+}
+
 // InWorker reports whether the calling goroutine is currently executing a task in this scheduler.
 func (this *Scheduler) InWorker() bool {
 	return this.workerLocal.Get()
+}
+
+// ScheduleBootTask registers a one-shot boot task to be executed by [Scheduler.RunBootTasks]
+// within the scheduler's fixed worker pool before [Scheduler.Start] or [Scheduler.StartAsync].
+func (this *Scheduler) ScheduleBootTask(task func() error) error {
+	if task == nil {
+		return errors.New(errTaskNil)
+	}
+	this.mu.Lock()
+	defer this.mu.Unlock()
+	if this.stopped {
+		return errors.New(errSchedulerStopped)
+	}
+	if this.started {
+		return errors.New(errSchedulerStarted)
+	}
+	if this.booted {
+		return errors.New(errBootTasksStarted)
+	}
+	this.bootTasks = append(this.bootTasks, task)
+	return nil
+}
+
+// BootPanicError represents a panic recovered during boot task execution,
+// retaining panic context while preserving access to any panicked error via [BootPanicError.Unwrap].
+type BootPanicError struct {
+	cause error
+	value any
+}
+
+// Error implements the error interface.
+func (this *BootPanicError) Error() string {
+	if this.cause != nil {
+		return fmt.Sprintf("boot task panicked: %v", this.cause)
+	}
+	return fmt.Sprintf("boot task panicked: %v", this.value)
+}
+
+// Unwrap returns the panicked error cause, or nil if the panic value did not implement error.
+func (this *BootPanicError) Unwrap() error {
+	return this.cause
+}
+
+// RunBootTasks executes all registered boot tasks concurrently within the scheduler's fixed worker pool
+// and blocks until all started boot tasks complete.
+// At most two cancellation channels may be supplied; omitted or nil channels disable external cancellation.
+// If any supplied cancellation channel is closed, [Scheduler.Stop] is called, or any boot task returns a
+// non-nil error or panics, remaining queued boot tasks are not started, in-flight boot tasks are waited on,
+// and the first error is returned.
+// Must be called before [Scheduler.Start] or [Scheduler.StartAsync].
+func (this *Scheduler) RunBootTasks(cancelChs ...<-chan struct{}) error {
+	if len(cancelChs) > 2 {
+		return errors.New("at most two cancel channels are supported")
+	}
+	var cancel1, cancel2 <-chan struct{}
+	if len(cancelChs) > 0 {
+		cancel1 = cancelChs[0]
+	}
+	if len(cancelChs) > 1 {
+		cancel2 = cancelChs[1]
+	}
+
+	this.mu.Lock()
+	if this.stopped {
+		this.mu.Unlock()
+		return errors.New(errSchedulerStopped)
+	}
+	if this.started {
+		this.mu.Unlock()
+		return errors.New(errSchedulerStarted)
+	}
+	if this.booted {
+		this.mu.Unlock()
+		return errors.New(errBootTasksStarted)
+	}
+	this.booted = true
+	tasks := this.bootTasks
+	this.bootTasks = nil
+	if len(tasks) == 0 {
+		this.mu.Unlock()
+		if isChanClosed(cancel1) || isChanClosed(cancel2) {
+			return errors.New(errBootTasksCanceled)
+		}
+		return nil
+	}
+	this.wg.Add(len(tasks))
+	this.mu.Unlock()
+
+	abortCh := make(chan struct{})
+	var abortOnce sync.Once
+	abort := func() {
+		abortOnce.Do(func() {
+			close(abortCh)
+		})
+	}
+
+	var errMu sync.Mutex
+	var firstErr error
+	recordErr := func(err error) {
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		errMu.Unlock()
+		abort()
+	}
+
+	var bootWg sync.WaitGroup
+	bootWg.Add(len(tasks))
+	for _, task := range tasks {
+		go func(fn func() error) {
+			defer this.wg.Done()
+			defer bootWg.Done()
+			this.runBootTaskInPool(cancel1, cancel2, abortCh, fn, recordErr)
+		}(task)
+	}
+	bootWg.Wait()
+
+	if firstErr != nil {
+		return firstErr
+	}
+	if this.isStopped() {
+		return errors.New(errSchedulerStopped)
+	}
+	if isChanClosed(cancel1) || isChanClosed(cancel2) {
+		return errors.New(errBootTasksCanceled)
+	}
+	return nil
 }
 
 // StartAsync transitions the scheduler to the started state and launches all queued tasks
@@ -120,16 +261,20 @@ func (this *Scheduler) Start() {
 }
 
 // Stop signals all scheduled and pending tasks to stop and waits for active tasks to finish
-// without starting any new tasks. Calling Stop multiple times is safe and idempotent.
+// without starting any new tasks (unless invoked from inside a scheduler worker, in which case
+// it signals stop without waiting on its own completion). Calling Stop multiple times is safe and idempotent.
 func (this *Scheduler) Stop() {
 	this.mu.Lock()
 	if !this.stopped {
 		this.stopped = true
 		this.pending = nil
+		this.bootTasks = nil
 		close(this.stopCh)
 	}
 	this.mu.Unlock()
-	this.wg.Wait()
+	if !this.InWorker() {
+		this.wg.Wait()
+	}
 }
 
 // ScheduleCronTask schedules task according to a 6-field cron expression starting with seconds.
@@ -214,10 +359,10 @@ func (this *Scheduler) enqueueScheduled(fn func()) error {
 	this.mu.Lock()
 	defer this.mu.Unlock()
 	if this.stopped {
-		return errors.New("scheduler is stopped")
+		return errors.New(errSchedulerStopped)
 	}
 	if this.started {
-		return errors.New("scheduler is already started")
+		return errors.New(errSchedulerStarted)
 	}
 	this.hasTasks = true
 	this.pending = append(this.pending, fn)
@@ -228,7 +373,7 @@ func (this *Scheduler) enqueueLaunch(fn func()) error {
 	this.mu.Lock()
 	if this.stopped {
 		this.mu.Unlock()
-		return errors.New("scheduler is stopped")
+		return errors.New(errSchedulerStopped)
 	}
 	this.hasTasks = true
 	if !this.started {
@@ -340,6 +485,59 @@ func (this *Scheduler) executeTask(task func()) {
 		}
 	}()
 	task()
+}
+
+func (this *Scheduler) runBootTaskInPool(cancel1, cancel2, abortCh <-chan struct{}, task func() error, onErr func(error)) {
+	select {
+	case <-this.stopCh:
+		return
+	case <-cancel1:
+		return
+	case <-cancel2:
+		return
+	case <-abortCh:
+		return
+	case this.sem <- struct{}{}:
+	}
+	defer func() { <-this.sem }()
+
+	if this.isStopped() || isChanClosed(cancel1) || isChanClosed(cancel2) || isChanClosed(abortCh) {
+		return
+	}
+
+	if err := this.executeBootTask(task); err != nil {
+		onErr(err)
+	}
+}
+
+func isChanClosed(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+func (this *Scheduler) executeBootTask(task func() error) (err error) {
+	this.workerLocal.Set(true)
+	defer this.workerLocal.Remove()
+	defer func() {
+		if r := recover(); r != nil {
+			stack := string(debug.Stack())
+			if lg := this.logger.Load(); lg != nil {
+				lg.Error("Boot task panicked", "panic", r, "stack", stack)
+			} else {
+				slog.Default().Error("Boot task panicked", "panic", r, "stack", stack)
+			}
+			if panicErr, ok := r.(error); ok {
+				err = &BootPanicError{cause: panicErr}
+			} else {
+				err = &BootPanicError{value: r}
+			}
+		}
+	}()
+	return task()
 }
 
 func (this *Scheduler) wait(d time.Duration) bool {

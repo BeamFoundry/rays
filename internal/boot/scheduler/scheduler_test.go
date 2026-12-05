@@ -2,6 +2,7 @@ package scheduler_test
 
 import (
 	"bytes"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -129,6 +130,15 @@ var _ = Describe("Scheduler", func() {
 			s, cleanup := newStartedScheduler(poolSize)
 			defer cleanup()
 
+			bothActive := make(chan struct{})
+			var releaseOnce sync.Once
+			releaseBarrier := func() {
+				releaseOnce.Do(func() {
+					close(bothActive)
+				})
+			}
+			defer releaseBarrier()
+
 			var active atomic.Int32
 			var maxObserved atomic.Int32
 			var completed atomic.Int32
@@ -142,7 +152,10 @@ var _ = Describe("Scheduler", func() {
 							break
 						}
 					}
-					time.Sleep(20 * time.Millisecond)
+					if cur >= poolSize {
+						releaseBarrier()
+					}
+					<-bothActive
 					active.Add(-1)
 					completed.Add(1)
 				})
@@ -582,6 +595,334 @@ var _ = Describe("Scheduler", func() {
 			close(release)
 			Eventually(stopDone, time.Second).Should(BeClosed())
 			Expect(cronRan.Load()).To(BeFalse())
+		})
+	})
+
+	Context("Boot tasks (ScheduleBootTask and RunBootTasks)", func() {
+		It("validates lifecycle transitions, nil tasks, nil/canceled channels, and IsStopped", func() {
+			s := scheduler.NewScheduler(2)
+			Expect(s.IsStopped()).To(BeFalse())
+			Expect(s.ScheduleBootTask(nil)).To(HaveOccurred())
+
+			// Running with nil cancel channel and zero tasks succeeds and marks boot as executed
+			Expect(s.RunBootTasks(nil)).NotTo(HaveOccurred())
+			Expect(s.HasTasks()).To(BeFalse())
+
+			// Duplicate RunBootTasks and ScheduleBootTask after boot are rejected
+			Expect(s.RunBootTasks(nil)).To(HaveOccurred())
+			Expect(s.ScheduleBootTask(func() error { return nil })).To(HaveOccurred())
+
+			// Canceled channel with zero tasks returns cancellation error
+			sCancel := scheduler.NewScheduler(1)
+			defer sCancel.Stop()
+			canceledCh := make(chan struct{})
+			close(canceledCh)
+			Expect(sCancel.RunBootTasks(canceledCh)).To(HaveOccurred())
+
+			// After StartAsync, both ScheduleBootTask and RunBootTasks are rejected
+			sStarted := scheduler.NewScheduler(1)
+			defer sStarted.Stop()
+			Expect(sStarted.StartAsync()).To(BeTrue())
+			Expect(sStarted.ScheduleBootTask(func() error { return nil })).To(HaveOccurred())
+			Expect(sStarted.RunBootTasks(nil)).To(HaveOccurred())
+
+			// After Stop, IsStopped is true and pending boot tasks are dropped
+			sStopped := scheduler.NewScheduler(1)
+			var ran atomic.Bool
+			Expect(sStopped.ScheduleBootTask(func() error {
+				ran.Store(true)
+				return nil
+			})).NotTo(HaveOccurred())
+			sStopped.Stop()
+			Expect(sStopped.IsStopped()).To(BeTrue())
+			Expect(sStopped.ScheduleBootTask(func() error { return nil })).To(HaveOccurred())
+			Expect(sStopped.RunBootTasks(nil)).To(HaveOccurred())
+			Expect(ran.Load()).To(BeFalse())
+			s.Stop()
+			Expect(s.IsStopped()).To(BeTrue())
+		})
+
+		It("enforces pool size, reports InWorker, does not set HasTasks, and runs all boot tasks to completion", func() {
+			const poolSize = 2
+			const totalTasks = 6
+
+			s := scheduler.NewScheduler(poolSize)
+			defer s.Stop()
+
+			bothActive := make(chan struct{})
+			var releaseOnce sync.Once
+			releaseBarrier := func() {
+				releaseOnce.Do(func() {
+					close(bothActive)
+				})
+			}
+			defer releaseBarrier()
+
+			var active atomic.Int32
+			var maxObserved atomic.Int32
+			var completed atomic.Int32
+			var inWorkerCount atomic.Int32
+
+			for range totalTasks {
+				Expect(s.ScheduleBootTask(func() error {
+					if s.InWorker() {
+						inWorkerCount.Add(1)
+					}
+					cur := active.Add(1)
+					for {
+						prev := maxObserved.Load()
+						if cur <= prev || maxObserved.CompareAndSwap(prev, cur) {
+							break
+						}
+					}
+					if cur >= poolSize {
+						releaseBarrier()
+					}
+					<-bothActive
+					active.Add(-1)
+					completed.Add(1)
+					return nil
+				})).NotTo(HaveOccurred())
+			}
+
+			Expect(s.HasTasks()).To(BeFalse())
+			bootErrCh := make(chan error, 1)
+			bootDone := make(chan struct{})
+			go func() {
+				defer close(bootDone)
+				bootErrCh <- s.RunBootTasks(nil)
+			}()
+			defer func() {
+				releaseBarrier()
+				<-bootDone
+			}()
+
+			var bootErr error
+			Eventually(bootErrCh, time.Second).Should(Receive(&bootErr))
+			Expect(bootErr).NotTo(HaveOccurred())
+			Expect(completed.Load()).To(Equal(int32(totalTasks)))
+			Expect(inWorkerCount.Load()).To(Equal(int32(totalTasks)))
+			Expect(maxObserved.Load()).To(Equal(int32(poolSize)))
+			Expect(s.InWorker()).To(BeFalse())
+			Expect(s.HasTasks()).To(BeFalse())
+		})
+
+		It("cancels remaining queued boot tasks on first error and returns the error", func() {
+			s := scheduler.NewScheduler(1)
+			defer s.Stop()
+
+			boom := errors.New("boot failed")
+			var started atomic.Int32
+
+			for range 4 {
+				Expect(s.ScheduleBootTask(func() error {
+					started.Add(1)
+					time.Sleep(15 * time.Millisecond)
+					return boom
+				})).NotTo(HaveOccurred())
+			}
+
+			err := s.RunBootTasks(nil)
+			Expect(err).To(MatchError(boom))
+			Expect(started.Load()).To(Equal(int32(1)))
+		})
+
+		It("recovers boot task panics with both default slog and custom logger without leaking pool slots", func() {
+			// Default slog path with string panic
+			sDefault := scheduler.NewScheduler(1)
+			defer sDefault.Stop()
+			Expect(sDefault.ScheduleBootTask(func() error {
+				panic("boot string boom")
+			})).NotTo(HaveOccurred())
+			err := sDefault.RunBootTasks(nil)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("boot string boom"))
+
+			// Custom logger path with error panic
+			sCustom := scheduler.NewScheduler(1)
+			defer sCustom.Stop()
+			var buf bytes.Buffer
+			customLogger := logger.NewLogger()
+			customLogger.SetOutput(&buf)
+			sCustom.SetLogger(customLogger)
+
+			panicErr := errors.New("boot error boom")
+			Expect(sCustom.ScheduleBootTask(func() error {
+				panic(panicErr)
+			})).NotTo(HaveOccurred())
+			err = sCustom.RunBootTasks(nil)
+			Expect(err).To(MatchError(panicErr))
+			Expect(err.Error()).To(ContainSubstring("boot task panicked: boot error boom"))
+			Expect(buf.String()).To(ContainSubstring("boot error boom"))
+
+			// Verify pool slot was released after panic
+			done := make(chan struct{})
+			Expect(sCustom.StartAsync()).To(BeTrue())
+			Expect(sCustom.LaunchTask(func() {
+				close(done)
+			})).NotTo(HaveOccurred())
+			Eventually(done, time.Second).Should(BeClosed())
+		})
+
+		It("aborts queued boot tasks when cancelCh is closed or Stop is called, and skips on post-sem TOCTOU", func() {
+			// 1. External cancellation during boot task
+			sCancel := scheduler.NewScheduler(1)
+			defer sCancel.Stop()
+			cancelCh := make(chan struct{})
+			var cancelOnce sync.Once
+			cancelStarted := make(chan struct{})
+			cancelRelease := make(chan struct{})
+			var releaseCancelOnce sync.Once
+			releaseCancel := func() {
+				releaseCancelOnce.Do(func() {
+					close(cancelRelease)
+				})
+			}
+			defer releaseCancel()
+			var cancelCount atomic.Int32
+			for range 2 {
+				Expect(sCancel.ScheduleBootTask(func() error {
+					cancelCount.Add(1)
+					cancelOnce.Do(func() { close(cancelStarted) })
+					<-cancelRelease
+					return nil
+				})).NotTo(HaveOccurred())
+			}
+			cancelErrCh := make(chan error, 1)
+			go func() {
+				cancelErrCh <- sCancel.RunBootTasks(cancelCh)
+			}()
+			Eventually(cancelStarted, time.Second).Should(BeClosed())
+			close(cancelCh)
+			releaseCancel()
+			var cancelErr error
+			Eventually(cancelErrCh, time.Second).Should(Receive(&cancelErr))
+			Expect(cancelErr).To(HaveOccurred())
+			Expect(cancelCount.Load()).To(Equal(int32(1)))
+
+			// 2. Stop() during boot task
+			sStop := scheduler.NewScheduler(1)
+			defer sStop.Stop()
+			var stopOnce sync.Once
+			stopStarted := make(chan struct{})
+			stopRelease := make(chan struct{})
+			var releaseStopOnce sync.Once
+			releaseStop := func() {
+				releaseStopOnce.Do(func() {
+					close(stopRelease)
+				})
+			}
+			defer releaseStop()
+			var stopCount atomic.Int32
+			for range 2 {
+				Expect(sStop.ScheduleBootTask(func() error {
+					stopCount.Add(1)
+					stopOnce.Do(func() { close(stopStarted) })
+					<-stopRelease
+					return nil
+				})).NotTo(HaveOccurred())
+			}
+			stopErrCh := make(chan error, 1)
+			go func() {
+				stopErrCh <- sStop.RunBootTasks(nil)
+			}()
+			Eventually(stopStarted, time.Second).Should(BeClosed())
+			stopDone := make(chan struct{})
+			go func() {
+				sStop.Stop()
+				close(stopDone)
+			}()
+			Eventually(sStop.IsStopped, time.Second, time.Millisecond).Should(BeTrue())
+			releaseStop()
+			Eventually(stopDone, time.Second).Should(BeClosed())
+			var stopErr error
+			Eventually(stopErrCh, time.Second).Should(Receive(&stopErr))
+			Expect(stopErr).To(HaveOccurred())
+			Expect(stopCount.Load()).To(Equal(int32(1)))
+
+			// 3. Secondary cancel channel during boot task
+			sCancel2 := scheduler.NewScheduler(1)
+			defer sCancel2.Stop()
+			cancelCh2 := make(chan struct{})
+			var cancel2Once sync.Once
+			cancel2Started := make(chan struct{})
+			cancel2Release := make(chan struct{})
+			var releaseCancel2Once sync.Once
+			releaseCancel2 := func() {
+				releaseCancel2Once.Do(func() {
+					close(cancel2Release)
+				})
+			}
+			defer releaseCancel2()
+			var cancel2Count atomic.Int32
+			for range 2 {
+				Expect(sCancel2.ScheduleBootTask(func() error {
+					cancel2Count.Add(1)
+					cancel2Once.Do(func() { close(cancel2Started) })
+					<-cancel2Release
+					return nil
+				})).NotTo(HaveOccurred())
+			}
+			cancel2ErrCh := make(chan error, 1)
+			go func() {
+				cancel2ErrCh <- sCancel2.RunBootTasks(nil, cancelCh2)
+			}()
+			Eventually(cancel2Started, time.Second).Should(BeClosed())
+			close(cancelCh2)
+			releaseCancel2()
+			var cancel2Err error
+			Eventually(cancel2ErrCh, time.Second).Should(Receive(&cancel2Err))
+			Expect(cancel2Err).To(HaveOccurred())
+			Expect(cancel2Count.Load()).To(Equal(int32(1)))
+
+			// 4. Deterministic TOCTOU recheck after semaphore acquisition
+			sToctou := scheduler.NewScheduler(1)
+			defer sToctou.Stop()
+			alreadyCanceled := make(chan struct{})
+			close(alreadyCanceled)
+			var ran atomic.Bool
+			for range 64 {
+				scheduler.RunBootTaskInPool(sToctou, alreadyCanceled, nil, nil, func() error {
+					ran.Store(true)
+					return nil
+				}, func(error) {})
+			}
+			Expect(ran.Load()).To(BeFalse())
+		})
+
+		It("rejects more than two cancel channels without claiming the boot queue", func() {
+			s := scheduler.NewScheduler(1)
+			defer s.Stop()
+			var ran atomic.Bool
+			Expect(s.ScheduleBootTask(func() error {
+				ran.Store(true)
+				return nil
+			})).NotTo(HaveOccurred())
+
+			Expect(s.RunBootTasks(nil, nil, nil)).To(HaveOccurred())
+			Expect(ran.Load()).To(BeFalse())
+
+			// Queue must still be intact and runnable after rejected call
+			Expect(s.RunBootTasks()).NotTo(HaveOccurred())
+			Expect(ran.Load()).To(BeTrue())
+		})
+
+		It("allows a boot worker to call Stop without deadlocking and prevents queued tasks from starting", func() {
+			s := scheduler.NewScheduler(1)
+			defer s.Stop()
+			var started atomic.Int32
+			for range 2 {
+				Expect(s.ScheduleBootTask(func() error {
+					started.Add(1)
+					s.Stop()
+					return nil
+				})).NotTo(HaveOccurred())
+			}
+
+			err := s.RunBootTasks()
+			Expect(err).To(HaveOccurred())
+			Expect(s.IsStopped()).To(BeTrue())
+			Expect(started.Load()).To(Equal(int32(1)))
 		})
 	})
 })
