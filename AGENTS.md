@@ -45,13 +45,16 @@ Underscore-import (`_`) both external Rays modules and your own application pack
 
 - **Profile Suffix Convention & Filename Rules**: For **application** configuration files loaded via `AddConfigFS`,
   YAML files (`.yaml` / `.yml`) follow `<name>.yaml` (always loaded) and `<name>-<profile>.yaml` (loaded on top when
-  `<profile>` is active, overriding base values). The loader matches base names against `[a-z][_a-zA-Z]+` and splits on
-  the first hyphen (`-`), which imposes three constraints:
+  `<profile>` is active, overriding base values). The loader matches base names against `[a-z][_a-zA-Z]+`, splits on
+  the first hyphen (`-`), and does not anchor the end of the filename, which imposes these rules:
   - Base filenames must start with a lowercase letter, be **at least two characters** long, and contain **no digits**
     (single-character names, uppercase-leading names, or names with digits such as `v1.yaml` or `app2.yaml` are
     silently skipped).
   - Base filenames must not contain hyphens — a hyphenated filename such as `my-app.yaml` is interpreted as a profile
     file for the `app` profile rather than an always-loaded base file.
+  - Because the filename pattern is not end-anchored, `AddConfigFS` also parses files whose names start with a valid
+    base configuration name and continue with other text (such as `app.yaml.bak`) as base configuration files; operators
+    should remove backup copies from configuration directories.
   - Profile-specific loading applies only to application configs (`AddConfigFS`). `AddDefaultConfigFS` discards the
     parsed profile, so default-FS files such as `config-test.yaml` always load regardless of whether `test` is active.
 - **Module / Autoconfig Convention (`internal/autoconfig/config`)**: Rays itself and Rays extension modules place their
@@ -310,9 +313,9 @@ type KafkaConfig struct {
   `lang.Enum[T]`), slices of primitives, nested structs, or maps with scalar/convertible values (excluding slices of
   `encoding.TextUnmarshaler` / `lang.Enum[T]` structs, whose scalar YAML elements are skipped during slice binding, and
   slices of maps whose value type is a nested struct or nested map such as `[]map[string]Book`), and maps keyed by
-  `string` (for any supported value type) or by `encoding.TextUnmarshaler` (for scalar/convertible values only —
-  non-`string` `TextUnmarshaler` keys are not supported when the map value is a nested struct, struct pointer, or nested
-  map).
+  `string` (for scalar/convertible values, nested structs, struct pointers, or nested maps — excluding slice value
+  types) or by `encoding.TextUnmarshaler` (for scalar/convertible values only — non-`string` `TextUnmarshaler` keys are
+  not supported when the map value is a nested struct, struct pointer, or nested map).
 - **Validation**: Uses `github.com/go-playground/validator/v10` via `validate:"..."` tags. Internally, Rays builds an
   exported shadow struct via reflection so private fields can be validated. In **cross-field** validation tags (e.g.,
   `gtfield=...`), reference the capitalized field name; reported validation errors still display the original private
@@ -573,8 +576,9 @@ can be injected directly (``txManager TransactionManager `@:"Inject"` ``).
 - **Imperative Control**: `Start()`, `IsActive()`, `Commit()`, `Rollback()`, `defer End()`. (`End()` auto-rolls back if
   neither `Commit()` nor `Rollback()` was called.) Providers commit sequentially and multi-provider commits are **not
   atomic**: if a provider's `Commit()` fails, earlier providers remain committed while rollback of the failing provider
-  and any later uncommitted providers is **best-effort** — rollback failures are logged, `Commit()` returns the original
-  commit error, and `End()` does not retry the rollback.
+  and any later uncommitted providers is **best-effort** — with `DefaultTransactionManager{}.New()`, rollback failures
+  are logged only when a logger is injected (without one, `Commit()` returns the original commit error without logging
+  the rollback error), and `End()` does not retry the rollback.
 - **Cross-Provider Error Propagation**: `SetError(err)` records the error and **immediately rolls back all enlisted
   providers** on the current goroutine; `Error()` retrieves it.
 
