@@ -2,6 +2,6 @@ rays:
   scheduler:
     enabled: true
     pool: 10
-    launch:
+    init:
       enabled: true
       exitAfter: false

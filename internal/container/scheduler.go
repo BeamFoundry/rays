@@ -32,7 +32,7 @@ type pendingScheduledTask struct {
 	spec       scheduledSpec
 }
 
-type pendingLaunchTask struct {
+type pendingInitializingTask struct {
 	beamType   reflect.Type
 	task       func() Error
 	methodName string
@@ -41,7 +41,7 @@ type pendingLaunchTask struct {
 func (this *Container) registerSchedulerTasks() Error {
 	singleton := BeamScope{}.New().SINGLETON
 	errType := reflect.TypeFor[error]()
-	var launchTasks []pendingLaunchTask
+	var initTasks []pendingInitializingTask
 	var scheduledTasks []pendingScheduledTask
 
 	for _, beam := range this.GetAllBeams() {
@@ -61,21 +61,21 @@ func (this *Container) registerSchedulerTasks() Error {
 				continue
 			}
 
-			scheduledField := FindFieldWithAnnotation[Scheduled](aType)
-			launchField := FindFieldWithAnnotation[LaunchTask](aType)
-			if scheduledField == nil && launchField == nil {
+			scheduledField := FindFieldWithAnnotation[ScheduledTask](aType)
+			initField := FindFieldWithAnnotation[InitializingTask](aType)
+			if scheduledField == nil && initField == nil {
 				continue
 			}
-			if scheduledField != nil && launchField != nil {
-				return NewError("InitializationError", "Method cannot declare both Scheduled and LaunchTask annotations", "beam", beam.Type(), "method", mt.Name)
+			if scheduledField != nil && initField != nil {
+				return NewError("InitializationError", "Method cannot declare both ScheduledTask and InitializingTask annotations", "beam", beam.Type(), "method", mt.Name)
 			}
 
-			if launchField != nil {
+			if initField != nil {
 				if mt.Type.NumOut() > 1 || (mt.Type.NumOut() == 1 && !mt.Type.Out(0).Implements(errType)) {
-					return NewError("InitializationError", "LaunchTask method must return nothing, error, or Error", "beam", beam.Type(), "method", mt.Name)
+					return NewError("InitializationError", "InitializingTask method must return nothing, error, or Error", "beam", beam.Type(), "method", mt.Name)
 				}
-				if launchField.Tag != "" {
-					return NewError("InitializationError", "LaunchTask annotation does not support struct tags", "beam", beam.Type(), "method", mt.Name, "tag", string(launchField.Tag))
+				if initField.Tag != "" {
+					return NewError("InitializationError", "InitializingTask annotation does not support struct tags", "beam", beam.Type(), "method", mt.Name, "tag", string(initField.Tag))
 				}
 				if !this.launchTasksEnabled() {
 					continue
@@ -90,11 +90,11 @@ func (this *Container) registerSchedulerTasks() Error {
 				args := []reflect.Value{aValue}
 				beamType := beam.Type()
 				methodName := mt.Name
-				launchTasks = append(launchTasks, pendingLaunchTask{
+				initTasks = append(initTasks, pendingInitializingTask{
 					beamType:   beamType,
 					methodName: methodName,
 					task: func() Error {
-						err := extractLaunchTaskError(methodVal.Call(args))
+						err := extractInitializingTaskError(methodVal.Call(args))
 						if err != nil {
 							err.LogError("beam", beamType, "method", methodName)
 						}
@@ -135,8 +135,8 @@ func (this *Container) registerSchedulerTasks() Error {
 	}
 
 	sched := this.Scheduler()
-	for _, entry := range launchTasks {
-		services.Get().Logger.Debug("Registering boot LaunchTask", "beam", entry.beamType, "method", entry.methodName)
+	for _, entry := range initTasks {
+		services.Get().Logger.Debug("Registering InitializingTask", "beam", entry.beamType, "method", entry.methodName)
 		if err := sched.ScheduleBootTask(entry.task); err != nil {
 			sched.Stop()
 			return err
@@ -153,7 +153,7 @@ func (this *Container) registerSchedulerTasks() Error {
 				err = sched.ScheduleTask(entry.task, entry.spec.scheduleType, entry.spec.param)
 			}
 		} else {
-			services.Get().Logger.Debug("Registering launch task", "beam", entry.beamType, "method", entry.methodName, "initialDelay", entry.spec.initialDelay)
+			services.Get().Logger.Debug("Registering one-shot background task", "beam", entry.beamType, "method", entry.methodName, "initialDelay", entry.spec.initialDelay)
 			if entry.spec.initialDelay != "" {
 				err = sched.LaunchTaskWithInitialDelay(entry.task, entry.spec.initialDelay)
 			} else {
@@ -169,7 +169,7 @@ func (this *Container) registerSchedulerTasks() Error {
 	return nil
 }
 
-func extractLaunchTaskError(ret []reflect.Value) Error {
+func extractInitializingTaskError(ret []reflect.Value) Error {
 	if len(ret) == 0 {
 		return nil
 	}
@@ -180,7 +180,7 @@ func extractLaunchTaskError(ret []reflect.Value) Error {
 		}
 		raw := val.Interface()
 		if utils.IsNil(raw) {
-			return NewError("LaunchTaskError", fmt.Sprintf("LaunchTask returned non-nil %s with nil value (%T)", val.Type(), raw))
+			return NewError("InitializingTaskError", fmt.Sprintf("InitializingTask returned non-nil %s with nil value (%T)", val.Type(), raw))
 		}
 	} else if utils.IsNil(val.Interface()) {
 		return nil
@@ -202,13 +202,13 @@ func parseScheduledTag(tag reflect.StructTag) (scheduledSpec, Error) {
 	for remaining != "" {
 		colonIdx := strings.IndexByte(remaining, ':')
 		if colonIdx <= 0 || colonIdx+1 >= len(remaining) || remaining[colonIdx+1] != '"' {
-			return scheduledSpec{}, NewError("InitializationError", "Invalid Scheduled struct tag syntax", "tag", string(tag))
+			return scheduledSpec{}, NewError("InitializationError", "Invalid ScheduledTask struct tag syntax", "tag", string(tag))
 		}
 		key := remaining[:colonIdx]
 		rest := remaining[colonIdx+2:]
 		before, after, ok := strings.Cut(rest, "\"")
 		if !ok {
-			return scheduledSpec{}, NewError("InitializationError", "Invalid Scheduled struct tag syntax", "tag", string(tag))
+			return scheduledSpec{}, NewError("InitializationError", "Invalid ScheduledTask struct tag syntax", "tag", string(tag))
 		}
 		val := before
 		remaining = strings.TrimSpace(after)
@@ -232,12 +232,12 @@ func parseScheduledTag(tag reflect.StructTag) (scheduledSpec, Error) {
 		case "initialDelay":
 			spec.initialDelay = val
 		default:
-			return scheduledSpec{}, NewError("InitializationError", "Unsupported struct tag on Scheduled annotation", "key", key)
+			return scheduledSpec{}, NewError("InitializationError", "Unsupported struct tag on ScheduledTask annotation", "key", key)
 		}
 	}
 
 	if matched > 1 {
-		return scheduledSpec{}, NewError("InitializationError", "Scheduled annotation must specify at most one of cron, fixedRate, or fixedDelay")
+		return scheduledSpec{}, NewError("InitializationError", "ScheduledTask annotation must specify at most one of cron, fixedRate, or fixedDelay")
 	}
 
 	return spec, nil

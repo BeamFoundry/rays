@@ -358,7 +358,7 @@ func (this *Container) Initialize() Error {
 	}
 
 	services.Get().Logger.Info("All beam initialized")
-	// Look for LaunchTask and Scheduled tasks.
+	// Look for InitializingTask and ScheduledTask tasks.
 	if err := this.registerSchedulerTasks(); err != nil {
 		//nolint:errcheck // Teardown errors are already logged inside cleanup
 		_ = this.Shutdown()
@@ -396,7 +396,7 @@ func (this *Container) Initialize() Error {
 
 		if bootErr != nil || shutdownRequested {
 			if bootErr != nil {
-				services.Get().Logger.Error("LaunchTask failed, aborting Initialize()", "error", bootErr)
+				services.Get().Logger.Error("InitializingTask failed, aborting Initialize()", "error", bootErr)
 			}
 			state.teardownErr = this.Shutdown()
 			close(state.done)
@@ -416,11 +416,11 @@ func (this *Container) schedulerEnabled() bool {
 }
 
 func (this *Container) launchTasksEnabled() bool {
-	return this.SchedulerProperties().Launch().Enabled()
+	return this.SchedulerProperties().Init().Enabled()
 }
 
 func (this *Container) exitAfterLaunchTasks() bool {
-	return this.SchedulerProperties().Launch().ExitAfter()
+	return this.SchedulerProperties().Init().ExitAfter()
 }
 
 func (this *Container) filterConditionalBeams() {
@@ -514,7 +514,7 @@ func (this *Container) Reset() {
 
 // Run starts the task scheduler (when enabled) and all [BeamRunner] Beams, blocking until all runners exit,
 // an OS termination signal (SIGINT/SIGTERM) arrives, or [Container.Shutdown] is invoked.
-// When "rays.scheduler.launch.exitAfter" is true, Run skips starting the scheduler and [BeamRunner]s,
+// When "rays.scheduler.init.exitAfter" is true, Run skips starting the scheduler and [BeamRunner]s,
 // executes container teardown, and returns immediately.
 // Run aborts without starting tasks or runners if the container is not initialized, has already been
 // started or shut down (until [Container.Reset] is called), or if the scheduler is already stopped.
@@ -629,7 +629,7 @@ func isClosed(ch <-chan struct{}) bool {
 // [BeamPreDestroy.PreDestroy] followed by [BeamShutdown.Shutdown] on initialized singleton Beams).
 //
 // Teardown executes at most once per initialization cycle (until [Container.Reset] is called):
-//   - If [LaunchTask] boot tasks are running in [Container.Initialize], Shutdown cancels remaining
+//   - If [InitializingTask] boot tasks are running in [Container.Initialize], Shutdown cancels remaining
 //     boot tasks (returning nil immediately if invoked from inside a scheduler worker so active
 //     tasks can finish without deadlocking, or waiting for boot tasks and teardown to complete
 //     when invoked externally).

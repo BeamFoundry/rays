@@ -22,20 +22,20 @@ type ScheduleTypeEnum struct {
 	FIXED_DELAY ScheduleType
 }
 
-// LaunchTaskProperties holds configuration properties under the "rays.scheduler.launch" namespace.
-type LaunchTaskProperties struct {
+// InitTaskProperties holds configuration properties under the "rays.scheduler.init" namespace.
+type InitTaskProperties struct {
 	enabled   bool
 	exitAfter bool
 }
 
-// Enabled reports whether [LaunchTask] boot tasks are enabled.
-func (this *LaunchTaskProperties) Enabled() bool {
+// Enabled reports whether [InitializingTask] boot tasks are enabled.
+func (this *InitTaskProperties) Enabled() bool {
 	return this.enabled
 }
 
-// ExitAfter reports whether [Container.Run] should return immediately after [LaunchTask] execution
+// ExitAfter reports whether [Container.Run] should return immediately after [InitializingTask] execution
 // without starting scheduled tasks or [BeamRunner]s.
-func (this *LaunchTaskProperties) ExitAfter() bool {
+func (this *InitTaskProperties) ExitAfter() bool {
 	return this.exitAfter
 }
 
@@ -45,7 +45,7 @@ type SchedulerProperties struct {
 	// Maximum number of tasks that can run concurrently in the scheduler pool.
 	// Defaults to scheduler.DefaultPoolSize.
 	pool    int `validate:"gte=1"`
-	launch  LaunchTaskProperties
+	init    InitTaskProperties
 	enabled bool
 }
 
@@ -56,14 +56,14 @@ func (this *SchedulerProperties) Pool() int {
 	return this.pool
 }
 
-// Enabled reports whether [Scheduled] tasks are enabled.
+// Enabled reports whether [ScheduledTask] tasks are enabled.
 func (this *SchedulerProperties) Enabled() bool {
 	return this.enabled
 }
 
-// Launch returns the [LaunchTask] configuration properties.
-func (this *SchedulerProperties) Launch() *LaunchTaskProperties {
-	return &this.launch
+// Init returns the [InitializingTask] configuration properties.
+func (this *SchedulerProperties) Init() *InitTaskProperties {
+	return &this.init
 }
 
 // TaskScheduler proxies [scheduler.Scheduler] using the [ScheduleType] enum and Rays [Error].
