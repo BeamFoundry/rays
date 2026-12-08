@@ -50,7 +50,7 @@ func NewBootLoader() *BootLoader {
 	schedulerDefaults := map[string]any{
 		"enabled": true,
 		"pool":    scheduler.DefaultPoolSize,
-		"launch": map[string]any{
+		"init": map[string]any{
 			"enabled":   true,
 			"exitAfter": false,
 		},
