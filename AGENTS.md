@@ -44,17 +44,21 @@ Underscore-import (`_`) both external Rays modules and your own application pack
 ### Configuration YAML Files, Profiles, and `internal/autoconfig/config`
 
 - **Profile Suffix Convention**: YAML files (`.yaml` / `.yml`) follow `<name>.yaml` (always loaded) and
-  `<name>-<profile>.yaml` (loaded on top when `<profile>` is active, overriding base values).
+  `<name>-<profile>.yaml` (loaded on top when `<profile>` is active, overriding base values). Because the loader splits
+  on the first hyphen (`-`), base filenames must not contain hyphens — a hyphenated filename such as `my-app.yaml` is
+  interpreted as a profile file for the `app` profile rather than an always-loaded base file.
 - **Module / Autoconfig Convention (`internal/autoconfig/config`)**: Rays itself and Rays extension modules place their
   default YAML configuration files in `internal/autoconfig/config/`, embed them in `internal/autoconfig/autoconfig.go`,
   register them with `AddDefaultConfigFS` inside `init()`, and underscore-import `internal/autoconfig` from the module's
-  root package:
+  root package.
+
+  Inside the `rays` module itself:
   ```go
   package autoconfig
 
   import (
       "embed"
-      "github.com/BeamFoundry/rays/internal/container" // or rays.ApplicationContext() in external modules
+      "github.com/BeamFoundry/rays/internal/container"
   )
 
   //go:embed config/*.yaml
@@ -62,6 +66,24 @@ Underscore-import (`_`) both external Rays modules and your own application pack
 
   func init() {
       _ = container.GetContainer().AddDefaultConfigFS(configFS)
+  }
+  ```
+
+  Inside an external extension module (external modules **cannot** import `github.com/BeamFoundry/rays/internal/container`
+  due to Go's `internal` package visibility rules, so they must use `rays.ApplicationContext()`):
+  ```go
+  package autoconfig
+
+  import (
+      "embed"
+      "github.com/BeamFoundry/rays"
+  )
+
+  //go:embed config/*.yaml
+  var configFS embed.FS
+
+  func init() {
+      _ = rays.ApplicationContext().AddDefaultConfigFS(configFS)
   }
   ```
   Default configs added via `AddDefaultConfigFS` / `LoadDefaultConfig` / `LoadDefaultConfigAt` are preserved across container resets in tests.
@@ -80,7 +102,6 @@ import (
 
     flag "github.com/spf13/pflag"
     "github.com/BeamFoundry/rays"
-    . "github.com/BeamFoundry/rays/pkg/lang"
 
     // Underscore-import external Rays modules to trigger their autoconfig init()
     _ "github.com/BeamFoundry/rays-fiber"
@@ -279,7 +300,9 @@ type KafkaConfig struct {
   `yaml:"..."` tags are **not honored**.
 - **Supported Types**: All numeric types, `bool`, `string`, `*string`, `time.Duration` (parsed via
   `time.ParseDuration`), nested structs & struct pointers, structs implementing `encoding.TextUnmarshaler` (including
-  `lang.Enum[T]`), slices of the above, and maps keyed by `string` or `encoding.TextUnmarshaler`.
+  `lang.Enum[T]`), slices of primitives, nested structs, or maps (excluding slices of `encoding.TextUnmarshaler` /
+  `lang.Enum[T]` structs, whose scalar YAML elements are skipped during slice binding), and maps keyed by `string` or
+  `encoding.TextUnmarshaler`.
 - **Validation**: Uses `github.com/go-playground/validator/v10` via `validate:"..."` tags. Internally, Rays builds an
   exported shadow struct via reflection so private fields can be validated. In **cross-field** validation tags (e.g.,
   `gtfield=...`), reference the capitalized field name; reported validation errors still display the original private
@@ -329,7 +352,10 @@ not embed a Rays `Stereotype`.
     ```
 - **Prototype Factory Methods**: Adding `ctx context.Context` as the parameter (alone, or as the second parameter after
   the anonymous struct) automatically registers the provided Beam with `PROTOTYPE` scope and passes the creation
-  `context.Context` on every invocation.
+  `context.Context` on every request-time invocation (e.g., via `Foundry[T].Forge(ctx)` or injection). Note that
+  `Container.Initialize()` also invokes each factory once at startup with `context.Background()` (which contains no
+  request data); returning `nil` causes the container to unregister the Beam so later requests cannot obtain it, so
+  prototype factories must return a non-nil default/placeholder instance for that startup call.
 
 ### Conditionals (`BeamConditional`)
 
@@ -463,7 +489,9 @@ Built on Go's `log/slog`, extended with `Trace` (`-8`) and `Fatal` (`12`) levels
   a Beam (``logger Logging `@:"Inject"` ``), Rays reads `PrototypeContextParentType` / `PrototypeContextParentInstance`
   from `ctx` and returns a logger whose level is resolved from `rays.logging.loggers`:
 - **Exact package**: `myrepo/myapp/pkg/config: DEBUG` (applies only to that package).
-- **Package tree (trailing `/`)**: `myrepo/myapp/: INFO` (applies to that package and all subpackages).
+- **Package tree (trailing `/`)**: `myrepo/myapp/: INFO` matches subpackages under `myrepo/myapp/` (not the root
+  `myrepo/myapp` package itself); include a separate exact-package key (`myrepo/myapp: INFO`) alongside
+  `myrepo/myapp/: INFO` so both the package itself and its subpackages receive the configured level.
 - **Specific struct**: `myrepo/myapp/pkg/service/PaymentService: TRACE` (applies only to `PaymentService`).
 
 ### Configuration & Pre-Declared Formats
@@ -479,6 +507,7 @@ rays:
     color: AUTO          # AUTO (TTY) | ON | OFF (default: AUTO)
     format: "..."        # Compiled AST pattern layout (used when handler: CUSTOM)
     loggers:
+      myrepo/myapp: INFO
       myrepo/myapp/: INFO
       myrepo/myapp/pkg/service/PaymentService: TRACE
 ```
@@ -493,8 +522,9 @@ rays:
 - `CUSTOM` — uses the compiled AST pattern layout engine (`%time`, `%level`, `%source`, `%msg`, `%host`, `%attr`, `%grp`, `%nl`, `%clr(...){styles}`).
 
 **Handler Decoration**: Use `ctx.WrapLoggingHandler(func(next slog.Handler) slog.Handler { ... })` to wrap the active
-handler (e.g., for OpenTelemetry/trace ID enrichment) dynamically across the root logger, `slog.Default()`, and all
-cloned per-type loggers.
+handler (e.g., for OpenTelemetry/trace ID enrichment) across the root logger, `slog.Default()`, and all cloned per-type
+loggers. Wrappers must be registered before initialization completes; later calls to `Container.WrapLoggingHandler` are
+ignored.
 
 ---
 
@@ -528,7 +558,9 @@ can be injected directly (``txManager TransactionManager `@:"Inject"` ``).
   Automatically runs `Start()`, commits on success, or rolls back on returned `Error`, panic, or any provider
   `SetError(err)`, and always calls `End()`.
 - **Imperative Control**: `Start()`, `IsActive()`, `Commit()`, `Rollback()`, `defer End()`. (`End()` auto-rolls back if
-  neither `Commit()` nor `Rollback()` was called.)
+  neither `Commit()` nor `Rollback()` was called.) Providers commit sequentially and multi-provider commits are **not
+  atomic**: if a provider's `Commit()` fails, earlier providers remain committed while the failing provider and any
+  later uncommitted providers roll back.
 - **Cross-Provider Error Propagation**: `SetError(err)` records the error and **immediately rolls back all enlisted
   providers** on the current goroutine; `Error()` retrieves it.
 
