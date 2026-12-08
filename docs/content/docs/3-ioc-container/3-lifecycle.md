@@ -111,13 +111,13 @@ func (e *EmailWorker) PostConstruct() Error {
 }
 ```
 
-### Startup Tasks (`LaunchTask`)
+### Startup Tasks (`InitializingTask`)
 
-At the end of `ctx.Initialize()` — strictly after all Beams have been wired and every `PostConstruct()` hook has completed — Rays executes all singleton `Stereotype` Beam methods annotated with `LaunchTask` concurrently within the configured scheduler worker pool (`rays.scheduler.pool`).
+At the end of `ctx.Initialize()` — strictly after all Beams have been wired and every `PostConstruct()` hook has completed — Rays executes all singleton `Stereotype` Beam methods annotated with `InitializingTask` concurrently within the configured scheduler worker pool (`rays.scheduler.pool`).
 
-Use `LaunchTask` for one-shot boot operations such as database schema migrations or cache warming that must finish before `ctx.Run()` starts background `Scheduled` tasks or long-running `BeamRunner`s (such as HTTP servers).
+Use `InitializingTask` for one-shot boot operations such as database schema migrations or cache warming that must finish before `ctx.Run()` starts background `ScheduledTask`s or long-running `BeamRunner`s (such as HTTP servers).
 
-Place `LaunchTask` inside an anonymous struct as the sole argument of a singleton `Stereotype` Beam method. Struct tags are not permitted on `LaunchTask`, and the method may return nothing, `error`, or `lang.Error`. If any `LaunchTask` returns a non-nil error, panics, or receives `SIGINT`/`SIGTERM`, remaining queued launch tasks are canceled, teardown (`BeamPreDestroy` / `BeamShutdown`) runs, and `ctx.Initialize()` returns the error so `main()` can exit with a non-zero status code.
+Place `InitializingTask` inside an anonymous struct as the sole argument of a singleton `Stereotype` Beam method. Struct tags are not permitted on `InitializingTask`, and the method may return nothing, `error`, or `lang.Error`. If any `InitializingTask` returns a non-nil error, panics, or receives `SIGINT`/`SIGTERM`, remaining queued startup tasks are canceled, teardown (`BeamPreDestroy` / `BeamShutdown`) runs, and `ctx.Initialize()` returns the error so `main()` can exit with a non-zero status code.
 
 ```go
 import (
@@ -133,7 +133,7 @@ type DbMigrator struct {
 
 func (m *DbMigrator) Migrate(
     _ struct {
-        LaunchTask
+        InitializingTask
     },
 ) Error {
     return Try(func() {
@@ -143,33 +143,33 @@ func (m *DbMigrator) Migrate(
 }
 ```
 
-## Phase 3: Runtime (`Scheduled` and `BeamRunner`)
+## Phase 3: Runtime (`ScheduledTask` and `BeamRunner`)
 
 When `ctx.Run()` is called in `main.go`:
 
-1. If `rays.scheduler.launch.exitAfter` is `true`, `ctx.Run()` skips starting the scheduler and all `BeamRunner`s, performs container teardown, and returns immediately (ideal for one-shot Kubernetes migration Jobs).
-2. Otherwise, if `rays.scheduler.enabled` is `true`, Rays starts the task scheduler and launches all `Scheduled` tasks (`cron`, `fixedRate`, `fixedDelay`, or one-shot bare `Scheduled`, with optional `initialDelay`).
+1. If `rays.scheduler.init.exitAfter` is `true`, `ctx.Run()` skips starting the scheduler and all `BeamRunner`s, performs container teardown, and returns immediately (ideal for one-shot Kubernetes migration Jobs).
+2. Otherwise, if `rays.scheduler.enabled` is `true`, Rays starts the task scheduler and starts all `ScheduledTask` methods (recurring `cron`, `fixedRate`, `fixedDelay`, or one-shot untagged `ScheduledTask`, each with optional `initialDelay`).
 3. Finally, all Beams implementing `BeamRunner` have their `Run(wg *sync.WaitGroup)` method invoked.
 
-### Scheduler & Launch Configuration
+### Scheduler & Init Configuration
 
 Default configuration is provided under `rays.scheduler`:
 
 ```yaml
 rays:
   scheduler:
-    enabled: true        # Enable Scheduled tasks (set false on non-leader replicas)
-    pool: 10             # Maximum concurrent workers shared by LaunchTask and Scheduled tasks
-    launch:
-      enabled: true      # Execute LaunchTask methods at the end of Initialize()
-      exitAfter: false   # Return immediately from Run() after LaunchTasks complete
+    enabled: true        # Enable ScheduledTask methods (set false on non-leader replicas)
+    pool: 10             # Maximum concurrent workers shared by InitializingTask and ScheduledTask
+    init:
+      enabled: true      # Execute InitializingTask methods at the end of Initialize()
+      exitAfter: false   # Return immediately from Run() after InitializingTasks complete
 ```
 
-For example, in Kubernetes you can run the same binary as a pre-deploy migration `Job` (`RAYS_SCHEDULER_LAUNCH_ENABLED=true`, `RAYS_SCHEDULER_LAUNCH_EXITAFTER=true`), then deploy a `StatefulSet` where pod `0` runs the scheduler (`RAYS_SCHEDULER_LAUNCH_ENABLED=false`, `RAYS_SCHEDULER_ENABLED=true`) and pods `1..N` only serve requests (`RAYS_SCHEDULER_LAUNCH_ENABLED=false`, `RAYS_SCHEDULER_ENABLED=false`).
+For example, in Kubernetes you can run the same binary as a pre-deploy migration `Job` (`RAYS_SCHEDULER_INIT_ENABLED=true`, `RAYS_SCHEDULER_INIT_EXITAFTER=true`), then deploy a `StatefulSet` where pod `0` runs the scheduler (`RAYS_SCHEDULER_INIT_ENABLED=false`, `RAYS_SCHEDULER_ENABLED=true`) and pods `1..N` only serve requests (`RAYS_SCHEDULER_INIT_ENABLED=false`, `RAYS_SCHEDULER_ENABLED=false`).
 
-### Scheduled Tasks (`Scheduled`)
+### Scheduled Tasks (`ScheduledTask`)
 
-Embed `Scheduled` in an anonymous struct as the sole argument of a void method on a singleton `Stereotype` Beam to register recurring (`cron`, `fixedRate`, `fixedDelay`) or one-shot (no schedule tag) background tasks, optionally delayed by `initialDelay`:
+Embed `ScheduledTask` in an anonymous struct as the sole argument of a void method on a singleton `Stereotype` Beam to register recurring (`cron`, `fixedRate`, `fixedDelay`) or one-shot (untagged) background tasks, optionally delayed by `initialDelay`:
 
 ```go
 type CleanupService struct {
@@ -178,16 +178,37 @@ type CleanupService struct {
 
 func (s *CleanupService) PurgeExpired(
     _ struct {
-        Scheduled `fixedDelay:"5m" initialDelay:"10s"`
+        ScheduledTask `fixedDelay:"5m" initialDelay:"10s"`
     },
 ) {
     // Runs periodically inside the scheduler pool once ctx.Run() starts
 }
 ```
 
+#### Untagged `ScheduledTask` (One-Shot Background Task)
+
+When `ScheduledTask` has **no scheduling tag** (`cron`, `fixedRate`, or `fixedDelay`) — either completely untagged or with only `initialDelay` — Rays registers it as a **one-shot background task** that executes once inside the scheduler worker pool after `ctx.Run()` starts the scheduler:
+
+```go
+func (s *CacheService) WarmInBackground(
+    _ struct {
+        ScheduledTask `initialDelay:"2s"` // Or bare `ScheduledTask` to run immediately on Run()
+    },
+) {
+    // Runs once asynchronously in the scheduler pool alongside BeamRunners
+}
+```
+
+How an untagged `ScheduledTask` differs from `InitializingTask`:
+
+* **Non-blocking & asynchronous:** It starts during `ctx.Run()` (concurrently with `BeamRunner`s and other `ScheduledTask`s) rather than blocking `ctx.Initialize()`.
+* **Fire-and-forget:** It must have no return value; panics are recovered and logged without aborting container startup.
+* **Scheduler-gated:** It is controlled by `rays.scheduler.enabled` (not `rays.scheduler.init.enabled`) and is skipped when `rays.scheduler.init.exitAfter` is `true`.
+* **Runtime lifetime & shutdown:** Because it is registered with the scheduler, it keeps `ctx.Run()` alive until a termination signal or shutdown occurs. If shutdown occurs before `initialDelay` elapses, the task is canceled before starting; if it is already running, shutdown waits for it to finish before running `PreDestroy()` and `Shutdown()`.
+
 ### Long-Running Workers (`BeamRunner`)
 
-Beams that implement the `BeamRunner` interface will have their `Run(wg *sync.WaitGroup)` method executed when `ctx.Run()` starts (unless `rays.scheduler.launch.exitAfter` is `true`).
+Beams that implement the `BeamRunner` interface will have their `Run(wg *sync.WaitGroup)` method executed when `ctx.Run()` starts (unless `rays.scheduler.init.exitAfter` is `true`).
 
 This hook is specifically designed for long-running processes (like HTTP servers or Kafka consumers). The WaitGroup keeps the main application thread alive while your background workers execute.
 
@@ -223,7 +244,7 @@ func (m *MetricsWorker) Run(wg *sync.WaitGroup) {
 
 ## Phase 4: Shutdown (`BeamPreDestroy` and `BeamShutdown`)
 
-When `ctx.Run()` receives a termination signal (`SIGINT` / `SIGTERM`), finishes all `BeamRunner`s (and has no scheduled tasks keeping it alive), exits early via `rays.scheduler.launch.exitAfter`, or is stopped via `TestingContext.Shutdown()` in tests (and likewise when a `LaunchTask` fails during `ctx.Initialize()`), Rays performs teardown in the following order:
+When `ctx.Run()` receives a termination signal (`SIGINT` / `SIGTERM`), finishes all `BeamRunner`s (and has no scheduled tasks keeping it alive), exits early via `rays.scheduler.init.exitAfter`, or is stopped via `TestingContext.Shutdown()` in tests (and likewise when an `InitializingTask` fails during `ctx.Initialize()`), Rays performs teardown in the following order:
 
 1. **Scheduler Stop**: Stops the task scheduler, waiting for any in-flight tasks to complete without starting new ones.
 2. **`BeamPreDestroy`**: `PreDestroy() Error` — invoked on all initialized singleton Beams to flush pending work and release resources.

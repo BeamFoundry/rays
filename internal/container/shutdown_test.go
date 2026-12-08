@@ -625,7 +625,7 @@ type scheduledShutdownBeam struct {
 
 func (this *scheduledShutdownBeam) TriggerShutdown(
 	_ struct {
-		Scheduled
+		ScheduledTask
 	},
 ) {
 	this.shutdownErr = GetContainer().Shutdown()
