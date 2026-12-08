@@ -97,9 +97,13 @@ Underscore-import (`_`) both external Rays modules and your own application pack
   }
   ```
   Default configs added via `AddDefaultConfigFS` / `LoadDefaultConfig` / `LoadDefaultConfigAt` are generally preserved
-  across container resets in tests, except that `Config.Reset` removes top-level `test` defaults and defaults from
-  filesystems whose root directory contains a `testdata` directory; tests relying on either must not assume those
-  defaults remain after a reset.
+  across container resets in tests, with two important caveats in `Config.Reset`:
+  - `Config.Reset` removes top-level `test` defaults and removes filesystems whose root contains a `testdata` directory
+    from `defaultConfigFS` (so tests relying on `test` defaults or unmerged `testdata` filesystems must not assume they
+    remain after a reset).
+  - However, `Config.Reset` retains non-`test` defaults that were already merged into `defaultConfig` from those
+    filesystems during an earlier initialization, so later tests must not rely on `Reset` to clear retained defaults for
+    isolation.
 - **Application Config & Overrides**: Applications load their own YAML files (embedded `embed.FS` or local directories
   via `os.DirFS`) with `ctx.AddConfigFS(...)`, set active profiles with `ctx.SetActiveProfiles(...)`, and apply
   inline/environment overrides with `ctx.AddOverride(key, value)` (conventionally mapping `RAYS_*` and `APP_*` env vars to
@@ -318,13 +322,18 @@ type KafkaConfig struct {
   slices of maps whose value type is a nested struct or nested map such as `[]map[string]Book`), and maps keyed by
   `string` or `encoding.TextUnmarshaler`:
   - Maps keyed by `string` support scalar/convertible values (including `map[string][]byte` bound from YAML string
-    values via `convert`), nested structs, struct pointers, and nested maps — excluding slice value types that require
-    element-wise conversion (e.g., `[]string`, `[]int`). When the map value is a struct, struct pointer, or nested map,
-    keys must be valid `GetSubConfig` path segments (`[[:word:][:space:].]+` / `\w+`), so keys containing characters
-    such as hyphens (e.g., `a-b`) may be split and omitted.
+    values via `convert`, and value-typed `encoding.TextUnmarshaler` structs such as `map[string]Color` or
+    `map[string]LogLevel`), nested structs, struct pointers, and nested maps — excluding slice value types that require
+    element-wise conversion (e.g., `[]string`, `[]int`) and pointer-receiver `encoding.TextUnmarshaler` values such as
+    `map[string]*Color` (which take the struct-pointer binding path and are not bound from YAML text via
+    `UnmarshalText`). When the map value is a struct, struct pointer, or nested map, keys must be valid `GetSubConfig`
+    path segments (`[[:word:][:space:].]+` / `\w+`): keys containing characters such as hyphens (e.g., `a-b`) are split
+    and may be omitted — or, when both `a-b` and nested `a.b` exist, binding may populate `a-b` with the nested `a.b`
+    value — and keys producing no path tokens (such as `-`) can panic.
   - Maps keyed by `encoding.TextUnmarshaler` support scalar/convertible values only (including `[]byte` from YAML string
-    values via `convert`) — non-`string` `TextUnmarshaler` keys are not supported when the map value is a nested struct,
-    struct pointer, or nested map.
+    values via `convert`, and value-typed `encoding.TextUnmarshaler` structs, not pointer-receiver
+    `encoding.TextUnmarshaler` pointers) — non-`string` `TextUnmarshaler` keys are not supported when the map value is a
+    nested struct, struct pointer, or nested map.
 - **Validation**: Uses `github.com/go-playground/validator/v10` via `validate:"..."` tags. Internally, Rays builds an
   exported shadow struct via reflection so private fields can be validated. In **cross-field** validation tags (e.g.,
   `gtfield=...`), reference the capitalized field name; reported validation errors still display the original private
