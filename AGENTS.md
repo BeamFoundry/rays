@@ -1,0 +1,574 @@
+# AGENTS.md — BeamFoundry Rays Guide
+
+This guide summarizes the architecture, conventions, and core APIs of **BeamFoundry Rays** (`github.com/BeamFoundry/rays`, Go 1.27+), a Spring-inspired Inversion of Control (IoC) and Dependency Injection (DI) framework for Go.
+
+---
+
+## General Conventions
+
+- **Dot Imports for Core & Lang**: Application and module code conventionally dot-imports `pkg/core` and `pkg/lang` so
+  stereotypes, annotations, and language helpers read like keywords:
+  ```go
+  import (
+      . "github.com/BeamFoundry/rays/pkg/core"
+      . "github.com/BeamFoundry/rays/pkg/lang"
+  )
+  ```
+- **Preventing Compiler Dead-Code Stripping**: Because Rays discovers Beams via runtime reflection, the Go
+compiler/linker may strip unreferenced `Stereotype` structs unless explicitly retained. Always keep Beams reachable
+using either:
+  1. A package-level static assertion:
+     ```go
+     var _, _ = any(&MyService{}).(Stereotype)
+     ```
+  2. The `stereotyper` tool, which generates `zz_stereotype.go` in each package containing a `Stereotype`:
+     ```bash
+     go get -tool github.com/BeamFoundry/rays/cmd/stereotyper
+     go tool stereotyper
+     ```
+- **Encapsulation**: Rays injects directly into **private (unexported)** struct fields via reflection. Prefer keeping
+injected dependencies and `ConfigurationProperties` fields unexported.
+
+---
+
+## 1. Framework Initialization in `main`
+
+Application bootstrapping is performed in `main.go` using `rays.ApplicationContext()`, which returns a `core.ContainerConfiguration`.
+
+### Blank-Importing Modules and Packages
+
+Underscore-import (`_`) both external Rays modules and your own application packages in `main.go` so that:
+1. Each module's `init()` runs (e.g., registering default embedded YAML configs via `internal/autoconfig`).
+2. All `Stereotype` structs in isolated packages are compiled into the binary and visible to the runtime scanner.
+
+### Configuration YAML Files, Profiles, and `internal/autoconfig/config`
+
+- **Profile Suffix Convention**: YAML files (`.yaml` / `.yml`) follow `<name>.yaml` (always loaded) and
+  `<name>-<profile>.yaml` (loaded on top when `<profile>` is active, overriding base values).
+- **Module / Autoconfig Convention (`internal/autoconfig/config`)**: Rays itself and Rays extension modules place their
+  default YAML configuration files in `internal/autoconfig/config/`, embed them in `internal/autoconfig/autoconfig.go`,
+  register them with `AddDefaultConfigFS` inside `init()`, and underscore-import `internal/autoconfig` from the module's
+  root package:
+  ```go
+  package autoconfig
+
+  import (
+      "embed"
+      "github.com/BeamFoundry/rays/internal/container" // or rays.ApplicationContext() in external modules
+  )
+
+  //go:embed config/*.yaml
+  var configFS embed.FS
+
+  func init() {
+      _ = container.GetContainer().AddDefaultConfigFS(configFS)
+  }
+  ```
+  Default configs added via `AddDefaultConfigFS` / `LoadDefaultConfig` / `LoadDefaultConfigAt` are preserved across container resets in tests.
+- **Application Config & Overrides**: Applications load their own YAML files (embedded `embed.FS` or local directories
+  via `os.DirFS`) with `ctx.AddConfigFS(...)`, set active profiles with `ctx.SetActiveProfiles(...)`, and apply
+  inline/environment overrides with `ctx.AddOverride(key, value)` (conventionally mapping `RAYS_*` and `APP_*` env vars to
+  lowercase dot-separated keys, e.g., `RAYS_LOGGING_LEVEL=DEBUG` → `rays.logging.level=DEBUG`).
+
+### `Initialize()` and `Run()`
+
+```go
+package main
+
+import (
+    "os"
+
+    flag "github.com/spf13/pflag"
+    "github.com/BeamFoundry/rays"
+    . "github.com/BeamFoundry/rays/pkg/lang"
+
+    // Underscore-import external Rays modules to trigger their autoconfig init()
+    _ "github.com/BeamFoundry/rays-fiber"
+    _ "github.com/BeamFoundry/rays-orm"
+
+    // Underscore-import application packages so their Stereotypes are linked in
+    _ "myrepo/myapp/pkg/config"
+    _ "myrepo/myapp/pkg/services"
+)
+
+func main() {
+    var profiles []string
+    var configDirs []string
+    var overrides map[string]string
+
+    flag.StringSliceVarP(&profiles, "profile", "p", nil, "Active profile(s)")
+    flag.StringSliceVarP(&configDirs, "config", "c", nil, "Additional config directories")
+    flag.StringToStringVar(&overrides, "override", map[string]string{}, "Key=value config overrides")
+    flag.Parse()
+
+    ctx := rays.ApplicationContext()
+
+    // 1. Activate profiles and load configuration FS (embedded and/or local)
+    if len(profiles) > 0 {
+        _ = ctx.SetActiveProfiles(profiles)
+    }
+    for _, dir := range configDirs {
+        if stat, err := os.Stat(dir); err == nil && stat.IsDir() {
+            _ = ctx.AddConfigFS(os.DirFS(dir))
+        }
+    }
+    for k, v := range overrides {
+        _ = ctx.AddOverride(k, v)
+    }
+
+    // 2. Initialize: boots config/logging, scans stereotypes, filters conditionals,
+    //    instantiates, injects, runs PostConstruct hooks, and executes InitializingTasks.
+    if err := ctx.Initialize(); err != nil {
+        err.LogErrorWithStackTrace()
+        os.Exit(1)
+    }
+
+    // 3. Run: starts ScheduledTasks and BeamRunners, blocks until completion or SIGINT/SIGTERM,
+    //    then runs graceful teardown (Scheduler stop -> PreDestroy -> Shutdown).
+    ctx.Run()
+}
+```
+
+---
+
+## 2. Special `lang` Types (`pkg/lang`)
+
+### `Optional[T]`
+
+Represents a value that may or may not be present (used both in domain code and for optional DI fields).
+
+- **Constructors**: `OptionalOf(val)` (returns empty if `val` is a nil pointer/interface),
+  `OptionalOfNullable[T](anyVal)`, `OptionalEmpty[T]()`.
+- **Methods**: `Get() (T, bool)`, `IsPresent() bool`, `IsEmpty() bool`, `IfPresent(func(T))`, `IfPresentOrElse(func(T),func())`,
+  `OrElse(T) T`, `OrElseGet(func() T) T`, `Map(func(T) T) Optional[T]`, `FlatMap(func(T) Optional[T]) Optional[T]`.
+
+```go
+if val, ok := opt.Get(); ok {
+    // use val
+}
+opt.IfPresent(func(v *Tracer) { v.Flush() })
+```
+
+### `Error` (and `Exception` alias)
+
+Implements standard Go `error` while capturing a name, message, caller stack trace, and structured key-value attributes,
+integrated directly with Rays logging.
+
+- **Constructors**:
+  - `NewError(name, message string, args ...any) *DefaultError`
+  - `NewWrappedError(name string, err error, args ...any) Error`
+  - `NewErrorFrom(err error) Error` (name defaults to `"WrappedError"`)
+- **Attributes & Logging**:
+  - `err.AddAttribute(key, value)` / `err.AddAttributes(kv...)` (does not return `err`, not chainable)
+  - `err.LogError(args...)`, `err.LogErrorWithStackTrace(args...)`, `err.Log(level, args...)`, `err.LogWithStackTrace(level, args...)`
+  - `err.Name()`, `err.Message()`, `err.PrintStacktrace(w)`
+- **Try / Catch / Raise Helpers** (for structured panic recovery and concise procedural error flow):
+  - `Try(try func(), catches ...ErrorHandler) Error` — recovers panics (wrapping non-`Error` panics as `PanicError`).
+  - `Catch[E Error](func(E) Error)` — matches by Go error type.
+  - `CatchName(name string, func(Error) Error)` — matches by `err.Name()`.
+  - `Finally(func())` — always runs after `try`.
+  - `RaiseErr(err error) bool` / `RaiseVal[T](val T, err error) T` — panics if `err != nil`, intended for use inside `Try`.
+
+```go
+func (s *UserService) Save(u *User) Error {
+    return Try(func() {
+        data := RaiseVal(json.Marshal(u))
+        RaiseErr(s.write(data))
+    }, CatchName("DatabaseError", func(e Error) Error {
+        e.LogError("user", u.ID)
+        return e
+    }), Finally(func() {
+        s.cleanup()
+    }))
+}
+```
+
+### `Enum[T]`
+
+Type-safe enumerations that natively implement `fmt.Stringer`, `encoding.TextMarshaler`/`TextUnmarshaler` (so they bind
+directly in `ConfigurationProperties`), `json.Marshaler`/`Unmarshaler`, and `sql.Scanner`/`driver.Valuer`.
+
+- **Declaration** (either type alias or embedded):
+  ```go
+  type LogLevels struct {
+      DEBUG, INFO, ERROR Enum[LogLevels]
+  }
+  type LogLevel = Enum[LogLevels]
+  var LogLevelValues = LogLevel{}.New()
+
+  // Or embedded form:
+  type Status struct {
+      Enum[Status]
+      PENDING, ACTIVE, CLOSED Enum[Status]
+  }
+  ```
+- **Initialization & Comparison**: Always call `.New()` on the enum type before reading variants (e.g.,
+  `LogLevel{}.New().DEBUG` or package-level `LogLevelValues.DEBUG`). Supports direct `==`, `Compare(other)`, `Ordinal()`,
+  `Name()`, `String()`, and `From(text)`.
+- **Serialization Customization**:
+  - Embed `LowerEnumStringer[T]` or `TitleEnumStringer[T]` (or implement `EnumStringer[T]`) on the container struct to customize `String()` / text / JSON output.
+  - Add `` `Enum:"Ordinal"` `` tag on enum fields to serialize as zero-based integers (`0`, `1`, ...).
+
+---
+
+## 3. Beams and the `Stereotype` Marker Interface (`pkg/core`)
+
+A **Beam** is any object managed by the Rays IoC container. Structs become Beams by embedding a marker interface derived from `Stereotype`.
+
+### Core Stereotypes & Initialization Order
+
+`Stereotype` is the base marker interface (do not embed it directly; embed one of its specializations). All stereotypes
+are singletons by default and have their `PostConstruct` hooks invoked in this deterministic order:
+
+1. `ConfigurationProperties` — binds YAML config subtrees to struct fields.
+2. `Configuration` — factory struct whose public methods provide additional Beams (child Beams).
+3. `Component` — generic singleton Beam.
+4. `Repository` — data access object (used by persistence connectors).
+5. `Service` — business logic layer.
+6. `Controller` — web handler/controller (used by web connectors).
+7. `Application` — application entrypoint stereotype (typically hosting a `Run` method).
+8. Any other custom `Stereotype` Beams, followed by any remaining Beams.
+
+Embed `IgnoreScanning` to exclude a stereotyped struct from automatic scanning.
+
+### The `@:"Inject"` Struct Tag
+
+Mark private (or public) fields with `` `@:"Inject"` `` (alias: `` `@:"Autowired"` ``) to wire dependencies.
+
+- **Pointer or Interface Only**: Inject into struct pointers (`*MyService`) or interfaces (`PaymentGateway`), never concrete struct values.
+- **Optional Injection (`Optional[T]`)**: Wrap a dependency in `lang.Optional[*T]` or `lang.Optional[I]`. If no matching
+  Beam exists, the container injects an empty `Optional` instead of failing initialization.
+- **Slice Injection (`[]T`)**: Populates the slice with all registered Beams assignable to `T` (`[]*Impl` or `[]Interface`). Empty slice if none match.
+- **Map Injection (`map[string]T` and `map[string][]T`)**:
+  - Default key is each Beam's `Qualifier` attribute.
+  - Group by another `BeamAttribute` using `Inject` options inside braces:
+    - `` `@:"Inject{GroupBy=Server}"` `` — keys by the `Server` attribute (Beams without that attribute are skipped).
+    - `` `@:"Inject{GroupBy=Server,Default=secondary}"` `` — Beams lacking `Server` fall back to `"secondary"`.
+  - If multiple Beams resolve to the same map key, use `map[string][]T` (a `map[string]T` with key collisions fails initialization).
+- **Attribute Filtering**: Restrict single or multi-injection by `BeamAttribute` values:
+  - `` `@:"Inject,Qualifier{gcp}"` ``
+  - `` `@:"Inject,Server{primary}"` ``
+
+```go
+type NotificationDispatcher struct {
+    Service
+    primaryStore *Storage                      `@:"Inject"`                                     // resolves Primary if multiple
+    backupStore  *Storage                      `@:"Inject,Qualifier{gcp}"`                       // specific Qualifier
+    tracer       Optional[*DatadogTracer]      `@:"Inject"`                                     // optional Beam
+    allHandlers  []CommandHandler              `@:"Inject"`                                     // all matching Beams
+    byQualifier  map[string]CommandHandler     `@:"Inject"`                                     // keyed by Qualifier
+    byServer     map[string][]CommandHandler   `@:"Inject{GroupBy=Server,Default=secondary}"`    // grouped by Server
+}
+```
+
+### `ConfigurationProperties` (Property Mapping & Validation)
+
+Embed `ConfigurationProperties` with a dot-separated `Name` tag pointing to the YAML subtree:
+
+```go
+type KafkaConfig struct {
+    ConfigurationProperties `Name:"app.kafka"`
+
+    brokers []string      `validate:"gt=0,dive,hostname_port"`
+    timeout time.Duration `validate:"gt=100ms"`
+    retry   bool
+}
+```
+
+- **Exact Case Parity**: Fields must be private (lowercase) and match YAML keys **exact same-case 1-to-1**. Standard
+  `yaml:"..."` tags are **not honored**.
+- **Supported Types**: All numeric types, `bool`, `string`, `*string`, `time.Duration` (parsed via
+  `time.ParseDuration`), nested structs & struct pointers, structs implementing `encoding.TextUnmarshaler` (including
+  `lang.Enum[T]`), slices of the above, and maps keyed by `string` or `encoding.TextUnmarshaler`.
+- **Validation**: Uses `github.com/go-playground/validator/v10` via `validate:"..."` tags. Internally, Rays builds an
+  exported shadow struct via reflection so private fields can be validated. In **cross-field** validation tags (e.g.,
+  `gtfield=...`), reference the capitalized field name; reported validation errors still display the original private
+  field name.
+- **Runtime Environment Access**: Inject `core.Environment` (`ActiveProfiles()`, `ConfigValue(path)`,
+  `ConfigUnmarshall(path, obj)`) when dynamic config access is needed.
+
+### `Configuration` (Providing Legacy / External Struct Pointers & Interfaces)
+
+Use `Configuration` to register third-party structs (e.g., `*sql.DB`, `*gorm.DB`) or interface implementations that do
+not embed a Rays `Stereotype`.
+
+- **Factory Methods**: Any public method (excluding `New`) returning either `T` or `(T, error)` / `(T, lang.Error)`
+  where `T` is a `*Struct` or an `Interface` registers `T` as a child Beam:
+  - Returning `nil` for a single-return method skips registering that Beam.
+  - Returning a non-nil `error`/`Error` in a two-return method aborts container initialization.
+  - Returned structs also undergo field injection and lifecycle hooks.
+- **Method-Level Attributes (`Qualifier`, `Primary`, `Server`, custom `BeamAttribute`)**:
+  - Default `Qualifier` is the method name with its first letter lowercased.
+  - Override attributes by adding an **anonymous struct** (by value or pointer) as the **first parameter**:
+    ```go
+    func (c *CloudConfig) PrimaryStorage(
+        _ struct {
+            Primary
+            Qualifier `Name:"aws"`
+        },
+    ) (*Storage, error) {
+        return NewAWSStorage()
+    }
+    ```
+  - **Custom `BeamAttribute`**: Define a marker interface embedding `BeamAttribute` and an evaluator struct embedding
+    that interface and implementing `BeamAttributeEvaluator` (`EvaluateBeamAttribute(beam Beam) string`), retained with
+    `var _, _ = any(&MyEvaluator{}).(BeamAttributeEvaluator)`.
+- **Method-Level `Inject` Support**:
+  - The anonymous first-parameter struct can also declare `@:"Inject"` fields (and embed inner structs with
+    `InnerBeamPostConstruct`). Rays creates and injects this struct before invoking the factory method:
+    ```go
+    func (c *StorageConfig) ReplicatedStorage(
+        deps struct {
+            Qualifier `Name:"replicated"`
+            primary   *Storage `@:"Inject,Qualifier{aws}"`
+            backup    *Storage `@:"Inject,Qualifier{gcp}"`
+        },
+    ) *Storage {
+        return NewReplicatedStorage(deps.primary, deps.backup)
+    }
+    ```
+- **Prototype Factory Methods**: Adding `ctx context.Context` as the parameter (alone, or as the second parameter after
+  the anonymous struct) automatically registers the provided Beam with `PROTOTYPE` scope and passes the creation
+  `context.Context` on every invocation.
+
+### Conditionals (`BeamConditional`)
+
+Conditionals control whether a Beam is registered. They can be embedded on any `Stereotype` struct **and** inside the
+anonymous first-parameter struct of a `Configuration` factory method.
+
+- **Inheritance**: If a `Configuration` struct's own condition fails, none of its factory methods are registered. If a
+  factory method has no anonymous struct parameter, it inherits conditionals from its parent `Configuration` struct.
+- **Built-in Conditionals**:
+  - `ConditionalOnProfile` — matches if any comma-separated profile in `Name`, `Profile`, or `Profiles` tag is active
+    (e.g., ``ConditionalOnProfile `Name:"dev,local"` ``).
+  - `ConditionalOnProperty` — checks `Name:"path.to.prop"`:
+    - Without `HavingValue`: matches if present and not `"false"` (using `strconv.ParseBool`; non-bool values evaluate to `true`).
+    - With `HavingValue:"val"`: matches if property equals `"val"`.
+    - With `MatchIfMissing:"true"`: matches when the property is absent (defaults to `false`).
+  - `ConditionalOnMissingBeam` — implements `PostEventFilter` so it runs *after* all other conditionals; registers the
+    Beam only if no other Beam of the same type is registered (ideal for defaults/fallbacks).
+  - `ConditionalOnCGO` / `ConditionalOnNoCGO` — checks build `CGO_ENABLED` setting.
+- **Extensibility**: Implement custom conditionals via a `BeamConditional` marker interface + a `BeamConditionEvaluator`
+  (`EvaluateBeamCondition(beam Beam, container InitializingContext) bool`).
+
+### `Prototype` Scope and `Foundry[T]`
+
+Use `Prototype` when a fresh instance is needed per injection or per request/operation (e.g., HTTP request state, loggers).
+
+- **Declaration**: Embed `Prototype` (or ``BeamScopeAnnotation `Name:"Prototype"` ``) alongside a `Stereotype` (e.g.,
+  `Component`), or define a `Configuration` method accepting `context.Context`.
+- **Direct Injection**: Injecting a Prototype Beam into a field creates a new instance for that field.
+- **On-Demand Creation via `Foundry[T]`**: Inject `Foundry[*MyProto]` (or `Foundry[MyInterface]`) and call
+  `foundry.Forge(ctx)` to construct, inject, and initialize a fresh instance per call:
+  ```go
+  type SessionState struct {
+      Component
+      Prototype
+      userID string
+  }
+
+  func (s *SessionState) WithContext(ctx context.Context) Error {
+      if id, ok := ctx.Value("userID").(string); ok {
+          s.userID = id
+      }
+      return nil
+  }
+
+  type AuthMiddleware struct {
+      Service
+      sessions Foundry[*SessionState] `@:"Inject"`
+  }
+  ```
+- **Context Propagation**: Rays enriches `ctx` with `PrototypeContextParentType` (`reflect.Type`),
+  `PrototypeContextParentInstance` (`any`), and for nested prototypes `PrototypeContextProxyType` /
+  `PrototypeContextProxyInstance`.
+
+### Beam Lifecycle Hooks & Execution Phases
+
+1. **Phase 1 — Instantiation & Wiring**:
+   - Calls optional `New() *T` constructor if defined.
+   - Unmarshals and validates `ConfigurationProperties`.
+   - Resolves and injects all `@:"Inject"` fields (supports circular dependencies between singletons).
+2. **Phase 2 — Initialization**:
+   - **Singleton Beams**:
+     1. `InnerBeamPostConstruct.PostConstruct(parent any) Error` (on anonymous embedded structs)
+     2. `BeamPostConstruct.PostConstruct() Error` (on the Beam itself)
+   - **Prototype Beams** (on every forge or injection):
+     1. `BeamPrototypeWithContext.WithContext(ctx context.Context) Error`
+     2. `InnerBeamPostConstruct.PostConstruct(parent any) Error`
+     3. `BeamPostConstruct.PostConstruct() Error`
+   - **Startup Tasks (`InitializingTask`)**: After all `PostConstruct` hooks succeed, singleton `Stereotype` methods
+     with signature `Method(_ struct{ InitializingTask })` (returning nothing, `error`, or `lang.Error`; no tags allowed)
+     run concurrently in `rays.scheduler.pool` before `Initialize()` returns (controlled by `rays.scheduler.init.enabled`,
+     default `true`; `rays.scheduler.init.exitAfter: true` exits cleanly in `Run()` for migration jobs).
+3. **Phase 3 — Runtime (`ctx.Run()`)**:
+   - **Scheduled Tasks (`ScheduledTask`)**: Void methods on singleton `Stereotype` Beams taking `_ struct{ ScheduledTask
+     ... }` run when `rays.scheduler.enabled` is `true`. Supports `cron` (6-field with leading seconds), `fixedRate`,
+     `fixedDelay`, `initialDelay`, or untagged/delay-only one-shot background execution.
+   - **Long-Running Workers (`BeamRunner`)**: Beams implementing `Run(wg *sync.WaitGroup)` are invoked (call `wg.Add(1)`
+     and `defer wg.Done()` inside goroutines).
+4. **Phase 4 — Graceful Shutdown** (on `SIGINT`/`SIGTERM`, `BeamRunner` completion, `exitAfter`, `InitializingTask`
+   failure, or `TestingContext.Shutdown()`):
+   1. Task scheduler stops and waits for in-flight tasks.
+   2. `BeamPreDestroy.PreDestroy() Error` runs on all initialized singleton Beams.
+   3. `BeamShutdown.Shutdown() Error` runs on all initialized singleton Beams after all `PreDestroy` hooks finish.
+
+### Inner Beam Support
+
+Anonymous embedded structs inside a `Stereotype` Beam (or inside a `Configuration` method's anonymous struct parameter) act as **inner beams**:
+- Their `@:"Inject"` fields are automatically injected by the container.
+- If the embedded struct implements `InnerBeamPostConstruct` (`PostConstruct(parent any) Error`), Rays calls it with a
+  pointer to the enclosing parent struct before the parent's `PostConstruct()`, enabling reusable base modules that
+  inspect or enforce interfaces on their host Beam.
+- Export the embedded struct type if its `InnerBeamPostConstruct` hook must run on interface-backed Beams (reflection
+  requires `CanInterface()`).
+
+### Extensibility via `BeamProvider`
+
+Custom stereotypes with specialized instantiation or multi-Beam registration (the same mechanism backing `Configuration`
+and `ConfigurationProperties`) are implemented via `core.BeamProvider`:
+
+```go
+type MyStereotype interface {
+    Component
+    _MyStereotype()
+}
+
+type MyBeamProvider struct {
+    MyStereotype // Associates this provider with MyStereotype
+}
+
+var _ BeamProvider = &MyBeamProvider{}
+var _, _ = any(&MyBeamProvider{}).(BeamProvider)
+
+func (p *MyBeamProvider) ProvideBeam(rt reflect.Type, ctx InitializingContext) (Beam, []Beam) {
+    // Use NewBeamBuilder(rt), ctx.ConfigUnmarshall, ctx.GetInstance,
+    // ctx.GetMethodAnnotedType, ctx.InjectMethodAnnotedValue, etc.
+    builder, _ := NewBeamBuilder(rt)
+    return builder.Build(), nil
+}
+```
+
+---
+
+## 4. `Logging` Interface (`pkg/core.Logging`)
+
+Built on Go's `log/slog`, extended with `Trace` (`-8`) and `Fatal` (`12`) levels alongside `Debug` (`-4`), `Info` (`0`),
+`Warn` (`4`), and `Error` (`8`). All levels offer standard and `*Context(ctx, msg, args...)` variants, plus `With`,
+`WithGroup`, `Log`, and `LogAttrs`.
+
+### Prototyped Per-Package / Per-Struct Injection
+
+`Logging` is registered as a **Prototype Beam** (`LoggingConfiguration.Logger(ctx context.Context)`). When injected into
+  a Beam (``logger Logging `@:"Inject"` ``), Rays reads `PrototypeContextParentType` / `PrototypeContextParentInstance`
+  from `ctx` and returns a logger whose level is resolved from `rays.logging.loggers`:
+- **Exact package**: `myrepo/myapp/pkg/config: DEBUG` (applies only to that package).
+- **Package tree (trailing `/`)**: `myrepo/myapp/: INFO` (applies to that package and all subpackages).
+- **Specific struct**: `myrepo/myapp/pkg/service/PaymentService: TRACE` (applies only to `PaymentService`).
+
+### Configuration & Pre-Declared Formats
+
+Configured under `rays.logging`:
+
+```yaml
+rays:
+  logging:
+    level: INFO          # TRACE | DEBUG | INFO | WARN | ERROR | FATAL (default: INFO)
+    handler: DEFAULT     # DEFAULT | TEXT | JSON | ECS | GELF | LOGSTASH | CUSTOM
+    source: true         # Include reduced caller package/file/line (default: true)
+    color: AUTO          # AUTO (TTY) | ON | OFF (default: AUTO)
+    format: "..."        # Compiled AST pattern layout (used when handler: CUSTOM)
+    loggers:
+      myrepo/myapp/: INFO
+      myrepo/myapp/pkg/service/PaymentService: TRACE
+```
+
+**Built-in Handlers**:
+- `DEFAULT` — human-readable ANSI-styled console layout.
+- `TEXT` — `logfmt` key-value output.
+- `JSON` — compact standard JSON.
+- `ECS` — Elastic Common Schema v1.2.0 JSON.
+- `GELF` — Graylog Extended Log Format v1.1 JSON.
+- `LOGSTASH` — Logstash JSON event format.
+- `CUSTOM` — uses the compiled AST pattern layout engine (`%time`, `%level`, `%source`, `%msg`, `%host`, `%attr`, `%grp`, `%nl`, `%clr(...){styles}`).
+
+**Handler Decoration**: Use `ctx.WrapLoggingHandler(func(next slog.Handler) slog.Handler { ... })` to wrap the active
+handler (e.g., for OpenTelemetry/trace ID enrichment) dynamically across the root logger, `slog.Default()`, and all
+cloned per-type loggers.
+
+---
+
+## 5. Transaction Management (`pkg/core` & `pkg/tx`)
+
+Rays provides goroutine-local transaction coordination (backed by `github.com/timandy/routine`) across multiple
+persistence backends (e.g., SQL via `rays-orm` and MongoDB via `rays-data-mongo`) without threading `context.Context` or
+transaction handles through service and repository signatures.
+
+### `TransactionManager` (`pkg/core`)
+
+`DefaultTransactionManager` (`pkg/tx`) is auto-configured by `internal/autoconfig` via `ConditionalOnMissingBeam` and
+can be injected directly (``txManager TransactionManager `@:"Inject"` ``).
+
+- **Goroutine-Local Context**: `SetContext(ctx)`, `GetContext() context.Context`, `ClearContext()` — independent of
+  transaction lifecycle (bind once per request in HTTP middleware/controllers).
+- **Declarative Transactions (Recommended)**:
+  ```go
+  func (s *OrderService) PlaceOrder(order *Order, audit *AuditEntry) Error {
+      return s.txManager.Transactional(func() Error {
+          if _, err := s.orderRepo.Save(order); err != nil {
+              return err
+          }
+          if _, err := s.auditRepo.Save(audit); err != nil {
+              return err
+          }
+          return nil
+      })
+  }
+  ```
+  Automatically runs `Start()`, commits on success, or rolls back on returned `Error`, panic, or any provider
+  `SetError(err)`, and always calls `End()`.
+- **Imperative Control**: `Start()`, `IsActive()`, `Commit()`, `Rollback()`, `defer End()`. (`End()` auto-rolls back if
+  neither `Commit()` nor `Rollback()` was called.)
+- **Cross-Provider Error Propagation**: `SetError(err)` records the error and **immediately rolls back all enlisted
+  providers** on the current goroutine; `Error()` retrieves it.
+
+### `TransactionProvider` & `Transactional[T]` (`pkg/core`)
+
+Persistence modules implement `Transactional[T]`, which embeds the non-generic `TransactionProvider` lifecycle interface:
+
+```go
+type TransactionProvider interface {
+    Start() Error
+    Commit() Error
+    Rollback() Error
+    End()
+    SetError(err Error)
+    Error() Error
+}
+
+type Transactional[T any] interface {
+    TransactionProvider
+    Get() *T
+}
+```
+
+- **Lazy Enlistment**: Inside `Get() *T`, if no session is active in the provider's `routine.ThreadLocal[*T]` and
+  `txManager.IsActive()` is `true`, the provider calls `txManager.Enlist(this)` (which calls `this.Start()` once for the
+  goroutine) and returns the transactional handle; otherwise it returns a non-transactional handle bound to
+  `txManager.GetContext()`.
+- **Error Reporting**: Repositories report errors via `provider.SetError(err)` → `txManager.SetError(err)`, ensuring
+  rollback across all participating stores even when a repository method does not return `Error`.
+
+---
+
+## 6. Testing Conventions (`pkg/testing`)
+
+Rays integrates with **Ginkgo** and **Gomega** via `pkg/testing`, resetting the container automatically after each
+`It()` block so singletons never leak between tests.
+
+- Scanning is **disabled by default** during `go test`. Either:
+  - Register targeted Beams explicitly with `AddBeamFor(&MyBeam{})`, and/or
+  - Call `GetContainer().EnableScanning()` to scan all imported non-test `Stereotype` Beams.
+- Inject test config with `GetContainer().LoadConfig(...)` / `LoadConfigAt(map[string]any{...}, "path")`.
+- Boot with `Expect(GetContainer().Initialize()).NotTo(HaveOccurred())` and fetch wired instances via `GetBeamDefaultInstance[*MyService]()`.
+- Trigger teardown explicitly in tests with `GetContainer().Shutdown()` when verifying `PreDestroy`/`Shutdown` hooks.
