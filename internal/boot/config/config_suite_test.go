@@ -1827,7 +1827,9 @@ var _ = Describe("config", func() {
 			},
 		})
 		Expect(cStruct.InitConfig()).NotTo(HaveOccurred())
-		Expect(cStruct.Unmarshal(structTarget)).To(HaveOccurred())
+		err := cStruct.Unmarshal(structTarget)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("duplicate map key"))
 		Expect(structTarget.items).To(BeNil())
 
 		type PtrPortMap struct {
@@ -1841,7 +1843,9 @@ var _ = Describe("config", func() {
 			},
 		})
 		Expect(cPtr.InitConfig()).NotTo(HaveOccurred())
-		Expect(cPtr.Unmarshal(ptrTarget)).To(HaveOccurred())
+		err = cPtr.Unmarshal(ptrTarget)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("duplicate map key"))
 		Expect(ptrTarget.items).To(BeNil())
 
 		nilPtrTarget := &PtrPortMap{}
@@ -1852,7 +1856,9 @@ var _ = Describe("config", func() {
 			},
 		})
 		Expect(cNilPtr.InitConfig()).NotTo(HaveOccurred())
-		Expect(cNilPtr.Unmarshal(nilPtrTarget)).To(HaveOccurred())
+		err = cNilPtr.Unmarshal(nilPtrTarget)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("duplicate map key"))
 		Expect(nilPtrTarget.items).To(BeNil())
 
 		type TokenPtrPortMap struct {
@@ -1866,7 +1872,9 @@ var _ = Describe("config", func() {
 			},
 		})
 		Expect(cTokenPtr.InitConfig()).NotTo(HaveOccurred())
-		Expect(cTokenPtr.Unmarshal(tokenPtrTarget)).To(HaveOccurred())
+		err = cTokenPtr.Unmarshal(tokenPtrTarget)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("duplicate map key"))
 		Expect(tokenPtrTarget.items).To(BeNil())
 
 		type NestedPortMap struct {
@@ -1880,7 +1888,9 @@ var _ = Describe("config", func() {
 			},
 		})
 		Expect(cNested.InitConfig()).NotTo(HaveOccurred())
-		Expect(cNested.Unmarshal(nestedTarget)).To(HaveOccurred())
+		err = cNested.Unmarshal(nestedTarget)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("duplicate map key"))
 		Expect(nestedTarget.items).To(BeNil())
 
 		type ScalarPortMap struct {
@@ -1894,7 +1904,9 @@ var _ = Describe("config", func() {
 			},
 		})
 		Expect(cScalar.InitConfig()).NotTo(HaveOccurred())
-		Expect(cScalar.Unmarshal(scalarTarget)).To(HaveOccurred())
+		err = cScalar.Unmarshal(scalarTarget)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("duplicate map key"))
 		Expect(scalarTarget.items).To(BeNil())
 	})
 
@@ -1935,5 +1947,116 @@ var _ = Describe("config", func() {
 		portVal, err := c.GetConfigValue("ports.80")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(portVal).To(Equal("web"))
+	})
+
+	It("validates full configuration paths consistently across AddOverride, GetSubConfig, and GetConfigValue", func() {
+		c := config.NewConfigFor(map[string]any{
+			"port":        "80",
+			"-port":       "90",
+			"eu-west-1":   "ireland",
+			"server.port": map[string]any{"host": "localhost"},
+		})
+
+		for _, invalid := range []string{"", ".", ".port", "port.", "a..b", "[]", "[port", "port]", "[a]b", "[a[b]]", "-port"} {
+			Expect(c.AddOverride(invalid, "x")).To(HaveOccurred(), invalid)
+			_, err := c.GetConfigValue(invalid)
+			Expect(err).To(HaveOccurred(), invalid)
+			_, err = c.GetSubConfig(invalid)
+			Expect(err).To(HaveOccurred(), invalid)
+		}
+
+		Expect(c.AddOverride("[server.port].host", "127.0.0.1")).NotTo(HaveOccurred())
+		Expect(c.InitConfig()).NotTo(HaveOccurred())
+
+		v, err := c.GetConfigValue("port")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(v).To(Equal("80"))
+
+		v, err = c.GetConfigValue("[-port]")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(v).To(Equal("90"))
+
+		v, err = c.GetConfigValue("[eu-west-1]")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(v).To(Equal("ireland"))
+
+		v, err = c.GetConfigValue("[server.port].host")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(v).To(Equal("127.0.0.1"))
+	})
+
+	It("preserves literal brackets in raw map keys and distinguishes leading-zero keys while canonicalizing [+1] slice indices", func() {
+		type RawKeyMaps struct {
+			regions map[string]string
+			codes   map[string]string
+		}
+		target := &RawKeyMaps{}
+		c := config.NewConfigFor(map[string]any{
+			"regions": map[string]any{
+				"east":   "a",
+				"[east]": "b",
+			},
+			"codes": map[string]any{
+				"01":   "leading-zero",
+				"1":    "one",
+				"+01":  "plus-leading-zero",
+				"+abc": "plus-alpha",
+			},
+		})
+		Expect(c.AddOverride("regions.east", "override-a")).NotTo(HaveOccurred())
+		Expect(c.AddOverride("codes.01", "override-01")).NotTo(HaveOccurred())
+		Expect(c.InitConfig()).NotTo(HaveOccurred())
+		Expect(c.Unmarshal(target)).NotTo(HaveOccurred())
+
+		Expect(target.regions["east"]).To(Equal("override-a"))
+		Expect(target.regions["[east]"]).To(Equal("b"))
+		Expect(target.codes["01"]).To(Equal("override-01"))
+		Expect(target.codes["1"]).To(Equal("one"))
+		Expect(target.codes["+01"]).To(Equal("plus-leading-zero"))
+		Expect(target.codes["+abc"]).To(Equal("plus-alpha"))
+
+		elems := &BookElemsSlice{}
+		cSlice := config.NewConfigFor(favoritesList)
+		Expect(cSlice.AddOverride("favorites.books.[+1].released", "false")).NotTo(HaveOccurred())
+		Expect(cSlice.InitConfig()).NotTo(HaveOccurred())
+
+		released, err := cSlice.GetConfigValue("favorites.books.[+1].released")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(released).To(Equal("false"))
+
+		sub, err := cSlice.GetSubConfig("favorites")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(sub.Unmarshal(elems)).NotTo(HaveOccurred())
+		Expect(elems.books[1].released).To(BeFalse())
+	})
+
+	It("applies exact indexed slice element overrides while preserving field-scoped overrides", func() {
+		type TokenSliceTarget struct {
+			tokens []FailingTextUnmarshaler
+		}
+		target := &TokenSliceTarget{}
+		c := config.NewConfigFor(map[string]any{
+			"tokens": []any{
+				"blue",
+				map[string]any{"val": "red"},
+				map[string]any{"val": "purple"},
+			},
+		})
+		Expect(c.AddOverride("tokens.[0]", "green")).NotTo(HaveOccurred())
+		Expect(c.AddOverride("tokens.[1].val", "yellow")).NotTo(HaveOccurred())
+		Expect(c.AddOverride("tokens.[2]", "orange")).NotTo(HaveOccurred())
+		Expect(c.InitConfig()).NotTo(HaveOccurred())
+		Expect(c.Unmarshal(target)).NotTo(HaveOccurred())
+		Expect(target.tokens).To(Equal([]FailingTextUnmarshaler{
+			{val: "green"},
+			{val: "yellow"},
+			{val: "orange"},
+		}))
+	})
+
+	It("validates safely on a zero-value Config without panicking", func() {
+		zero := &config.Config{}
+		Expect(config.Validate(zero, &Book{pages: 0})).To(HaveOccurred())
+		Expect(config.Validate(zero, &Book{pages: 10})).NotTo(HaveOccurred())
 	})
 })

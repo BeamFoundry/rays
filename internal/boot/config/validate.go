@@ -21,6 +21,17 @@ func (this *Config) initValidator() {
 	})
 }
 
+// getValidator returns this Config's validator instance, lazily initializing it on a zero-value Config
+// while keeping constructed configs and child configs sharing their pre-initialized validator.
+func (this *Config) getValidator() *validator.Validate {
+	this.lock.Lock()
+	defer this.lock.Unlock()
+	if this.validator == nil {
+		this.initValidator()
+	}
+	return this.validator
+}
+
 // validate validates struct fields on obj using go-playground/validator, dynamically
 // proxying unexported fields to shadow exported fields while preserving validation tags.
 func (this *Config) validate(obj any) Error {
@@ -49,7 +60,7 @@ func (this *Config) validate(obj any) Error {
 	wrapperVal.Field(0).Set(proxiedVal)
 
 	// 5. Pass our fully-exported shadow struct to the validator!
-	if err := this.validator.Struct(wrapperVal.Interface()); err != nil {
+	if err := this.getValidator().Struct(wrapperVal.Interface()); err != nil {
 		return NewErrorFrom(err)
 	}
 	return nil

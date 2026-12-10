@@ -5,7 +5,6 @@ package config
 import (
 	"io/fs"
 	"reflect"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -18,9 +17,6 @@ import (
 	. "github.com/BeamFoundry/rays/pkg/util"
 	"github.com/go-playground/validator/v10"
 )
-
-// re matches configuration path segments, supporting bracketed literal identifiers (e.g. "[eu-west-1]", "[foo.bar]") and words.
-var re = regexp.MustCompile(`(\[[^\[\]]+\]|\w+)`)
 
 // KeyNotFoundError represents an error when a requested configuration key path does not exist.
 type KeyNotFoundError struct {
@@ -157,18 +153,22 @@ func (this *Config) Reset() {
 }
 
 // AddOverride registers a key-value override that takes precedence over loaded configuration values.
-// Returns an error if the container has already been initialized.
+// Returns an error if the container has already been initialized or if key is not a valid path.
 func (this *Config) AddOverride(key, value string) Error {
 	this.lock.Lock()
 	defer this.lock.Unlock()
 	if this.isInitialized() {
 		return NewError("InitializationError", "Container is already initialized")
 	}
-	keys := []string{}
-	for _, match := range re.FindAllStringSubmatch(key, -1) {
-		keys = append(keys, this.normalizeOverrideSegment(match[1]))
+	segments, err := this.parsePath(key)
+	if err != nil {
+		return err
 	}
-	this.overrides.Put(strings.Join(keys, "."), value)
+	normalized := make([]string, len(segments))
+	for i, seg := range segments {
+		normalized[i] = this.normalizeOverrideSegment(seg)
+	}
+	this.overrides.Put(strings.Join(normalized, "."), value)
 	return nil
 }
 
@@ -368,40 +368,40 @@ func (this *Config) ActiveProfiles() []string {
 // GetConfigValue retrieves a string configuration value by dot-notated key path,
 // applying registered overrides and converting the value to string.
 func (this *Config) GetConfigValue(key string) (string, Error) {
-	keys := []string{}
-	for _, match := range re.FindAllStringSubmatch(key, -1) {
-		keys = append(keys, match[1])
-	}
-	if len(keys) == 0 {
-		return "", NewKeyNotFoundError(key, key)
+	segments, err := this.parsePath(key)
+	if err != nil {
+		return "", err
 	}
 
-	if len(keys) == 1 {
-		k := keys[0]
-		k, _ = strings.CutPrefix(k, "[")
-		k, _ = strings.CutSuffix(k, "]")
-		override := this.normalizeOverrideSegment(k)
-		v, ok := this.getActiveConfig().Get(k).Get()
-		if !ok {
-			this.logger.Debug("GetConfigValue: last key failed")
-			return "", NewKeyNotFoundError(key, keys[0])
-		}
-		if o, ok := this.overrides.Get(override).Get(); ok {
-			v = o
-		}
-		val, err := this.convert(v, reflect.TypeFor[string]())
-		if err != nil {
-			return "", err
-		}
-		return val.String(), nil
+	if len(segments) == 1 {
+		return this.getConfigValueBySegment(segments[0], key)
 	}
-	c, err := this.GetSubConfig(strings.Join(keys[:len(keys)-1], "."))
+	c, err := this.getSubConfigBySegments(segments[:len(segments)-1], key)
 	if err != nil {
 		err.LogError()
 		return "", err
 	}
 
-	return c.GetConfigValue(keys[len(keys)-1])
+	return c.getConfigValueBySegment(segments[len(segments)-1], key)
+}
+
+// getConfigValueBySegment retrieves a single decoded key from the active config map,
+// applying any registered override and converting the value to string.
+func (this *Config) getConfigValueBySegment(segment, fullKey string) (string, Error) {
+	override := this.normalizeOverrideSegment(segment)
+	v, ok := this.getActiveConfig().Get(segment).Get()
+	if !ok {
+		this.logger.Debug("GetConfigValue: last key failed")
+		return "", NewKeyNotFoundError(fullKey, segment)
+	}
+	if o, ok := this.overrides.Get(override).Get(); ok {
+		v = o
+	}
+	val, err := this.convert(v, reflect.TypeFor[string]())
+	if err != nil {
+		return "", err
+	}
+	return val.String(), nil
 }
 
 // deepCloneMap returns an independent deep copy of the provided string-to-any map,
@@ -443,17 +443,65 @@ func (this *Config) deepCloneValue(v any) any {
 	}
 }
 
-// getMapValue recursively traverses nested maps and slices in m along the parsed key path segments.
-func (this *Config) getMapValue(m map[string]any, keys []string, fullKey string) (map[string]any, Error) {
-	if len(keys) == 0 {
-		return nil, NewKeyNotFoundError(fullKey, fullKey)
+// isWordByte reports whether b is an ASCII word character ([A-Za-z0-9_]).
+func (this *Config) isWordByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+// parsePath parses and validates a dot-separated configuration path into decoded literal segments.
+// Unbracketed segments must consist of ASCII word characters ([A-Za-z0-9_]+); bracketed segments
+// ([...]) may contain any non-bracket characters (such as dots, hyphens, spaces, or signs) and must
+// be non-empty. Empty segments, unclosed/nested brackets, or unexpected characters return an error.
+func (this *Config) parsePath(path string) ([]string, Error) {
+	if path == "" {
+		return nil, NewKeyNotFoundError(path, path)
 	}
+
+	var segments []string
+	i := 0
+	for i < len(path) {
+		if path[i] == '[' {
+			end := strings.IndexByte(path[i+1:], ']')
+			if end <= 0 {
+				return nil, NewKeyNotFoundError(path, path)
+			}
+			inner := path[i+1 : i+1+end]
+			if strings.ContainsRune(inner, '[') {
+				return nil, NewKeyNotFoundError(path, path)
+			}
+			segments = append(segments, inner)
+			i += end + 2
+		} else {
+			start := i
+			for i < len(path) && this.isWordByte(path[i]) {
+				i++
+			}
+			if i == start {
+				return nil, NewKeyNotFoundError(path, path)
+			}
+			segments = append(segments, path[start:i])
+		}
+
+		if i < len(path) {
+			if path[i] != '.' {
+				return nil, NewKeyNotFoundError(path, path)
+			}
+			i++
+			if i == len(path) {
+				return nil, NewKeyNotFoundError(path, path)
+			}
+		}
+	}
+
+	return segments, nil
+}
+
+// getMapValue recursively traverses nested maps and slices in m along the decoded path segments.
+func (this *Config) getMapValue(m map[string]any, keys []string, fullKey string) (map[string]any, Error) {
 	k := keys[0]
-	k, _ = strings.CutPrefix(k, "[")
-	k, _ = strings.CutSuffix(k, "]")
 	v, ok := m[k]
 	if !ok {
-		return nil, NewKeyNotFoundError(keys[0], fullKey)
+		return nil, NewKeyNotFoundError(k, fullKey)
 	}
 	if val, ok := v.(map[string]any); ok {
 		if len(keys) > 1 {
@@ -466,19 +514,16 @@ func (this *Config) getMapValue(m map[string]any, keys []string, fullKey string)
 			// Unmarshal will always show the last key
 			return map[string]any{k: val}, nil
 		}
-		k = keys[1]
-		k, _ = strings.CutPrefix(k, "[")
-		k, _ = strings.CutSuffix(k, "]")
-		if idx, err := strconv.Atoi(k); err == nil {
+		if idx, err := strconv.Atoi(keys[1]); err == nil {
 			if idx < 0 || idx >= len(val) {
 				return nil, NewKeyNotFoundError(keys[1], fullKey)
 			}
 			// GetConfigValue needs this.
-			return this.getMapValue(map[string]any{k: val[idx]}, keys[1:], fullKey)
+			return this.getMapValue(map[string]any{keys[1]: val[idx]}, keys[1:], fullKey)
 		}
-		return nil, NewInvalidTypeKeyError(keys[0], fullKey)
+		return nil, NewInvalidTypeKeyError(k, fullKey)
 	}
-	return nil, NewInvalidTypeKeyError(keys[0], fullKey)
+	return nil, NewInvalidTypeKeyError(k, fullKey)
 }
 
 // copyOverridesWithPrefix copies overrides matching prefix from this container into target,
@@ -491,12 +536,30 @@ func (this *Config) copyOverridesWithPrefix(target *Config, prefix string) {
 	}
 }
 
-// normalizeOverrideSegment formats a single literal path segment into the canonical
-// lowercase form used when registering and matching overrides.
+// canonicalSliceIndex normalizes explicit positive-signed non-negative indices (e.g. "+1" -> "1")
+// without collapsing leading-zero literal keys such as "01".
+func (this *Config) canonicalSliceIndex(segment string) (string, bool) {
+	if !strings.HasPrefix(segment, "+") {
+		return "", false
+	}
+	digits := segment[1:]
+	if digits == "" || (len(digits) > 1 && digits[0] == '0') {
+		return "", false
+	}
+	if n, err := strconv.Atoi(digits); err == nil && n >= 0 {
+		return strconv.Itoa(n), true
+	}
+	return "", false
+}
+
+// normalizeOverrideSegment formats a single decoded key or raw map key into the canonical
+// lowercase form used when registering and matching overrides. Literal brackets in raw keys
+// are preserved so an override for "east" never matches a literal "[east]" key.
 func (this *Config) normalizeOverrideSegment(segment string) string {
-	segment, _ = strings.CutPrefix(segment, "[")
-	segment, _ = strings.CutSuffix(segment, "]")
 	lower := String(segment).ToLowerCase().String()
+	if canonical, ok := this.canonicalSliceIndex(lower); ok {
+		return "[" + canonical + "]"
+	}
 	if this.needsBracketedSegment(lower) {
 		return "[" + lower + "]"
 	}
@@ -504,13 +567,13 @@ func (this *Config) normalizeOverrideSegment(segment string) string {
 }
 
 // needsBracketedSegment reports whether a segment must be bracket-quoted in override keys
-// (numeric indices/keys or keys containing non-word characters such as hyphens, spaces, or dots).
+// (numeric indices/keys or keys containing non-word characters such as hyphens, spaces, dots, or brackets).
 func (this *Config) needsBracketedSegment(segment string) bool {
 	if _, err := strconv.Atoi(segment); err == nil {
 		return true
 	}
-	for _, r := range segment {
-		if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '_' {
+	for i := range len(segment) {
+		if !this.isWordByte(segment[i]) {
 			return true
 		}
 	}
@@ -528,28 +591,32 @@ func (this *Config) newSubConfigFromMap(key string, m map[string]any) *Config {
 	return s
 }
 
-// GetSubConfig extracts and returns an isolated sub-configuration rooted at the specified
-// dot-separated key path, deep-cloning backing maps and propagating matching prefix overrides.
-func (this *Config) GetSubConfig(key string) (*Config, Error) {
-	keys := []string{}
-	for _, match := range re.FindAllStringSubmatch(key, -1) {
-		keys = append(keys, match[1])
-	}
-
-	c, err := this.getMapValue(this.getActiveConfig().Map(), keys, key)
+// getSubConfigBySegments extracts an isolated sub-configuration for already-parsed path segments.
+func (this *Config) getSubConfigBySegments(segments []string, fullKey string) (*Config, Error) {
+	c, err := this.getMapValue(this.getActiveConfig().Map(), segments, fullKey)
 	if err != nil {
 		return this.newChildConfig(), err
 	}
 	s := this.newChildConfig()
 	s.config = NewHashMapFor(this.deepCloneMap(c))
 	s.result = NewHashMapFor(this.deepCloneMap(c))
-	normalized := make([]string, len(keys))
-	for i, k := range keys {
-		normalized[i] = this.normalizeOverrideSegment(k)
+	normalized := make([]string, len(segments))
+	for i, seg := range segments {
+		normalized[i] = this.normalizeOverrideSegment(seg)
 	}
 	prefix := strings.Join(normalized, ".") + "."
 	this.copyOverridesWithPrefix(s, prefix)
 	return s, nil
+}
+
+// GetSubConfig extracts and returns an isolated sub-configuration rooted at the specified
+// dot-separated key path, deep-cloning backing maps and propagating matching prefix overrides.
+func (this *Config) GetSubConfig(key string) (*Config, Error) {
+	segments, err := this.parsePath(key)
+	if err != nil {
+		return this.newChildConfig(), err
+	}
+	return this.getSubConfigBySegments(segments, key)
 }
 
 // InitConfig executes configuration initialization:

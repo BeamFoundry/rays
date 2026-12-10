@@ -132,7 +132,12 @@ func (this *Config) unmarshalSliceField(field *reflect.StructField, target refle
 
 	elemType := field.Type.Elem()
 	slice := reflect.MakeSlice(field.Type, 0, len(vals))
+	fieldPrefix := this.normalizeOverrideSegment(key)
 	for i, v := range vals {
+		elemOverrideKey := fieldPrefix + ".[" + strconv.Itoa(i) + "]"
+		if o, ok := this.overrides.Get(elemOverrideKey).Get(); ok {
+			v = o
+		}
 		switch {
 		case elemType.Kind() == reflect.Struct && (this.isNestedStruct(elemType) || this.isMapValue(v)):
 			elem, ok, err := this.unmarshalSliceStructElement(key, i, v, elemType)
@@ -180,7 +185,7 @@ func (this *Config) unmarshalSliceStructElement(key string, idx int, raw any, el
 		s.config.PutAll(NewHashMapFor(c))
 	}
 
-	prefix := String(key).ToLowerCase().String() + ".[" + strconv.Itoa(idx) + "]."
+	prefix := this.normalizeOverrideSegment(key) + ".[" + strconv.Itoa(idx) + "]."
 	this.copyOverridesWithPrefix(s, prefix)
 
 	e := reflect.New(elemType)
@@ -201,7 +206,7 @@ func (this *Config) unmarshalSliceMapElement(key string, idx int, raw any, elemT
 	s := this.newChildConfig()
 	s.config.PutAll(NewHashMapFor(c))
 
-	prefix := String(key).ToLowerCase().String() + ".[" + strconv.Itoa(idx) + "]."
+	prefix := this.normalizeOverrideSegment(key) + ".[" + strconv.Itoa(idx) + "]."
 	this.copyOverridesWithPrefix(s, prefix)
 
 	m, err := s.unmarshalMapScalarValues(elemType)

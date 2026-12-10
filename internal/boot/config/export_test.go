@@ -25,4 +25,7 @@ var (
 	Convert = func(c *Config, value any, t reflect.Type) (reflect.Value, Error) {
 		return c.convert(value, t)
 	}
+	Validate = func(c *Config, obj any) Error {
+		return c.validate(obj)
+	}
 )
