@@ -12,9 +12,7 @@ import (
 )
 
 // yamlConfigFileRegexp matches configuration file names and extracts optional profile names.
-//
-//nolint:gocritic // Wrong suggested replacement for regexp
-var yamlConfigFileRegexp = regexp.MustCompile(`^(?:[a-z][_a-zA-Z]+?)(?:-(.*?)|)\.(?:yaml|yml)`)
+var yamlConfigFileRegexp = regexp.MustCompile(`^[a-z][a-zA-Z0-9_]*(?:-(.+))?\.ya?ml$`)
 
 // YamlConfigFSLoader implements core.ConfigurationParser for YAML files located in an fs.FS.
 type YamlConfigFSLoader struct{}
