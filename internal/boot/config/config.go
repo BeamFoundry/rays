@@ -3,10 +3,7 @@
 package config
 
 import (
-	"encoding"
-	"fmt"
 	"io/fs"
-	"math"
 	"reflect"
 	"regexp"
 	"slices"
@@ -19,10 +16,11 @@ import (
 	. "github.com/BeamFoundry/rays/pkg/core"
 	. "github.com/BeamFoundry/rays/pkg/lang"
 	. "github.com/BeamFoundry/rays/pkg/util"
+	"github.com/go-playground/validator/v10"
 )
 
-// re matches configuration path segments, supporting bracketed identifiers (e.g. "[foo.bar]") and words.
-var re = regexp.MustCompile(`(\[[[:word:][:space:].]+\]|\w+)`)
+// re matches configuration path segments, supporting bracketed literal identifiers (e.g. "[eu-west-1]", "[foo.bar]") and words.
+var re = regexp.MustCompile(`(\[[^\[\]]+\]|\w+)`)
 
 // KeyNotFoundError represents an error when a requested configuration key path does not exist.
 type KeyNotFoundError struct {
@@ -56,6 +54,7 @@ type configDuplicator struct {
 // and unmarshaling into strongly-typed structures.
 type Config struct {
 	logger          *logger.Logger
+	validator       *validator.Validate
 	config          HashMap[string, any]
 	profileConfig   HashMap[string, HashMap[string, any]]
 	overrides       HashMap[string, string]
@@ -70,6 +69,24 @@ type Config struct {
 	initialized     int32
 }
 
+// NewConfig initializes and returns an empty Config container with a default logger and validator.
+func NewConfig() *Config {
+	c := &Config{
+		configFS:        []fs.FS{},
+		config:          NewHashMap[string, any](),
+		defaultConfigFS: []fs.FS{},
+		defaultConfig:   NewHashMap[string, any](),
+		duplicators:     []configDuplicator{},
+		overrides:       NewHashMap[string, string](),
+		profileConfig:   NewHashMap[string, HashMap[string, any]](),
+		profiles:        []string{},
+		result:          NewHashMap[string, any](),
+		logger:          logger.NewLogger(),
+	}
+	c.initValidator()
+	return c
+}
+
 // NewConfigFor constructs and returns a new Config preloaded with the given configuration map.
 func NewConfigFor(m map[string]any) *Config {
 	c := NewConfig()
@@ -78,8 +95,8 @@ func NewConfigFor(m map[string]any) *Config {
 	return c
 }
 
-// newConfigWithLogger creates an uninitialized Config instance sharing or using the specified logger.
-func newConfigWithLogger(l *logger.Logger) *Config {
+// newChildConfig creates an uninitialized child Config instance sharing this container's logger and validator.
+func (this *Config) newChildConfig() *Config {
 	return &Config{
 		configFS:        []fs.FS{},
 		config:          NewHashMap[string, any](),
@@ -90,13 +107,9 @@ func newConfigWithLogger(l *logger.Logger) *Config {
 		profileConfig:   NewHashMap[string, HashMap[string, any]](),
 		profiles:        []string{},
 		result:          NewHashMap[string, any](),
-		logger:          l,
+		logger:          this.logger,
+		validator:       this.validator,
 	}
-}
-
-// NewConfig initializes and returns an empty Config container with a default logger.
-func NewConfig() *Config {
-	return newConfigWithLogger(logger.NewLogger())
 }
 
 // SetLogger replaces the logger instance used by the configuration container if non-nil.
@@ -153,14 +166,9 @@ func (this *Config) AddOverride(key, value string) Error {
 	}
 	keys := []string{}
 	for _, match := range re.FindAllStringSubmatch(key, -1) {
-		if _, err := strconv.Atoi(match[1]); err == nil {
-			keys = append(keys, "["+match[1]+"]")
-			continue
-		}
-		keys = append(keys, match[1])
+		keys = append(keys, this.normalizeOverrideSegment(match[1]))
 	}
-	k := strings.Join(keys, ".")
-	this.overrides.Put(String(k).ToLowerCase().String(), value)
+	this.overrides.Put(strings.Join(keys, "."), value)
 	return nil
 }
 
@@ -261,7 +269,7 @@ func (this *Config) CopyDefaultConfigForProfile(from, to, profile string) Error 
 func (this *Config) loadConfig(config map[string]any) {
 	this.config.Merge(NewHashMapFor(config))
 	if this.result.Size() > 0 {
-		this.result.Merge(NewHashMapFor(deepCloneMap(config)))
+		this.result.Merge(NewHashMapFor(this.deepCloneMap(config)))
 	}
 }
 
@@ -364,13 +372,16 @@ func (this *Config) GetConfigValue(key string) (string, Error) {
 	for _, match := range re.FindAllStringSubmatch(key, -1) {
 		keys = append(keys, match[1])
 	}
+	if len(keys) == 0 {
+		return "", NewKeyNotFoundError(key, key)
+	}
 
 	if len(keys) == 1 {
 		k := keys[0]
 		k, _ = strings.CutPrefix(k, "[")
 		k, _ = strings.CutSuffix(k, "]")
-		override := String(k).ToLowerCase().String()
-		v, ok := this.getActiveConfig().Get(key).Get()
+		override := this.normalizeOverrideSegment(k)
+		v, ok := this.getActiveConfig().Get(k).Get()
 		if !ok {
 			this.logger.Debug("GetConfigValue: last key failed")
 			return "", NewKeyNotFoundError(key, keys[0])
@@ -378,7 +389,7 @@ func (this *Config) GetConfigValue(key string) (string, Error) {
 		if o, ok := this.overrides.Get(override).Get(); ok {
 			v = o
 		}
-		val, err := Convert(v, reflect.TypeFor[string]())
+		val, err := this.convert(v, reflect.TypeFor[string]())
 		if err != nil {
 			return "", err
 		}
@@ -393,60 +404,128 @@ func (this *Config) GetConfigValue(key string) (string, Error) {
 	return c.GetConfigValue(keys[len(keys)-1])
 }
 
-// Unmarshal maps active configuration values into the fields of the target struct pointer
-// and validates the resulting structure using defined validation tags.
-func (this *Config) Unmarshal(obj any) Error {
-	t := reflect.TypeOf(obj)
-
-	if t.Kind() != reflect.Pointer {
-		return NewError("configError", "object must be a pointer")
-	}
-
-	if err := this.unmarshal(obj); err != nil {
-		err.LogErrorWithStackTrace()
-		return err
-	}
-
-	return this.validate(obj)
-}
-
 // deepCloneMap returns an independent deep copy of the provided string-to-any map,
 // cloning any nested maps or slices recursively.
-func deepCloneMap(m map[string]any) map[string]any {
+func (this *Config) deepCloneMap(m map[string]any) map[string]any {
 	if m == nil {
 		return nil
 	}
 	cp := make(map[string]any, len(m))
 	for k, v := range m {
-		cp[k] = deepCloneValue(v)
+		cp[k] = this.deepCloneValue(v)
 	}
 	return cp
 }
 
 // deepCloneSlice returns an independent deep copy of the provided slice,
 // cloning any nested maps or slices recursively.
-func deepCloneSlice(s []any) []any {
+func (this *Config) deepCloneSlice(s []any) []any {
 	if s == nil {
 		return nil
 	}
 	cp := make([]any, len(s))
 	for i, v := range s {
-		cp[i] = deepCloneValue(v)
+		cp[i] = this.deepCloneValue(v)
 	}
 	return cp
 }
 
 // deepCloneValue returns a deep copy of v if v is a map[string]any or []any,
 // or returns v unaltered if it is an immutable scalar type.
-func deepCloneValue(v any) any {
+func (this *Config) deepCloneValue(v any) any {
 	switch val := v.(type) {
 	case map[string]any:
-		return deepCloneMap(val)
+		return this.deepCloneMap(val)
 	case []any:
-		return deepCloneSlice(val)
+		return this.deepCloneSlice(val)
 	default:
 		return v
 	}
+}
+
+// getMapValue recursively traverses nested maps and slices in m along the parsed key path segments.
+func (this *Config) getMapValue(m map[string]any, keys []string, fullKey string) (map[string]any, Error) {
+	if len(keys) == 0 {
+		return nil, NewKeyNotFoundError(fullKey, fullKey)
+	}
+	k := keys[0]
+	k, _ = strings.CutPrefix(k, "[")
+	k, _ = strings.CutSuffix(k, "]")
+	v, ok := m[k]
+	if !ok {
+		return nil, NewKeyNotFoundError(keys[0], fullKey)
+	}
+	if val, ok := v.(map[string]any); ok {
+		if len(keys) > 1 {
+			return this.getMapValue(val, keys[1:], fullKey)
+		}
+		return val, nil
+	}
+	if val, ok := v.([]any); ok {
+		if len(keys) == 1 {
+			// Unmarshal will always show the last key
+			return map[string]any{k: val}, nil
+		}
+		k = keys[1]
+		k, _ = strings.CutPrefix(k, "[")
+		k, _ = strings.CutSuffix(k, "]")
+		if idx, err := strconv.Atoi(k); err == nil {
+			if idx < 0 || idx >= len(val) {
+				return nil, NewKeyNotFoundError(keys[1], fullKey)
+			}
+			// GetConfigValue needs this.
+			return this.getMapValue(map[string]any{k: val[idx]}, keys[1:], fullKey)
+		}
+		return nil, NewInvalidTypeKeyError(keys[0], fullKey)
+	}
+	return nil, NewInvalidTypeKeyError(keys[0], fullKey)
+}
+
+// copyOverridesWithPrefix copies overrides matching prefix from this container into target,
+// stripping prefix from each copied override key.
+func (this *Config) copyOverridesWithPrefix(target *Config, prefix string) {
+	for k, v := range this.overrides.Iterator() {
+		if p := String(k); p.StartsWith(prefix) {
+			target.overrides.Put(Strings(p).TrimPrefix(prefix), v)
+		}
+	}
+}
+
+// normalizeOverrideSegment formats a single literal path segment into the canonical
+// lowercase form used when registering and matching overrides.
+func (this *Config) normalizeOverrideSegment(segment string) string {
+	segment, _ = strings.CutPrefix(segment, "[")
+	segment, _ = strings.CutSuffix(segment, "]")
+	lower := String(segment).ToLowerCase().String()
+	if this.needsBracketedSegment(lower) {
+		return "[" + lower + "]"
+	}
+	return lower
+}
+
+// needsBracketedSegment reports whether a segment must be bracket-quoted in override keys
+// (numeric indices/keys or keys containing non-word characters such as hyphens, spaces, or dots).
+func (this *Config) needsBracketedSegment(segment string) bool {
+	if _, err := strconv.Atoi(segment); err == nil {
+		return true
+	}
+	for _, r := range segment {
+		if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '_' {
+			return true
+		}
+	}
+	return false
+}
+
+// newSubConfigFromMap creates an isolated child Config from a literal map entry,
+// deep-cloning its backing map and propagating overrides scoped to key.
+func (this *Config) newSubConfigFromMap(key string, m map[string]any) *Config {
+	s := this.newChildConfig()
+	s.config = NewHashMapFor(this.deepCloneMap(m))
+	s.result = NewHashMapFor(this.deepCloneMap(m))
+	prefix := this.normalizeOverrideSegment(key) + "."
+	this.copyOverridesWithPrefix(s, prefix)
+	return s
 }
 
 // GetSubConfig extracts and returns an isolated sub-configuration rooted at the specified
@@ -456,56 +535,20 @@ func (this *Config) GetSubConfig(key string) (*Config, Error) {
 	for _, match := range re.FindAllStringSubmatch(key, -1) {
 		keys = append(keys, match[1])
 	}
-	var getMapValue func(m map[string]any, keys []string) (map[string]any, Error)
 
-	getMapValue = func(m map[string]any, keys []string) (map[string]any, Error) {
-		k := keys[0]
-		k, _ = strings.CutPrefix(k, "[")
-		k, _ = strings.CutSuffix(k, "]")
-		if v, ok := m[k]; !ok {
-			return nil, NewKeyNotFoundError(keys[0], key)
-		} else {
-			if val, ok := v.(map[string]any); ok {
-				if len(keys) > 1 {
-					return getMapValue(val, keys[1:])
-				}
-				return val, nil
-			}
-			if val, ok := v.([]any); ok {
-				if len(keys) == 1 {
-					// Unmarshal will always show the last key
-					return map[string]any{k: val}, nil
-				}
-				k = keys[1]
-				k, _ = strings.CutPrefix(k, "[")
-				k, _ = strings.CutSuffix(k, "]")
-				if idx, err := strconv.Atoi(k); err == nil {
-					// GetConfigValue need this.
-					return getMapValue(map[string]any{k: val[idx]}, keys[1:])
-				}
-				return nil, NewInvalidTypeKeyError(keys[0], key)
-			}
-		}
-		return nil, NewInvalidTypeKeyError(keys[0], key)
-	}
-
-	c, err := getMapValue(this.getActiveConfig().Map(), keys)
+	c, err := this.getMapValue(this.getActiveConfig().Map(), keys, key)
 	if err != nil {
-		return newConfigWithLogger(this.logger), err
+		return this.newChildConfig(), err
 	}
-	s := newConfigWithLogger(this.logger)
-	s.config = NewHashMapFor(deepCloneMap(c))
-	s.result = NewHashMapFor(deepCloneMap(c))
-	if len(keys) == 1 {
-		key, _ = strings.CutPrefix(key, "[")
-		key, _ = strings.CutSuffix(key, "]")
+	s := this.newChildConfig()
+	s.config = NewHashMapFor(this.deepCloneMap(c))
+	s.result = NewHashMapFor(this.deepCloneMap(c))
+	normalized := make([]string, len(keys))
+	for i, k := range keys {
+		normalized[i] = this.normalizeOverrideSegment(k)
 	}
-	prefix := String(key).ToLowerCase().String() + "."
-	for k, v := range this.overrides.Iterator() {
-		if p := String(k); p.StartsWith(prefix) {
-			s.overrides.Put(Strings(p).TrimPrefix(prefix), v)
-		}
-	}
+	prefix := strings.Join(normalized, ".") + "."
+	this.copyOverridesWithPrefix(s, prefix)
 	return s, nil
 }
 
@@ -556,7 +599,9 @@ func (this *Config) InitConfig() Error {
 	config.Merge(this.defaultConfig)
 	for _, duplicate := range this.duplicators {
 		err := Try(func() {
-			source := RaiseVal(NewConfigFor(config.Map()).GetSubConfig(duplicate.from))
+			tmp := this.newChildConfig()
+			tmp.loadConfig(config.Map())
+			source := RaiseVal(tmp.GetSubConfig(duplicate.from))
 			if duplicate.profile == "" {
 				this.loadConfigAt(source.config.Map(), duplicate.to)
 			} else {
@@ -568,12 +613,12 @@ func (this *Config) InitConfig() Error {
 			err.LogError()
 		}
 	}
-	baseConfig := NewHashMapFor(deepCloneMap(this.config.Map()))
+	baseConfig := NewHashMapFor(this.deepCloneMap(this.config.Map()))
 	config.Merge(baseConfig)
 	this.result = config
 	for _, profile := range this.profiles {
 		if profileConfig, ok := this.profileConfig.Get(profile).Get(); ok {
-			this.result.Merge(NewHashMapFor(deepCloneMap(profileConfig.Map())))
+			this.result.Merge(NewHashMapFor(this.deepCloneMap(profileConfig.Map())))
 		}
 	}
 	this.logger.Debug("Config::Post-Initialize", "config", this.result)
@@ -584,376 +629,4 @@ func (this *Config) InitConfig() Error {
 // isInitialized reports whether InitConfig has already been successfully executed on this container.
 func (this *Config) isInitialized() bool {
 	return atomic.CompareAndSwapInt32(&this.initialized, 1, 1)
-}
-
-// validate runs struct tag validations on the target struct using the validator framework.
-func (this *Config) validate(obj any) Error {
-	return Validate(obj)
-}
-
-// unmarshal recursively maps nested configuration values into the target struct pointer's
-// fields, slices, and maps, applying custom type conversions and dot-notated key overrides.
-func (this *Config) unmarshal(obj any) Error {
-	convert := func(elem any, rt reflect.Type) (reflect.Value, Error) {
-		var value reflect.Value
-		t := rt
-
-		if t.Kind() == reflect.Pointer {
-			if elem == nil {
-				return reflect.Zero(rt), nil
-			}
-			t = t.Elem()
-		}
-
-		val, err := Convert(elem, t)
-		if err != nil {
-			if err.Name() != "ConvertionError" || err.Message() != "Not a valid Type Conversion" {
-				return value, err
-			}
-
-			v := reflect.ValueOf(elem)
-			if !v.IsValid() || !v.CanConvert(t) {
-				return value, NewError("ConvertionError", fmt.Sprintf("cannot convert value of type %T to %v", elem, t))
-			}
-
-			if err := checkNumericRange(v, t); err != nil {
-				return value, err
-			}
-
-			val = v.Convert(t)
-		}
-		if rt.Kind() == reflect.Pointer {
-			v := reflect.New(t)
-			v.Elem().Set(val)
-			return v, nil
-		}
-		return val, nil
-	}
-	t := reflect.TypeOf(obj)
-
-	for i := range t.Elem().NumField() {
-		field := t.Elem().Field(i)
-		f := UnprotectValue(reflect.ValueOf(obj).Elem().Field(i))
-		if field.Type.Kind() == reflect.Struct &&
-			!f.Addr().Type().Implements(reflect.TypeFor[encoding.TextUnmarshaler]()) {
-			if s, err := this.GetSubConfig("[" + field.Name + "]"); err == nil {
-				if err := s.unmarshal(f.Addr().Interface()); err != nil {
-					return err
-				}
-			}
-			continue
-		}
-		if field.Type.Kind() == reflect.Pointer &&
-			field.Type.Elem().Kind() == reflect.Struct &&
-			!field.Type.Implements(reflect.TypeFor[encoding.TextUnmarshaler]()) &&
-			!field.Type.Elem().Implements(reflect.TypeFor[encoding.TextUnmarshaler]()) {
-			if _, ok := this.getActiveConfig().Get(field.Name).Get(); ok {
-				s, err := this.GetSubConfig("[" + field.Name + "]")
-				if err != nil {
-					return err
-				}
-				ptr := reflect.New(field.Type.Elem())
-				if err := s.unmarshal(ptr.Interface()); err != nil {
-					return err
-				}
-				f.Set(ptr)
-			}
-			continue
-		}
-		if field.Type.Kind() == reflect.Slice {
-			key := field.Name
-			subkey, err := this.GetSubConfig("[" + key + "]")
-			if err != nil {
-				continue
-			}
-			// GetSubConfig will create the key, no need to check for it.
-			cfg, _ := subkey.config.Get(key).Get()
-
-			vals, ok := cfg.([]any)
-			if !ok {
-				continue
-			}
-			slice := reflect.MakeSlice(field.Type, 0, len(vals))
-			for i, v := range vals {
-				if field.Type.Elem().Kind() == reflect.Struct {
-					c, ok := v.(map[string]any)
-					if !ok {
-						continue
-					}
-					s := NewConfig()
-					_, hasKey := field.Type.Elem().FieldByName("key")
-					_, hasValue := field.Type.Elem().FieldByName("value")
-					mapEntry := Strings(field.Type.Elem().String()).HasPrefix("util.MapEntry[")
-					if len(c) == 1 && hasKey && hasValue && mapEntry {
-						for entryKey, entryValue := range c {
-							s.config.Put("key", entryKey)
-							s.config.Put("value", entryValue)
-						}
-					} else {
-						s.config.PutAll(NewHashMapFor(c))
-					}
-					prefix := String(key).ToLowerCase().String() + ".[" + strconv.Itoa(i) + "]."
-					for k, v := range this.overrides.Iterator() {
-						if p := String(k); p.StartsWith(prefix) {
-							s.overrides.Put(Strings(p).TrimPrefix(prefix), v)
-						}
-					}
-					e := reflect.New(field.Type.Elem())
-					if err := s.unmarshal(e.Interface()); err != nil {
-						return err
-					}
-					slice = reflect.Append(slice, e.Elem())
-				} else if field.Type.Elem().Kind() == reflect.Map {
-					c, ok := v.(map[string]any)
-					if !ok {
-						continue
-					}
-					s := NewConfig()
-					s.config.PutAll(NewHashMapFor(c))
-					prefix := String(key).ToLowerCase().String() + ".[" + strconv.Itoa(i) + "]."
-					for k, v := range this.overrides.Iterator() {
-						if p := String(k); p.StartsWith(prefix) {
-							o := Strings(p).TrimPrefix(prefix)
-							s.overrides.Put(o, v)
-						}
-					}
-					m := reflect.MakeMapWithSize(field.Type.Elem(), s.config.Size())
-
-					for k, v := range s.config.Iterator() {
-						kval := reflect.ValueOf(k)
-						if kv, err := convert(k, field.Type.Elem().Key()); err == nil {
-							kval = kv
-						}
-						override := String(k).ToLowerCase().String()
-						if o, ok := s.overrides.Get(override).Get(); ok {
-							v = o
-						}
-						val, err := convert(v, field.Type.Elem().Elem())
-						if err != nil {
-							return err
-						}
-						m.SetMapIndex(kval, val)
-					}
-					slice = reflect.Append(slice, m)
-				} else if val, err := convert(v, field.Type.Elem()); err != nil {
-					return err
-				} else {
-					slice = reflect.Append(slice, val)
-				}
-			}
-			f.Set(slice)
-			continue
-		}
-		if field.Type.Kind() == reflect.Map {
-			s, err := this.GetSubConfig(field.Name)
-			if err != nil {
-				continue
-			}
-			m := reflect.MakeMapWithSize(field.Type, s.config.Size())
-			p := reflect.PointerTo(field.Type.Elem())
-			switch {
-			case field.Type.Elem().Kind() == reflect.Struct &&
-				!p.Implements(reflect.TypeFor[encoding.TextUnmarshaler]()):
-				for k := range s.config.Iterator() {
-					ptr := reflect.New(field.Type.Elem())
-					if e, err := s.GetSubConfig("[" + k + "]"); err == nil {
-						if err := e.unmarshal(ptr.Interface()); err != nil {
-							return err
-						}
-						m.SetMapIndex(reflect.ValueOf(k), ptr.Elem())
-					}
-				}
-			case field.Type.Elem().Kind() == reflect.Pointer &&
-				field.Type.Elem().Elem().Kind() == reflect.Struct &&
-				!field.Type.Elem().Elem().Implements(reflect.TypeFor[encoding.TextUnmarshaler]()):
-				for k, v := range s.config.Iterator() {
-					if v == nil {
-						m.SetMapIndex(reflect.ValueOf(k), reflect.Zero(field.Type.Elem()))
-						continue
-					}
-					e, err := s.GetSubConfig("[" + k + "]")
-					if err != nil {
-						return err
-					}
-					ptr := reflect.New(field.Type.Elem().Elem())
-					if err := e.unmarshal(ptr.Interface()); err != nil {
-						return err
-					}
-					m.SetMapIndex(reflect.ValueOf(k), ptr)
-				}
-			case field.Type.Elem().Kind() == reflect.Map:
-				for k := range s.config.Iterator() {
-					//nolint:errcheck // Iterating valid key.
-					e, _ := s.GetSubConfig("[" + k + "]")
-					mapsub := NewConfigFor(map[string]any{
-						"Map": e.config.Map(),
-					})
-					fields := []reflect.StructField{
-						{
-							Name: "Map",
-							Type: field.Type.Elem(),
-						},
-					}
-					obj := reflect.StructOf(fields)
-					ptr := reflect.New(obj)
-					if err := mapsub.unmarshal(ptr.Interface()); err == nil {
-						val := ptr.Elem().Field(0)
-						m.SetMapIndex(reflect.ValueOf(k), val)
-					}
-				}
-			default:
-				for k, v := range s.config.Iterator() {
-					kval := reflect.ValueOf(k)
-					if kv, err := convert(k, field.Type.Key()); err == nil {
-						kval = kv
-					}
-					val, err := convert(v, field.Type.Elem())
-					if err != nil {
-						return err
-					}
-					m.SetMapIndex(kval, val)
-				}
-			}
-			f.Set(m)
-			continue
-		}
-		var value reflect.Value
-		override := String(field.Name).ToLowerCase().String()
-
-		if v, ok := this.getActiveConfig().Get(field.Name).Get(); ok {
-			if o, ok := this.overrides.Get(override).Get(); ok {
-				v = o
-			}
-			val, err := convert(v, field.Type)
-			if err != nil {
-				return err
-			}
-			value = val
-		}
-
-		if value.IsValid() {
-			f.Set(value)
-		}
-	}
-	return nil
-}
-
-// checkNumericRange validates that a numeric value v can be represented within the bounds of target type t.
-func checkNumericRange(v reflect.Value, t reflect.Type) Error {
-	vKind := v.Kind()
-	tKind := t.Kind()
-
-	switch {
-	case isSignedInt(tKind):
-		return checkSignedTargetRange(v, vKind, t, tKind)
-	case isUnsignedInt(tKind):
-		return checkUnsignedTargetRange(v, vKind, t, tKind)
-	case isFloat(tKind):
-		return checkFloatTargetRange(v, vKind, tKind)
-	default:
-		return nil
-	}
-}
-
-func isSignedInt(k reflect.Kind) bool {
-	return k >= reflect.Int && k <= reflect.Int64
-}
-
-func isUnsignedInt(k reflect.Kind) bool {
-	return k >= reflect.Uint && k <= reflect.Uintptr
-}
-
-func isFloat(k reflect.Kind) bool {
-	return k == reflect.Float32 || k == reflect.Float64
-}
-
-func checkSignedTargetRange(v reflect.Value, vKind reflect.Kind, t reflect.Type, tKind reflect.Kind) Error {
-	var minInt64, maxInt64 int64
-	switch tKind {
-	case reflect.Int8:
-		minInt64, maxInt64 = math.MinInt8, math.MaxInt8
-	case reflect.Int16:
-		minInt64, maxInt64 = math.MinInt16, math.MaxInt16
-	case reflect.Int32:
-		minInt64, maxInt64 = math.MinInt32, math.MaxInt32
-	case reflect.Int64:
-		minInt64, maxInt64 = math.MinInt64, math.MaxInt64
-	default:
-		minInt64, maxInt64 = math.MinInt, math.MaxInt
-	}
-
-	if isSignedInt(vKind) {
-		val := v.Int()
-		if val < minInt64 || val > maxInt64 {
-			return NewError("ConvertionError", fmt.Sprintf("integer value %d out of range for target type %v", val, t))
-		}
-	}
-	if isUnsignedInt(vKind) {
-		val := v.Uint()
-		if maxInt64 < 0 || val > uint64(maxInt64) {
-			return NewError("ConvertionError", fmt.Sprintf("unsigned integer value %d out of range for signed target type %v", val, t))
-		}
-	}
-	if isFloat(vKind) {
-		val := v.Float()
-		if math.IsNaN(val) {
-			return NewError("ConvertionError", fmt.Sprintf("float value %g out of range for target type %v", val, t))
-		}
-		if val < float64(minInt64) || (maxInt64 == math.MaxInt64 && val >= float64(maxInt64)) || (maxInt64 < math.MaxInt64 && val > float64(maxInt64)) {
-			return NewError("ConvertionError", fmt.Sprintf("float value %g out of range for target type %v", val, t))
-		}
-	}
-	return nil
-}
-
-func checkUnsignedTargetRange(v reflect.Value, vKind reflect.Kind, t reflect.Type, tKind reflect.Kind) Error {
-	var maxUint64 uint64
-	switch tKind {
-	case reflect.Uint8:
-		maxUint64 = math.MaxUint8
-	case reflect.Uint16:
-		maxUint64 = math.MaxUint16
-	case reflect.Uint32:
-		maxUint64 = math.MaxUint32
-	case reflect.Uint64:
-		maxUint64 = math.MaxUint64
-	default:
-		maxUint64 = math.MaxUint
-	}
-
-	if isSignedInt(vKind) {
-		val := v.Int()
-		if val < 0 {
-			return NewError("ConvertionError", fmt.Sprintf("negative integer value %d cannot be converted to unsigned target type %v", val, t))
-		}
-		if uint64(val) > maxUint64 {
-			return NewError("ConvertionError", fmt.Sprintf("integer value %d out of range for unsigned target type %v", val, t))
-		}
-	}
-	if isUnsignedInt(vKind) {
-		val := v.Uint()
-		if val > maxUint64 {
-			return NewError("ConvertionError", fmt.Sprintf("unsigned integer value %d out of range for unsigned target type %v", val, t))
-		}
-	}
-	if isFloat(vKind) {
-		val := v.Float()
-		if math.IsNaN(val) {
-			return NewError("ConvertionError", fmt.Sprintf("float value %g out of range for unsigned target type %v", val, t))
-		}
-		if val < 0 || (maxUint64 == math.MaxUint64 && val >= float64(maxUint64)) || (maxUint64 < math.MaxUint64 && val > float64(maxUint64)) {
-			return NewError("ConvertionError", fmt.Sprintf("float value %g out of range for unsigned target type %v", val, t))
-		}
-	}
-	return nil
-}
-
-func checkFloatTargetRange(v reflect.Value, vKind, tKind reflect.Kind) Error {
-	if tKind == reflect.Float32 && isFloat(vKind) {
-		val := v.Float()
-		if math.Abs(val) > math.MaxFloat32 {
-			return NewError("ConvertionError", fmt.Sprintf("float value %g overflows float32", val))
-		}
-	}
-	return nil
 }

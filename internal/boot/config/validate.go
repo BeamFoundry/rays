@@ -9,11 +9,11 @@ import (
 	"github.com/go-playground/validator/v10"
 )
 
-var validation *validator.Validate
-
-func init() {
-	validation = validator.New()
-	validation.RegisterTagNameFunc(func(field reflect.StructField) string {
+// initValidator initializes the go-playground validator instance on this Config,
+// configuring tag name resolution to report original unexported field names.
+func (this *Config) initValidator() {
+	this.validator = validator.New()
+	this.validator.RegisterTagNameFunc(func(field reflect.StructField) string {
 		if private, ok := field.Tag.Lookup("private"); ok {
 			return private
 		}
@@ -21,9 +21,9 @@ func init() {
 	})
 }
 
-// Validate validates struct fields on obj using go-playground/validator, dynamically
+// validate validates struct fields on obj using go-playground/validator, dynamically
 // proxying unexported fields to shadow exported fields while preserving validation tags.
-func Validate(obj any) Error {
+func (this *Config) validate(obj any) Error {
 	val := reflect.ValueOf(obj)
 
 	// 1. Extract the original struct name
@@ -33,7 +33,7 @@ func Validate(obj any) Error {
 	rootName = strings.ToUpper(rootName[:1]) + rootName[1:]
 
 	// 2. Generate the deep proxy of the original struct
-	proxiedValPtr := proxyValue(val)
+	proxiedValPtr := this.proxyValue(val)
 	proxiedVal := proxiedValPtr.Elem()
 
 	// 3. Construct the outer wrapper struct type
@@ -48,23 +48,22 @@ func Validate(obj any) Error {
 	wrapperVal := reflect.New(wrapperType).Elem()
 	wrapperVal.Field(0).Set(proxiedVal)
 
-	// 5. Validate the wrapper!
-	// Step 5: Pass our fully-exported shadow struct to the validator!
-	if err := validation.Struct(wrapperVal.Interface()); err != nil {
+	// 5. Pass our fully-exported shadow struct to the validator!
+	if err := this.validator.Struct(wrapperVal.Interface()); err != nil {
 		return NewErrorFrom(err)
 	}
 	return nil
 }
 
 // proxyType recursively generates a new reflect.Type where all struct fields are capitalized.
-func proxyType(t reflect.Type) reflect.Type {
+func (this *Config) proxyType(t reflect.Type) reflect.Type {
 	switch t.Kind() {
 	case reflect.Pointer:
-		return reflect.PointerTo(proxyType(t.Elem()))
+		return reflect.PointerTo(this.proxyType(t.Elem()))
 	case reflect.Slice:
-		return reflect.SliceOf(proxyType(t.Elem()))
+		return reflect.SliceOf(this.proxyType(t.Elem()))
 	case reflect.Map:
-		return reflect.MapOf(proxyType(t.Key()), proxyType(t.Elem()))
+		return reflect.MapOf(this.proxyType(t.Key()), this.proxyType(t.Elem()))
 	case reflect.Struct:
 		var fields []reflect.StructField
 		for f := range t.Fields() {
@@ -76,7 +75,7 @@ func proxyType(t reflect.Type) reflect.Type {
 			tag = tag + `private:"` + f.Name + `"`
 			fields = append(fields, reflect.StructField{
 				Name: exportName,
-				Type: proxyType(f.Type),
+				Type: this.proxyType(f.Type),
 				Tag:  reflect.StructTag(tag), // Preserve validation tags
 			})
 		}
@@ -88,7 +87,7 @@ func proxyType(t reflect.Type) reflect.Type {
 
 // proxyValue recursively traverses the data, extracts private fields using unsafe,
 // and populates the new dynamically generated shadow types.
-func proxyValue(v reflect.Value) reflect.Value {
+func (this *Config) proxyValue(v reflect.Value) reflect.Value {
 	//nolint:gocritic // Untestable for now
 	/*
 		if !v.IsValid() {
@@ -99,9 +98,9 @@ func proxyValue(v reflect.Value) reflect.Value {
 	switch v.Kind() {
 	case reflect.Pointer:
 		if v.IsNil() {
-			return reflect.Zero(proxyType(v.Type()))
+			return reflect.Zero(this.proxyType(v.Type()))
 		}
-		elem := proxyValue(v.Elem())
+		elem := this.proxyValue(v.Elem())
 		ptr := reflect.New(elem.Type())
 		ptr.Elem().Set(elem)
 		return ptr
@@ -114,7 +113,7 @@ func proxyValue(v reflect.Value) reflect.Value {
 		}
 
 		t := v.Type()
-		pt := proxyType(t)
+		pt := this.proxyType(t)
 		pval := reflect.New(pt).Elem()
 
 		for i := 0; i < t.NumField(); i++ {
@@ -126,31 +125,31 @@ func proxyValue(v reflect.Value) reflect.Value {
 			}
 
 			// Recursively proxy the extracted field
-			pval.Field(i).Set(proxyValue(fieldVal))
+			pval.Field(i).Set(this.proxyValue(fieldVal))
 		}
 		return pval
 
 	case reflect.Slice:
 		if v.IsNil() {
-			return reflect.Zero(proxyType(v.Type()))
+			return reflect.Zero(this.proxyType(v.Type()))
 		}
-		pt := proxyType(v.Type())
+		pt := this.proxyType(v.Type())
 		pval := reflect.MakeSlice(pt, v.Len(), v.Cap())
 		for i := 0; i < v.Len(); i++ {
-			pval.Index(i).Set(proxyValue(v.Index(i)))
+			pval.Index(i).Set(this.proxyValue(v.Index(i)))
 		}
 		return pval
 
 	case reflect.Map:
 		if v.IsNil() {
-			return reflect.Zero(proxyType(v.Type()))
+			return reflect.Zero(this.proxyType(v.Type()))
 		}
-		pt := proxyType(v.Type())
+		pt := this.proxyType(v.Type())
 		pval := reflect.MakeMap(pt)
 		iter := v.MapRange()
 		for iter.Next() {
-			// this.Proxy both keys and values recursively
-			pval.SetMapIndex(proxyValue(iter.Key()), proxyValue(iter.Value()))
+			// Proxy both keys and values recursively
+			pval.SetMapIndex(this.proxyValue(iter.Key()), this.proxyValue(iter.Value()))
 		}
 		return pval
 
