@@ -1433,4 +1433,53 @@ var _ = Describe("config", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(val).To(Equal("dev"))
 	})
+
+	It("parses valid YAML configuration filenames and skips invalid or trailing-suffix files", func() {
+		fsys := fstest.MapFS{
+			// Valid base and profile filenames
+			"a.yaml":              &fstest.MapFile{Data: []byte("file: a.yaml")},
+			"v1.yaml":             &fstest.MapFile{Data: []byte("file: v1.yaml")},
+			"app2.yml":            &fstest.MapFile{Data: []byte("file: app2.yml")},
+			"app_2.yaml":          &fstest.MapFile{Data: []byte("file: app_2.yaml")},
+			"app-prod.yaml":       &fstest.MapFile{Data: []byte("file: app-prod.yaml")},
+			"a-dev.yml":           &fstest.MapFile{Data: []byte("file: a-dev.yml")},
+			"app2-us-east-1.yaml": &fstest.MapFile{Data: []byte("file: app2-us-east-1.yaml")},
+			"app-v1.0.yaml":       &fstest.MapFile{Data: []byte("file: app-v1.0.yaml")},
+			"my-app.yaml":         &fstest.MapFile{Data: []byte("file: my-app.yaml")},
+
+			// Invalid filenames that must be skipped
+			"app.yaml.bak":      &fstest.MapFile{Data: []byte("invalid: [yaml")},
+			"app-prod.yaml.bak": &fstest.MapFile{Data: []byte("invalid: [yaml")},
+			"app.yml.orig":      &fstest.MapFile{Data: []byte("invalid: [yaml")},
+			"app-.yaml":         &fstest.MapFile{Data: []byte("invalid: [yaml")},
+			"App.yaml":          &fstest.MapFile{Data: []byte("invalid: [yaml")},
+			"1app.yaml":         &fstest.MapFile{Data: []byte("invalid: [yaml")},
+			"_app.yaml":         &fstest.MapFile{Data: []byte("invalid: [yaml")},
+			".yaml":             &fstest.MapFile{Data: []byte("invalid: [yaml")},
+			"app.yaaml":         &fstest.MapFile{Data: []byte("invalid: [yaml")},
+			"app.YAML":          &fstest.MapFile{Data: []byte("invalid: [yaml")},
+			"notread.txt":       &fstest.MapFile{Data: []byte("invalid: [yaml")},
+		}
+
+		loaded := map[string]string{}
+		loader := &config.YamlConfigFSLoader{}
+		err := loader.ParseConfigurationFilesystem(fsys, func(m map[string]any, profile string) {
+			file, ok := m["file"].(string)
+			Expect(ok).To(BeTrue())
+			loaded[file] = profile
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(loaded).To(Equal(map[string]string{
+			"a.yaml":              "",
+			"v1.yaml":             "",
+			"app2.yml":            "",
+			"app_2.yaml":          "",
+			"app-prod.yaml":       "prod",
+			"a-dev.yml":           "dev",
+			"app2-us-east-1.yaml": "us-east-1",
+			"app-v1.0.yaml":       "v1.0",
+			"my-app.yaml":         "app",
+		}))
+	})
 })

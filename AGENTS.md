@@ -45,16 +45,13 @@ Underscore-import (`_`) both external Rays modules and your own application pack
 
 - **Profile Suffix Convention & Filename Rules**: For **application** configuration files loaded via `AddConfigFS`,
   YAML files (`.yaml` / `.yml`) follow `<name>.yaml` (always loaded) and `<name>-<profile>.yaml` (loaded on top when
-  `<profile>` is active, overriding base values). The loader matches base names against `[a-z][_a-zA-Z]+`, splits on
-  the first hyphen (`-`), and does not anchor the end of the filename, which imposes these rules:
-  - Base filenames must start with a lowercase letter, be **at least two characters** long, and contain **no digits**
-    (single-character names, uppercase-leading names, or names with digits such as `v1.yaml` or `app2.yaml` are
+  `<profile>` is active, overriding base values). The loader matches base names against `[a-z][a-zA-Z0-9_]*`, splits on
+  the first hyphen (`-`), requires a non-empty profile after `-`, and anchors the `.yaml`/`.yml` extension at the end:
+  - Base filenames must start with a lowercase letter (`a-z`) followed by optional letters, digits, or underscores
+    (uppercase-leading, digit-leading, underscore-leading, or empty-profile names such as `App.yaml` or `app-.yaml` are
     silently skipped).
   - Base filenames must not contain hyphens — a hyphenated filename such as `my-app.yaml` is interpreted as a profile
     file for the `app` profile rather than an always-loaded base file.
-  - Because the filename pattern is not end-anchored, `AddConfigFS` also parses files whose names start with a valid
-    base configuration name and continue with other text (such as `app.yaml.bak`) as base configuration files; operators
-    should remove backup copies from configuration directories.
   - Profile-specific loading applies only to application configs (`AddConfigFS`). `AddDefaultConfigFS` discards the
     parsed profile, so default-FS files such as `config-test.yaml` always load regardless of whether `test` is active.
 - **Module / Autoconfig Convention (`internal/autoconfig/config`)**: Rays itself and Rays extension modules place their
