@@ -496,8 +496,9 @@ func (this *Config) parsePath(path string) ([]string, Error) {
 	return segments, nil
 }
 
-// getMapValue recursively traverses nested maps and slices in m along the decoded path segments.
-func (this *Config) getMapValue(m map[string]any, keys []string, fullKey string) (map[string]any, Error) {
+// getMapValue recursively traverses nested maps and slices in m along the decoded path segments,
+// recording in sliceIndices the segment positions that traversed a slice and their parsed index.
+func (this *Config) getMapValue(m map[string]any, keys []string, fullKey string, offset int, sliceIndices map[int]int) (map[string]any, Error) {
 	k := keys[0]
 	v, ok := m[k]
 	if !ok {
@@ -505,7 +506,7 @@ func (this *Config) getMapValue(m map[string]any, keys []string, fullKey string)
 	}
 	if val, ok := v.(map[string]any); ok {
 		if len(keys) > 1 {
-			return this.getMapValue(val, keys[1:], fullKey)
+			return this.getMapValue(val, keys[1:], fullKey, offset+1, sliceIndices)
 		}
 		return val, nil
 	}
@@ -518,8 +519,9 @@ func (this *Config) getMapValue(m map[string]any, keys []string, fullKey string)
 			if idx < 0 || idx >= len(val) {
 				return nil, NewKeyNotFoundError(keys[1], fullKey)
 			}
+			sliceIndices[offset+1] = idx
 			// GetConfigValue needs this.
-			return this.getMapValue(map[string]any{keys[1]: val[idx]}, keys[1:], fullKey)
+			return this.getMapValue(map[string]any{keys[1]: val[idx]}, keys[1:], fullKey, offset+1, sliceIndices)
 		}
 		return nil, NewInvalidTypeKeyError(k, fullKey)
 	}
@@ -536,30 +538,67 @@ func (this *Config) copyOverridesWithPrefix(target *Config, prefix string) {
 	}
 }
 
-// canonicalSliceIndex normalizes explicit positive-signed non-negative indices (e.g. "+1" -> "1")
-// without collapsing leading-zero literal keys such as "01".
-func (this *Config) canonicalSliceIndex(segment string) (string, bool) {
-	if !strings.HasPrefix(segment, "+") {
-		return "", false
+// matchOverrideSegments checks whether overrideKey starts with the given path segments (followed by "."),
+// matching both "[N]" and "[+N]" only at positions recorded in sliceIndices, and returns the remaining suffix.
+func (this *Config) matchOverrideSegments(overrideKey string, segments []string, sliceIndices map[int]int) (string, bool) {
+	rem := overrideKey
+	for i, seg := range segments {
+		if idx, isSlice := sliceIndices[i]; isSlice {
+			idxStr := strconv.Itoa(idx)
+			if rest, ok := strings.CutPrefix(rem, "["+idxStr+"]."); ok {
+				rem = rest
+				continue
+			}
+			if rest, ok := strings.CutPrefix(rem, "[+"+idxStr+"]."); ok {
+				rem = rest
+				continue
+			}
+			return "", false
+		}
+		prefix := this.normalizeOverrideSegment(seg) + "."
+		rest, ok := strings.CutPrefix(rem, prefix)
+		if !ok {
+			return "", false
+		}
+		rem = rest
 	}
-	digits := segment[1:]
-	if digits == "" || (len(digits) > 1 && digits[0] == '0') {
-		return "", false
+	return rem, true
+}
+
+// copyOverridesForSegments copies overrides matching segments into target, accepting "[+N]" aliases
+// solely for positions that traversed a slice.
+func (this *Config) copyOverridesForSegments(target *Config, segments []string, sliceIndices map[int]int) {
+	for k, v := range this.overrides.Iterator() {
+		if rem, ok := this.matchOverrideSegments(k, segments, sliceIndices); ok {
+			target.overrides.Put(rem, v)
+		}
 	}
-	if n, err := strconv.Atoi(digits); err == nil && n >= 0 {
-		return strconv.Itoa(n), true
+}
+
+// sliceElementOverride resolves an exact whole-element override for slice fieldPrefix at index idx,
+// checking canonical "[idx]" first and signed "[+idx]" as a slice-index alias.
+func (this *Config) sliceElementOverride(fieldPrefix string, idx int) (string, bool) {
+	idxStr := strconv.Itoa(idx)
+	if o, ok := this.overrides.Get(fieldPrefix + ".[" + idxStr + "]").Get(); ok {
+		return o, true
 	}
-	return "", false
+	return this.overrides.Get(fieldPrefix + ".[+" + idxStr + "]").Get()
+}
+
+// copySliceIndexOverrides copies field-scoped overrides for slice key at index idx into target,
+// accepting both "[+idx]." and canonical "[idx]." with canonical taking precedence.
+func (this *Config) copySliceIndexOverrides(target *Config, key string, idx int) {
+	fieldPrefix := this.normalizeOverrideSegment(key)
+	idxStr := strconv.Itoa(idx)
+	this.copyOverridesWithPrefix(target, fieldPrefix+".[+"+idxStr+"].")
+	this.copyOverridesWithPrefix(target, fieldPrefix+".["+idxStr+"].")
 }
 
 // normalizeOverrideSegment formats a single decoded key or raw map key into the canonical
-// lowercase form used when registering and matching overrides. Literal brackets in raw keys
-// are preserved so an override for "east" never matches a literal "[east]" key.
+// lowercase form used when registering and matching overrides. Literal brackets and signs in
+// keys are preserved so map keys such as "1", "+1", "01", "east", and "[east]" stay distinct.
 func (this *Config) normalizeOverrideSegment(segment string) string {
 	lower := String(segment).ToLowerCase().String()
-	if canonical, ok := this.canonicalSliceIndex(lower); ok {
-		return "[" + canonical + "]"
-	}
 	if this.needsBracketedSegment(lower) {
 		return "[" + lower + "]"
 	}
@@ -593,19 +632,15 @@ func (this *Config) newSubConfigFromMap(key string, m map[string]any) *Config {
 
 // getSubConfigBySegments extracts an isolated sub-configuration for already-parsed path segments.
 func (this *Config) getSubConfigBySegments(segments []string, fullKey string) (*Config, Error) {
-	c, err := this.getMapValue(this.getActiveConfig().Map(), segments, fullKey)
+	sliceIndices := map[int]int{}
+	c, err := this.getMapValue(this.getActiveConfig().Map(), segments, fullKey, 0, sliceIndices)
 	if err != nil {
 		return this.newChildConfig(), err
 	}
 	s := this.newChildConfig()
 	s.config = NewHashMapFor(this.deepCloneMap(c))
 	s.result = NewHashMapFor(this.deepCloneMap(c))
-	normalized := make([]string, len(segments))
-	for i, seg := range segments {
-		normalized[i] = this.normalizeOverrideSegment(seg)
-	}
-	prefix := strings.Join(normalized, ".") + "."
-	this.copyOverridesWithPrefix(s, prefix)
+	this.copyOverridesForSegments(s, segments, sliceIndices)
 	return s, nil
 }
 

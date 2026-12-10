@@ -4,7 +4,6 @@ import (
 	"encoding"
 	"fmt"
 	"reflect"
-	"strconv"
 
 	. "github.com/BeamFoundry/rays/pkg/core"
 	. "github.com/BeamFoundry/rays/pkg/lang"
@@ -134,8 +133,10 @@ func (this *Config) unmarshalSliceField(field *reflect.StructField, target refle
 	slice := reflect.MakeSlice(field.Type, 0, len(vals))
 	fieldPrefix := this.normalizeOverrideSegment(key)
 	for i, v := range vals {
-		elemOverrideKey := fieldPrefix + ".[" + strconv.Itoa(i) + "]"
-		if o, ok := this.overrides.Get(elemOverrideKey).Get(); ok {
+		if o, ok := this.sliceElementOverride(fieldPrefix, i); ok {
+			if elemType.Kind() == reflect.Map || this.isNestedStruct(elemType) {
+				return NewError(conversionErrorName, fmt.Sprintf("cannot convert value of type %T to %v", o, elemType))
+			}
 			v = o
 		}
 		switch {
@@ -185,8 +186,7 @@ func (this *Config) unmarshalSliceStructElement(key string, idx int, raw any, el
 		s.config.PutAll(NewHashMapFor(c))
 	}
 
-	prefix := this.normalizeOverrideSegment(key) + ".[" + strconv.Itoa(idx) + "]."
-	this.copyOverridesWithPrefix(s, prefix)
+	this.copySliceIndexOverrides(s, key, idx)
 
 	e := reflect.New(elemType)
 	if err := s.unmarshal(e.Interface()); err != nil {
@@ -206,8 +206,7 @@ func (this *Config) unmarshalSliceMapElement(key string, idx int, raw any, elemT
 	s := this.newChildConfig()
 	s.config.PutAll(NewHashMapFor(c))
 
-	prefix := this.normalizeOverrideSegment(key) + ".[" + strconv.Itoa(idx) + "]."
-	this.copyOverridesWithPrefix(s, prefix)
+	this.copySliceIndexOverrides(s, key, idx)
 
 	m, err := s.unmarshalMapScalarValues(elemType)
 	if err != nil {

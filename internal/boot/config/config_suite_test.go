@@ -1999,34 +1999,64 @@ var _ = Describe("config", func() {
 			"codes": map[string]any{
 				"01":   "leading-zero",
 				"1":    "one",
+				"+1":   "plus-one",
 				"+01":  "plus-leading-zero",
 				"+abc": "plus-alpha",
 			},
 		})
 		Expect(c.AddOverride("regions.east", "override-a")).NotTo(HaveOccurred())
 		Expect(c.AddOverride("codes.01", "override-01")).NotTo(HaveOccurred())
+		Expect(c.AddOverride("codes.1", "override-1")).NotTo(HaveOccurred())
 		Expect(c.InitConfig()).NotTo(HaveOccurred())
 		Expect(c.Unmarshal(target)).NotTo(HaveOccurred())
 
 		Expect(target.regions["east"]).To(Equal("override-a"))
 		Expect(target.regions["[east]"]).To(Equal("b"))
 		Expect(target.codes["01"]).To(Equal("override-01"))
-		Expect(target.codes["1"]).To(Equal("one"))
+		Expect(target.codes["1"]).To(Equal("override-1"))
+		Expect(target.codes["+1"]).To(Equal("plus-one"))
 		Expect(target.codes["+01"]).To(Equal("plus-leading-zero"))
 		Expect(target.codes["+abc"]).To(Equal("plus-alpha"))
+
+		plusOneVal, err := c.GetConfigValue("codes.[+1]")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(plusOneVal).To(Equal("plus-one"))
+
+		cPlus := config.NewConfigFor(map[string]any{
+			"codes": map[string]any{
+				"1":  "one",
+				"+1": "plus-one",
+			},
+		})
+		Expect(cPlus.AddOverride("codes.[+1]", "override-plus-1")).NotTo(HaveOccurred())
+		Expect(cPlus.InitConfig()).NotTo(HaveOccurred())
+		v1, err := cPlus.GetConfigValue("codes.1")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(v1).To(Equal("one"))
+		vPlus1, err := cPlus.GetConfigValue("codes.[+1]")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(vPlus1).To(Equal("override-plus-1"))
 
 		elems := &BookElemsSlice{}
 		cSlice := config.NewConfigFor(favoritesList)
 		Expect(cSlice.AddOverride("favorites.books.[+1].released", "false")).NotTo(HaveOccurred())
+		Expect(cSlice.AddOverride("favorites.books.[0].author", "V. Hugo")).NotTo(HaveOccurred())
 		Expect(cSlice.InitConfig()).NotTo(HaveOccurred())
 
 		released, err := cSlice.GetConfigValue("favorites.books.[+1].released")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(released).To(Equal("false"))
+		releasedCanonical, err := cSlice.GetConfigValue("favorites.books.1.released")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(releasedCanonical).To(Equal("false"))
+		author0, err := cSlice.GetConfigValue("favorites.books.[+0].author")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(author0).To(Equal("V. Hugo"))
 
 		sub, err := cSlice.GetSubConfig("favorites")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(sub.Unmarshal(elems)).NotTo(HaveOccurred())
+		Expect(elems.books[0].author).To(Equal("V. Hugo"))
 		Expect(elems.books[1].released).To(BeFalse())
 	})
 
@@ -2042,7 +2072,7 @@ var _ = Describe("config", func() {
 				map[string]any{"val": "purple"},
 			},
 		})
-		Expect(c.AddOverride("tokens.[0]", "green")).NotTo(HaveOccurred())
+		Expect(c.AddOverride("tokens.[+0]", "green")).NotTo(HaveOccurred())
 		Expect(c.AddOverride("tokens.[1].val", "yellow")).NotTo(HaveOccurred())
 		Expect(c.AddOverride("tokens.[2]", "orange")).NotTo(HaveOccurred())
 		Expect(c.InitConfig()).NotTo(HaveOccurred())
@@ -2052,6 +2082,22 @@ var _ = Describe("config", func() {
 			{val: "yellow"},
 			{val: "orange"},
 		}))
+
+		badStructSlice := &BookElemsSlice{}
+		cBadStruct := config.NewConfigFor(favoritesList)
+		Expect(cBadStruct.AddOverride("favorites.books.[0]", "not-a-book")).NotTo(HaveOccurred())
+		Expect(cBadStruct.InitConfig()).NotTo(HaveOccurred())
+		subStruct, err := cBadStruct.GetSubConfig("favorites")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(subStruct.Unmarshal(badStructSlice)).To(HaveOccurred())
+
+		badMapSlice := &BookElemsMap{}
+		cBadMap := config.NewConfigFor(favoritesListElems)
+		Expect(cBadMap.AddOverride("favorites.books.[0]", "not-a-map")).NotTo(HaveOccurred())
+		Expect(cBadMap.InitConfig()).NotTo(HaveOccurred())
+		subMap, err := cBadMap.GetSubConfig("favorites")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(subMap.Unmarshal(badMapSlice)).To(HaveOccurred())
 	})
 
 	It("validates safely on a zero-value Config without panicking", func() {
