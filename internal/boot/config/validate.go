@@ -2,7 +2,10 @@ package config
 
 import (
 	"reflect"
+	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	. "github.com/BeamFoundry/rays/pkg/core"
 	. "github.com/BeamFoundry/rays/pkg/lang"
@@ -41,7 +44,7 @@ func (this *Config) validate(obj any) Error {
 	origType := val.Elem().Type()
 	rootName, _, _ := strings.Cut(origType.Name(), "[")
 	// Ensure the wrapper field is exported
-	rootName = strings.ToUpper(rootName[:1]) + rootName[1:]
+	rootName = this.exportFieldName(rootName)
 
 	// 2. Generate the deep proxy of the original struct
 	proxiedValPtr := this.proxyValue(val)
@@ -66,6 +69,35 @@ func (this *Config) validate(obj any) Error {
 	return nil
 }
 
+// exportFieldName returns a valid exported Go identifier derived from name,
+// defaulting to "Root" when empty and prefixing with "X" when uppercasing the leading
+// rune does not yield an uppercase letter (e.g. underscore-prefixed identifiers like "_limit").
+func (this *Config) exportFieldName(name string) string {
+	if name == "" {
+		return "Root"
+	}
+	r, size := utf8.DecodeRuneInString(name)
+	upper := unicode.ToUpper(r)
+	if !unicode.IsUpper(upper) {
+		return "X" + name
+	}
+	return string(upper) + name[size:]
+}
+
+// uniqueExportFieldName returns a valid exported Go identifier derived from name
+// that does not collide with any field name already present in used.
+func (this *Config) uniqueExportFieldName(name string, used map[string]struct{}) string {
+	base := this.exportFieldName(name)
+	candidate := base
+	for i := 1; ; i++ {
+		if _, exists := used[candidate]; !exists {
+			used[candidate] = struct{}{}
+			return candidate
+		}
+		candidate = base + "_" + strconv.Itoa(i)
+	}
+}
+
 // proxyType recursively generates a new reflect.Type where all struct fields are capitalized.
 func (this *Config) proxyType(t reflect.Type) reflect.Type {
 	switch t.Kind() {
@@ -77,8 +109,9 @@ func (this *Config) proxyType(t reflect.Type) reflect.Type {
 		return reflect.MapOf(this.proxyType(t.Key()), this.proxyType(t.Elem()))
 	case reflect.Struct:
 		var fields []reflect.StructField
+		used := make(map[string]struct{}, t.NumField())
 		for f := range t.Fields() {
-			exportName := strings.ToUpper(f.Name[:1]) + f.Name[1:]
+			exportName := this.uniqueExportFieldName(f.Name, used)
 			tag := string(f.Tag)
 			if tag != "" {
 				tag += " "

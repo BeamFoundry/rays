@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"math"
+	"reflect"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -2255,9 +2256,303 @@ var _ = Describe("config", func() {
 		}
 	})
 
+	It("resolves multi-level slice override precedence consistently across GetConfigValue, staged GetSubConfig, and recursive Unmarshal", func() {
+		type NestedGroup struct {
+			items []Book
+		}
+		type NestedRoot struct {
+			groups []NestedGroup
+		}
+		nestedData := map[string]any{
+			"groups": []any{
+				map[string]any{"items": []any{lesmis, germinal}},
+				map[string]any{"items": []any{lesmis, germinal}},
+			},
+		}
+
+		cases := []struct {
+			name      string
+			overrides map[string]string
+			expected  string
+		}{
+			{
+				name: "outer canonical beats outer alias even when inner is canonical on alias",
+				overrides: map[string]string{
+					"groups.[1].items.[+1].author": "OuterCanonical",
+					"groups.[01].items.[1].author": "InnerCanonical",
+				},
+				expected: "OuterCanonical",
+			},
+			{
+				name: "outer canonical beats outer alias with identical inner alias",
+				overrides: map[string]string{
+					"groups.[1].items.[+1].author":  "OuterCanonical",
+					"groups.[01].items.[+1].author": "OuterAlias",
+				},
+				expected: "OuterCanonical",
+			},
+			{
+				name: "same outer alias defers to inner canonical over inner alias",
+				overrides: map[string]string{
+					"groups.[+1].items.[1].author":  "InnerCanonical",
+					"groups.[+1].items.[01].author": "InnerAlias",
+				},
+				expected: "InnerCanonical",
+			},
+			{
+				name: "outer alias tie-breaker prefers lexicographically smaller token",
+				overrides: map[string]string{
+					"groups.[+1].items.[1].author": "OuterPlus",
+					"groups.[01].items.[1].author": "OuterZero",
+				},
+				expected: "OuterPlus",
+			},
+		}
+
+		for _, tc := range cases {
+			for range 10 {
+				c := config.NewConfigFor(nestedData)
+				for k, v := range tc.overrides {
+					Expect(c.AddOverride(k, v)).NotTo(HaveOccurred(), tc.name)
+				}
+				Expect(c.InitConfig()).NotTo(HaveOccurred(), tc.name)
+
+				// 1. Complete GetConfigValue traversal
+				directVal, err := c.GetConfigValue("groups.[1].items.[1].author")
+				Expect(err).NotTo(HaveOccurred(), tc.name)
+				Expect(directVal).To(Equal(tc.expected), tc.name)
+
+				// 2. Staged GetSubConfig traversal
+				stage1, err := c.GetSubConfig("groups.[1]")
+				Expect(err).NotTo(HaveOccurred(), tc.name)
+				stagedVal, err := stage1.GetConfigValue("items.[1].author")
+				Expect(err).NotTo(HaveOccurred(), tc.name)
+				Expect(stagedVal).To(Equal(tc.expected), tc.name)
+
+				stage2, err := stage1.GetSubConfig("items.[1]")
+				Expect(err).NotTo(HaveOccurred(), tc.name)
+				stagedLeaf, err := stage2.GetConfigValue("author")
+				Expect(err).NotTo(HaveOccurred(), tc.name)
+				Expect(stagedLeaf).To(Equal(tc.expected), tc.name)
+
+				// 3. Recursive Unmarshal traversal
+				root := &NestedRoot{}
+				Expect(c.Unmarshal(root)).NotTo(HaveOccurred(), tc.name)
+				Expect(root.groups[1].items[1].author).To(Equal(tc.expected), tc.name)
+
+				// 4. Staged GetSubConfig + Unmarshal
+				group := &NestedGroup{}
+				Expect(stage1.Unmarshal(group)).NotTo(HaveOccurred(), tc.name)
+				Expect(group.items[1].author).To(Equal(tc.expected), tc.name)
+			}
+		}
+	})
+
 	It("validates safely on a zero-value Config without panicking", func() {
 		zero := &config.Config{}
 		Expect(config.Validate(zero, &Book{pages: 0})).To(HaveOccurred())
 		Expect(config.Validate(zero, &Book{pages: 10})).NotTo(HaveOccurred())
+	})
+
+	It("supports non-ASCII map field names, struct-valued map slice elements, and direct TextUnmarshaler map fields", func() {
+		uniType := reflect.StructOf([]reflect.StructField{
+			{
+				Name: "R\u00e9gions",
+				Type: reflect.TypeFor[map[string]string](),
+			},
+		})
+		uniTarget := reflect.New(uniType)
+		cUni := config.NewConfigFor(map[string]any{
+			"R\u00e9gions": map[string]any{
+				"eu": "europe",
+			},
+		})
+		Expect(cUni.AddOverride("[R\u00e9gions].eu", "eu-west")).NotTo(HaveOccurred())
+		Expect(cUni.InitConfig()).NotTo(HaveOccurred())
+		Expect(cUni.Unmarshal(uniTarget.Interface())).NotTo(HaveOccurred())
+		uniMap, ok := uniTarget.Elem().Field(0).Interface().(map[string]string)
+		Expect(ok).To(BeTrue())
+		Expect(uniMap["eu"]).To(Equal("eu-west"))
+
+		type SliceOfStructMaps struct {
+			books []map[string]Book
+		}
+		sliceMapTarget := &SliceOfStructMaps{}
+		cSliceMap := config.NewConfigFor(map[string]any{
+			"books": []any{
+				map[string]any{"germinal": germinal},
+			},
+		})
+		Expect(cSliceMap.AddOverride("books.[0].germinal.author", "E. Zola")).NotTo(HaveOccurred())
+		Expect(cSliceMap.InitConfig()).NotTo(HaveOccurred())
+		Expect(cSliceMap.Unmarshal(sliceMapTarget)).NotTo(HaveOccurred())
+		Expect(sliceMapTarget.books).To(HaveLen(1))
+		Expect(sliceMapTarget.books[0]["germinal"].author).To(Equal("E. Zola"))
+
+		type DirectTextMapTarget struct {
+			fromText   TextMap
+			fromObject TextMap
+			overridden TextMap
+			valueMap   ValueTextMap
+		}
+		directTarget := &DirectTextMapTarget{}
+		cDirect := config.NewConfigFor(map[string]any{
+			"fromText":   "a=b",
+			"fromObject": map[string]any{"x": "y"},
+			"overridden": map[string]any{"k": "orig"},
+			"valueMap":   "v=1",
+		})
+		Expect(cDirect.AddOverride("overridden", "k=override")).NotTo(HaveOccurred())
+		Expect(cDirect.InitConfig()).NotTo(HaveOccurred())
+		Expect(cDirect.Unmarshal(directTarget)).NotTo(HaveOccurred())
+		Expect(directTarget.fromText).To(Equal(TextMap{"a": "b"}))
+		Expect(directTarget.fromObject).To(Equal(TextMap{"x": "y"}))
+		Expect(directTarget.overridden).To(Equal(TextMap{"k": "override"}))
+		Expect(directTarget.valueMap).To(Equal(ValueTextMap{"v": "1"}))
+	})
+
+	It("decodes text-decodable nested map values with exact overrides, text entries, and object entries", func() {
+		type MapOfTextMaps struct {
+			items map[string]TextMap
+		}
+		target := &MapOfTextMaps{}
+		c := config.NewConfigFor(map[string]any{
+			"items": map[string]any{
+				"primary":  map[string]any{"k": "orig"},
+				"fromText": "a=b",
+				"fromObj":  map[string]any{"x": "y"},
+			},
+		})
+		Expect(c.AddOverride("items.primary", "k=replacement")).NotTo(HaveOccurred())
+		Expect(c.AddOverride("items.fromObj.x", "z")).NotTo(HaveOccurred())
+		Expect(c.InitConfig()).NotTo(HaveOccurred())
+		Expect(c.Unmarshal(target)).NotTo(HaveOccurred())
+		Expect(target.items["primary"]).To(Equal(TextMap{"k": "replacement"}))
+		Expect(target.items["fromText"]).To(Equal(TextMap{"a": "b"}))
+		Expect(target.items["fromObj"]).To(Equal(TextMap{"x": "z"}))
+
+		type PortTextMap struct {
+			items map[uint16]TextMap
+		}
+		badKeyTarget := &PortTextMap{}
+		cBadKey := config.NewConfigFor(map[string]any{
+			"items": map[string]any{"bad": "a=b"},
+		})
+		Expect(cBadKey.InitConfig()).NotTo(HaveOccurred())
+		Expect(cBadKey.Unmarshal(badKeyTarget)).To(HaveOccurred())
+		Expect(badKeyTarget.items).To(BeNil())
+
+		badValTarget := &MapOfTextMaps{}
+		cBadVal := config.NewConfigFor(map[string]any{
+			"items": map[string]any{"primary": "no-equals"},
+		})
+		Expect(cBadVal.InitConfig()).NotTo(HaveOccurred())
+		Expect(cBadVal.Unmarshal(badValTarget)).To(HaveOccurred())
+		Expect(badValTarget.items).To(BeNil())
+
+		dupTarget := &PortTextMap{}
+		cDup := config.NewConfigFor(map[string]any{
+			"items": map[string]any{
+				"80":  "a=b",
+				"080": "c=d",
+			},
+		})
+		Expect(cDup.InitConfig()).NotTo(HaveOccurred())
+		err := cDup.Unmarshal(dupTarget)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("duplicate map key"))
+		Expect(dupTarget.items).To(BeNil())
+	})
+
+	It("resolves final slice indices in GetConfigValue and preserves overrides on wrapped-slice GetSubConfig", func() {
+		c := config.NewConfigFor(map[string]any{
+			"items": []any{"a", "b"},
+		})
+		Expect(c.InitConfig()).NotTo(HaveOccurred())
+
+		v0, err := c.GetConfigValue("items.[0]")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(v0).To(Equal("a"))
+		_, err = c.GetConfigValue("items.[2]")
+		Expect(err).To(HaveOccurred())
+		_, err = c.GetConfigValue("items.bad")
+		Expect(err).To(HaveOccurred())
+
+		cOver := config.NewConfigFor(map[string]any{
+			"items": []any{"a"},
+		})
+		Expect(cOver.AddOverride("items.[+0]", "b")).NotTo(HaveOccurred())
+		Expect(cOver.InitConfig()).NotTo(HaveOccurred())
+
+		vOver, err := cOver.GetConfigValue("items.[0]")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(vOver).To(Equal("b"))
+
+		type ItemsSlice struct {
+			items []string
+		}
+		rootTarget := &ItemsSlice{}
+		Expect(cOver.Unmarshal(rootTarget)).NotTo(HaveOccurred())
+		Expect(rootTarget.items).To(Equal([]string{"b"}))
+
+		subSlice, err := cOver.GetSubConfig("items")
+		Expect(err).NotTo(HaveOccurred())
+		subTarget := &ItemsSlice{}
+		Expect(subSlice.Unmarshal(subTarget)).NotTo(HaveOccurred())
+		Expect(subTarget.items).To(Equal([]string{"b"}))
+
+		cFavs := config.NewConfigFor(favoritesList)
+		Expect(cFavs.AddOverride("favorites.books.[0].author", "V. Hugo")).NotTo(HaveOccurred())
+		Expect(cFavs.InitConfig()).NotTo(HaveOccurred())
+		_, err = cFavs.GetConfigValue("favorites.books.[0]")
+		Expect(err).To(HaveOccurred())
+
+		subBooks, err := cFavs.GetSubConfig("favorites.books")
+		Expect(err).NotTo(HaveOccurred())
+		booksTarget := &BookElemsSlice{}
+		Expect(subBooks.Unmarshal(booksTarget)).NotTo(HaveOccurred())
+		Expect(booksTarget.books[0].author).To(Equal("V. Hugo"))
+	})
+
+	It("validates underscore-prefixed and colliding struct fields without panicking", func() {
+		type Settings struct {
+			X_limit int
+			_limit  int `validate:"gt=0"`
+		}
+		bad := &Settings{}
+		cBad := config.NewConfigFor(map[string]any{"X_limit": 1, "_limit": 0})
+		Expect(cBad.InitConfig()).NotTo(HaveOccurred())
+		err := cBad.Unmarshal(bad)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("_limit"))
+
+		good := &Settings{}
+		cGood := config.NewConfigFor(map[string]any{"X_limit": 1, "_limit": 5})
+		Expect(cGood.InitConfig()).NotTo(HaveOccurred())
+		Expect(cGood.Unmarshal(good)).NotTo(HaveOccurred())
+		Expect(good.X_limit).To(Equal(1))
+		Expect(good._limit).To(Equal(5))
+	})
+
+	It("supports bracketed literal paths in Load*At and leaves nil []byte fields unset", func() {
+		c := config.NewConfig()
+		Expect(c.LoadConfigAt(map[string]any{"host": "localhost"}, "[server.port]")).NotTo(HaveOccurred())
+		Expect(c.LoadConfigAt(map[string]any{"host": "x"}, "")).To(HaveOccurred())
+		Expect(c.LoadDefaultConfigAt(map[string]any{"host": "x"}, "")).To(HaveOccurred())
+		Expect(c.LoadConfigForProfileAt(map[string]any{"host": "x"}, "dev", "")).To(HaveOccurred())
+		Expect(c.InitConfig()).NotTo(HaveOccurred())
+
+		host, err := c.GetConfigValue("[server.port].host")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(host).To(Equal("localhost"))
+
+		type NilBytes struct {
+			payload []byte
+		}
+		nilTarget := &NilBytes{}
+		cNil := config.NewConfigFor(map[string]any{"payload": nil})
+		Expect(cNil.InitConfig()).NotTo(HaveOccurred())
+		Expect(cNil.Unmarshal(nilTarget)).NotTo(HaveOccurred())
+		Expect(nilTarget.payload).To(BeNil())
 	})
 })

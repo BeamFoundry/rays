@@ -59,28 +59,28 @@ func (this *Config) unmarshalField(field *reflect.StructField, target reflect.Va
 	case this.isNestedStructPointer(field.Type):
 		return this.unmarshalStructPointerField(field.Name, target)
 	case field.Type.Kind() == reflect.Slice:
-		if this.isStringBackedByteSlice(field) {
+		if field.Type == reflect.TypeFor[[]byte]() && this.hasEffectiveStringValue(field.Name) {
 			return this.unmarshalScalarField(field, target)
 		}
 		return this.unmarshalSliceField(field, target)
 	case field.Type.Kind() == reflect.Map:
+		if !this.isNestedMap(field.Type) && this.hasEffectiveStringValue(field.Name) {
+			return this.unmarshalScalarField(field, target)
+		}
 		return this.unmarshalMapField(field, target)
 	default:
 		return this.unmarshalScalarField(field, target)
 	}
 }
 
-// isStringBackedByteSlice reports whether field is a []byte whose active config value or override
-// should be decoded via string-to-[]byte scalar conversion rather than sequence decoding.
-func (this *Config) isStringBackedByteSlice(field *reflect.StructField) bool {
-	if field.Type != reflect.TypeFor[[]byte]() {
-		return false
-	}
-	v, ok := this.getActiveConfig().Get(field.Name).Get()
+// hasEffectiveStringValue reports whether name exists in the active configuration and its
+// effective value (accounting for any registered override) is a string.
+func (this *Config) hasEffectiveStringValue(name string) bool {
+	v, ok := this.getActiveConfig().Get(name).Get()
 	if !ok {
 		return false
 	}
-	override := String(field.Name).ToLowerCase().String()
+	override := this.normalizeOverrideSegment(name)
 	if _, hasOverride := this.overrides.Get(override).Get(); hasOverride {
 		return true
 	}
@@ -135,9 +135,9 @@ func (this *Config) unmarshalSliceField(field *reflect.StructField, target refle
 	for i, v := range vals {
 		if o, ok := sliceOverrides.elements[i]; ok {
 			if this.isNestedMap(elemType) || this.isNestedStruct(elemType) {
-				return NewError(conversionErrorName, fmt.Sprintf("cannot convert value of type %T to %v", o, elemType))
+				return NewError(conversionErrorName, fmt.Sprintf("cannot convert value of type %T to %v", o.value, elemType))
 			}
-			v = o
+			v = o.value
 		}
 		switch {
 		case elemType.Kind() == reflect.Struct && (this.isNestedStruct(elemType) || this.isMapValue(v)):
@@ -208,7 +208,7 @@ func (this *Config) unmarshalSliceMapElement(sliceOverrides *sliceOverrideIndex,
 
 	this.applySliceIndexOverrides(s, sliceOverrides, idx)
 
-	m, err := s.unmarshalMapScalarValues(elemType)
+	m, err := s.unmarshalMap(elemType)
 	if err != nil {
 		return reflect.Value{}, false, err
 	}
@@ -217,7 +217,7 @@ func (this *Config) unmarshalSliceMapElement(sliceOverrides *sliceOverrideIndex,
 
 // unmarshalMapField extracts the sub-configuration for a map field and populates the target map.
 func (this *Config) unmarshalMapField(field *reflect.StructField, target reflect.Value) Error {
-	if s, err := this.GetSubConfig(field.Name); err == nil {
+	if s, err := this.GetSubConfig("[" + field.Name + "]"); err == nil {
 		m, err := s.unmarshalMap(field.Type)
 		if err != nil {
 			return err
@@ -294,7 +294,7 @@ func (this *Config) unmarshalMapStructPointerValues(mapType reflect.Type) (refle
 		if textDecodable {
 			override := this.normalizeOverrideSegment(k)
 			if o, ok := this.overrides.Get(override).Get(); ok {
-				v = o
+				v = o.value
 			}
 		}
 		if v == nil {
@@ -329,24 +329,46 @@ func (this *Config) unmarshalMapStructPointerValues(mapType reflect.Type) (refle
 }
 
 // unmarshalNestedMapValues recursively unmarshals each nested map entry into a map value in mapType.
+// For map value types implementing encoding.TextUnmarshaler, exact overrides and string entries
+// decode via text conversion while object entries decode recursively.
 func (this *Config) unmarshalNestedMapValues(mapType reflect.Type) (reflect.Value, Error) {
 	m := reflect.MakeMapWithSize(mapType, this.config.Size())
 	seen := make(map[any]string, this.config.Size())
+	elemType := mapType.Elem()
+	textDecodable := !this.isNestedMap(elemType)
 	for k, v := range this.config.Iterator() {
-		entryMap, ok := v.(map[string]any)
-		if !ok {
+		if textDecodable {
+			override := this.normalizeOverrideSegment(k)
+			if o, ok := this.overrides.Get(override).Get(); ok {
+				v = o.value
+			}
+		}
+		if entryMap, ok := v.(map[string]any); ok {
+			kval, err := this.convertValue(k, mapType.Key())
+			if err != nil {
+				return reflect.Value{}, err
+			}
+			val, err := this.newSubConfigFromMap(k, entryMap).unmarshalMap(elemType)
+			if err != nil {
+				return reflect.Value{}, err
+			}
+			if err := this.setMapEntry(m, seen, k, kval, val); err != nil {
+				return reflect.Value{}, err
+			}
 			continue
 		}
-		kval, err := this.convertValue(k, mapType.Key())
-		if err != nil {
-			return reflect.Value{}, err
-		}
-		val, err := this.newSubConfigFromMap(k, entryMap).unmarshalMap(mapType.Elem())
-		if err != nil {
-			return reflect.Value{}, err
-		}
-		if err := this.setMapEntry(m, seen, k, kval, val); err != nil {
-			return reflect.Value{}, err
+		if textDecodable {
+			kval, err := this.convertValue(k, mapType.Key())
+			if err != nil {
+				return reflect.Value{}, err
+			}
+			val, err := this.convertValue(v, elemType)
+			if err != nil {
+				return reflect.Value{}, err
+			}
+			if err := this.setMapEntry(m, seen, k, kval, val); err != nil {
+				return reflect.Value{}, err
+			}
 		}
 	}
 	return m, nil
@@ -364,7 +386,7 @@ func (this *Config) unmarshalMapScalarValues(mapType reflect.Type) (reflect.Valu
 		}
 		override := this.normalizeOverrideSegment(k)
 		if o, ok := this.overrides.Get(override).Get(); ok {
-			v = o
+			v = o.value
 		}
 		val, err := this.convertValue(v, mapType.Elem())
 		if err != nil {
@@ -383,9 +405,9 @@ func (this *Config) unmarshalScalarField(field *reflect.StructField, target refl
 	if !ok {
 		return nil
 	}
-	override := String(field.Name).ToLowerCase().String()
+	override := this.normalizeOverrideSegment(field.Name)
 	if o, ok := this.overrides.Get(override).Get(); ok {
-		v = o
+		v = o.value
 	}
 	val, err := this.convertValue(v, field.Type)
 	if err != nil {
