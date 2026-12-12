@@ -70,6 +70,14 @@ type sliceOverrideIndex struct {
 	fields   map[int]map[string]overrideEntry
 }
 
+// cloneVisitKey uniquely identifies an active mutable container (map or non-empty slice)
+// during recursive deep cloning to break reference cycles safely.
+type cloneVisitKey struct {
+	typ    reflect.Type
+	ptr    uintptr
+	length int
+}
+
 // Config manages hierarchical configuration data, profiles, defaults, overrides,
 // and unmarshaling into strongly-typed structures.
 type Config struct {
@@ -469,8 +477,9 @@ func (this *Config) GetConfigValue(key string) (string, Error) {
 	return val.String(), nil
 }
 
-// resolveChildValue traverses nested maps and slices starting from the already-looked-up value
-// at segments[0] (at position offset), validating slice bounds without copying containers.
+// resolveChildValue traverses nested maps (including typed string-keyed maps) and slices
+// (including typed slices) starting from the already-looked-up value at segments[0] (at position offset),
+// validating slice bounds without copying containers.
 func (this *Config) resolveChildValue(current any, segments []string, fullKey string, offset int, sliceIndices map[int]int) (any, Error) {
 	if childMap, ok := current.(map[string]any); ok {
 		nextKey := segments[1]
@@ -483,77 +492,155 @@ func (this *Config) resolveChildValue(current any, segments []string, fullKey st
 		}
 		return this.resolveChildValue(nextVal, segments[1:], fullKey, offset+1, sliceIndices)
 	}
-	if childSlice, ok := current.([]any); ok {
-		idx, err := strconv.Atoi(segments[1])
-		if err != nil {
-			return nil, NewInvalidTypeKeyError(segments[0], fullKey)
+	if current != nil {
+		rv := reflect.ValueOf(current)
+		if rv.Kind() == reflect.Map && rv.Type().Key().Kind() == reflect.String {
+			nextKey := segments[1]
+			elemVal := rv.MapIndex(reflect.ValueOf(nextKey).Convert(rv.Type().Key()))
+			if !elemVal.IsValid() {
+				return nil, NewKeyNotFoundError(fullKey, nextKey)
+			}
+			nextVal := elemVal.Interface()
+			if len(segments) == 2 {
+				return nextVal, nil
+			}
+			return this.resolveChildValue(nextVal, segments[1:], fullKey, offset+1, sliceIndices)
 		}
-		if idx < 0 || idx >= len(childSlice) {
-			return nil, NewKeyNotFoundError(segments[1], fullKey)
+		if rv.Kind() == reflect.Slice {
+			idx, err := strconv.Atoi(segments[1])
+			if err != nil {
+				return nil, NewInvalidTypeKeyError(segments[0], fullKey)
+			}
+			if idx < 0 || idx >= rv.Len() {
+				return nil, NewKeyNotFoundError(segments[1], fullKey)
+			}
+			sliceIndices[offset+1] = idx
+			elem := rv.Index(idx).Interface()
+			if len(segments) == 2 {
+				return elem, nil
+			}
+			return this.resolveChildValue(elem, segments[1:], fullKey, offset+1, sliceIndices)
 		}
-		sliceIndices[offset+1] = idx
-		elem := childSlice[idx]
-		if len(segments) == 2 {
-			return elem, nil
-		}
-		return this.resolveChildValue(elem, segments[1:], fullKey, offset+1, sliceIndices)
 	}
 	return nil, NewInvalidTypeKeyError(segments[0], fullKey)
 }
 
 // deepCloneMap returns an independent deep copy of the provided string-to-any map,
-// cloning any nested maps or slices recursively.
+// cloning any nested maps or slices recursively while memoizing clones within one operation.
 func (this *Config) deepCloneMap(m map[string]any) map[string]any {
+	return this.deepCloneMapVisited(m, map[cloneVisitKey]any{})
+}
+
+// deepCloneMapVisited recursively clones m while memoizing visited containers to break cycles
+// and avoid exponential re-cloning on shared subgraphs.
+func (this *Config) deepCloneMapVisited(m map[string]any, visited map[cloneVisitKey]any) map[string]any {
 	if m == nil {
 		return nil
 	}
+	key := cloneVisitKey{typ: reflect.TypeOf(m), ptr: reflect.ValueOf(m).Pointer()}
+	if existing, ok := visited[key].(map[string]any); ok {
+		return existing
+	}
 	cp := make(map[string]any, len(m))
+	visited[key] = cp
 	for k, v := range m {
-		cp[k] = this.deepCloneValue(v)
+		cp[k] = this.deepCloneValueVisited(v, visited)
 	}
 	return cp
 }
 
 // deepCloneSlice returns an independent deep copy of the provided slice,
-// cloning any nested maps or slices recursively.
+// cloning any nested maps or slices recursively while memoizing clones within one operation.
 func (this *Config) deepCloneSlice(s []any) []any {
+	return this.deepCloneSliceVisited(s, map[cloneVisitKey]any{})
+}
+
+// deepCloneSliceVisited recursively clones s while memoizing visited containers to break cycles
+// and avoid exponential re-cloning on shared subgraphs.
+func (this *Config) deepCloneSliceVisited(s []any, visited map[cloneVisitKey]any) []any {
 	if s == nil {
 		return nil
 	}
+	if len(s) == 0 {
+		return []any{}
+	}
+	key := cloneVisitKey{typ: reflect.TypeOf(s), ptr: reflect.ValueOf(s).Pointer(), length: len(s)}
+	if existing, ok := visited[key].([]any); ok {
+		return existing
+	}
 	cp := make([]any, len(s))
+	visited[key] = cp
 	for i, v := range s {
-		cp[i] = this.deepCloneValue(v)
+		cp[i] = this.deepCloneValueVisited(v, visited)
 	}
 	return cp
 }
 
-// deepCloneTypedSlice returns an independent copy of a typed Go slice while preserving
-// its concrete slice type and recursively cloning any nested mutable values.
-func (this *Config) deepCloneTypedSlice(rv reflect.Value) any {
+// deepCloneTypedSliceVisited returns an independent copy of a typed Go slice while preserving
+// its concrete slice type, recursively cloning nested mutable values, and memoizing visited slices.
+func (this *Config) deepCloneTypedSliceVisited(rv reflect.Value, visited map[cloneVisitKey]any) any {
 	if rv.IsNil() {
 		return rv.Interface()
 	}
+	if rv.Len() == 0 {
+		return reflect.MakeSlice(rv.Type(), 0, 0).Interface()
+	}
+	key := cloneVisitKey{typ: rv.Type(), ptr: rv.Pointer(), length: rv.Len()}
+	if existing, ok := visited[key]; ok {
+		return existing
+	}
 	cp := reflect.MakeSlice(rv.Type(), rv.Len(), rv.Len())
+	visited[key] = cp.Interface()
 	for i := range rv.Len() {
-		if cloned := this.deepCloneValue(rv.Index(i).Interface()); cloned != nil {
+		if cloned := this.deepCloneValueVisited(rv.Index(i).Interface(), visited); cloned != nil {
 			cp.Index(i).Set(reflect.ValueOf(cloned))
 		}
 	}
 	return cp.Interface()
 }
 
-// deepCloneValue returns a deep copy of v if v is a map[string]any, []any, or typed slice,
+// deepCloneTypedMapVisited returns an independent copy of a typed Go map while preserving
+// its concrete map type, recursively cloning nested mutable values, and memoizing visited maps.
+func (this *Config) deepCloneTypedMapVisited(rv reflect.Value, visited map[cloneVisitKey]any) any {
+	if rv.IsNil() {
+		return rv.Interface()
+	}
+	key := cloneVisitKey{typ: rv.Type(), ptr: rv.Pointer()}
+	if existing, ok := visited[key]; ok {
+		return existing
+	}
+	cp := reflect.MakeMapWithSize(rv.Type(), rv.Len())
+	visited[key] = cp.Interface()
+	iter := rv.MapRange()
+	for iter.Next() {
+		clonedVal := this.deepCloneValueVisited(iter.Value().Interface(), visited)
+		var valRV reflect.Value
+		if clonedVal != nil {
+			valRV = reflect.ValueOf(clonedVal)
+		} else {
+			valRV = reflect.Zero(rv.Type().Elem())
+		}
+		cp.SetMapIndex(iter.Key(), valRV)
+	}
+	return cp.Interface()
+}
+
+// deepCloneValueVisited returns a deep copy of v if v is a map or slice (preserving concrete types),
 // or returns v unaltered if it is an immutable scalar type.
-func (this *Config) deepCloneValue(v any) any {
+func (this *Config) deepCloneValueVisited(v any, visited map[cloneVisitKey]any) any {
 	switch val := v.(type) {
 	case map[string]any:
-		return this.deepCloneMap(val)
+		return this.deepCloneMapVisited(val, visited)
 	case []any:
-		return this.deepCloneSlice(val)
+		return this.deepCloneSliceVisited(val, visited)
 	default:
 		if v != nil {
-			if rv := reflect.ValueOf(v); rv.Kind() == reflect.Slice {
-				return this.deepCloneTypedSlice(rv)
+			rv := reflect.ValueOf(v)
+			if rv.Kind() == reflect.Slice {
+				return this.deepCloneTypedSliceVisited(rv, visited)
+			}
+			if rv.Kind() == reflect.Map {
+				return this.deepCloneTypedMapVisited(rv, visited)
 			}
 		}
 		return v
@@ -629,20 +716,22 @@ func (this *Config) getMapValue(m map[string]any, keys []string, fullKey string,
 		}
 		return val, false, nil
 	}
-	if val, ok := v.([]any); ok {
-		if len(keys) == 1 {
-			// Unmarshal will always show the last key
-			return map[string]any{k: val}, true, nil
-		}
-		if idx, err := strconv.Atoi(keys[1]); err == nil {
-			if idx < 0 || idx >= len(val) {
-				return nil, false, NewKeyNotFoundError(keys[1], fullKey)
+	if v != nil {
+		if rv := reflect.ValueOf(v); rv.Kind() == reflect.Slice {
+			if len(keys) == 1 {
+				// Unmarshal will always show the last key
+				return map[string]any{k: v}, true, nil
 			}
-			sliceIndices[offset+1] = idx
-			// GetConfigValue needs this.
-			return this.getMapValue(map[string]any{keys[1]: val[idx]}, keys[1:], fullKey, offset+1, sliceIndices)
+			if idx, err := strconv.Atoi(keys[1]); err == nil {
+				if idx < 0 || idx >= rv.Len() {
+					return nil, false, NewKeyNotFoundError(keys[1], fullKey)
+				}
+				sliceIndices[offset+1] = idx
+				// GetConfigValue needs this.
+				return this.getMapValue(map[string]any{keys[1]: rv.Index(idx).Interface()}, keys[1:], fullKey, offset+1, sliceIndices)
+			}
+			return nil, false, NewInvalidTypeKeyError(k, fullKey)
 		}
-		return nil, false, NewInvalidTypeKeyError(k, fullKey)
 	}
 	return nil, false, NewInvalidTypeKeyError(k, fullKey)
 }

@@ -115,6 +115,9 @@ func (this *Config) unmarshalStructPointerField(name string, target reflect.Valu
 		return NewInvalidTypeKeyError(name, name)
 	}
 	ptr := reflect.New(target.Type().Elem())
+	if !target.IsNil() {
+		ptr.Elem().Set(target.Elem())
+	}
 	if err := this.newSubConfigFromMap(name, entryMap).unmarshal(ptr.Interface()); err != nil {
 		return err
 	}
@@ -122,19 +125,30 @@ func (this *Config) unmarshalStructPointerField(name string, target reflect.Valu
 	return nil
 }
 
-// unmarshalSliceField unmarshals a configuration sequence into a slice of structs, maps, nested slices, or scalars.
+// unmarshalSliceField unmarshals a configuration sequence (or assignable typed slice with scoped overrides)
+// into a slice of structs, maps, nested slices, or scalars.
 func (this *Config) unmarshalSliceField(field *reflect.StructField, target reflect.Value) Error {
 	key := field.Name
 	raw, ok := this.getActiveValue(key)
 	if !ok {
 		return nil
 	}
+	sliceOverrides := this.buildSliceOverrideIndex(key)
 	vals, ok := raw.([]any)
 	if !ok {
-		return nil
+		if !this.isAssignableTo(raw, field.Type) || (len(sliceOverrides.elements) == 0 && len(sliceOverrides.fields) == 0) {
+			return nil
+		}
+		rv := reflect.ValueOf(raw)
+		if rv.Len() == 0 {
+			return nil
+		}
+		vals = make([]any, rv.Len())
+		for i := range rv.Len() {
+			vals[i] = rv.Index(i).Interface()
+		}
 	}
 
-	sliceOverrides := this.buildSliceOverrideIndex(key)
 	slice, err := this.unmarshalSliceValues(field.Type, vals, sliceOverrides)
 	if err != nil {
 		return err
@@ -149,7 +163,7 @@ func (this *Config) unmarshalSliceValues(sliceType reflect.Type, vals []any, sli
 	slice := reflect.MakeSlice(sliceType, 0, len(vals))
 	for i, v := range vals {
 		if o, ok := sliceOverrides.elements[i]; ok {
-			if this.isNestedMap(elemType) || this.isNestedStruct(elemType) || (elemType.Kind() == reflect.Slice && !this.isTextDecodableSlice(elemType)) {
+			if this.isNestedMap(elemType) || this.isNestedStruct(elemType) || this.isNestedStructPointer(elemType) || (elemType.Kind() == reflect.Slice && !this.isTextDecodableSlice(elemType)) {
 				return reflect.Value{}, NewError(conversionErrorName, fmt.Sprintf("cannot convert value of type %T to %v", o.value, elemType))
 			}
 			v = o.value
@@ -163,7 +177,15 @@ func (this *Config) unmarshalSliceValues(sliceType reflect.Type, vals []any, sli
 			if ok {
 				slice = reflect.Append(slice, elem)
 			}
-		case elemType.Kind() == reflect.Map && (this.isNestedMap(elemType) || this.isMapValue(v)):
+		case elemType.Kind() == reflect.Pointer && elemType.Elem().Kind() == reflect.Struct && (this.isNestedStructPointer(elemType) || this.isMapValue(v) || (this.isAssignableTo(v, elemType) && len(sliceOverrides.fields[i]) > 0)):
+			elem, ok, err := this.unmarshalSliceStructPointerElement(sliceOverrides, i, v, elemType)
+			if err != nil {
+				return reflect.Value{}, err
+			}
+			if ok {
+				slice = reflect.Append(slice, elem)
+			}
+		case elemType.Kind() == reflect.Map && (this.isNestedMap(elemType) || this.isMapValue(v) || (this.isAssignableTo(v, elemType) && len(sliceOverrides.fields[i]) > 0)):
 			elem, ok, err := this.unmarshalSliceMapElement(sliceOverrides, i, v, elemType)
 			if err != nil {
 				return reflect.Value{}, err
@@ -192,7 +214,7 @@ func (this *Config) unmarshalSliceValues(sliceType reflect.Type, vals []any, sli
 
 // shouldDecodeNestedSlice reports whether element v at index idx should be recursively
 // decoded as a nested sequence rather than converted directly as a scalar or assignable row.
-// Assignable typed rows keep the fast path unless they have descendant overrides to apply.
+// Assignable typed rows keep the fast path unless they are non-empty and have descendant overrides.
 func (this *Config) shouldDecodeNestedSlice(elemType reflect.Type, v any, sliceOverrides *sliceOverrideIndex, idx int) bool {
 	if elemType.Kind() != reflect.Slice {
 		return false
@@ -201,7 +223,7 @@ func (this *Config) shouldDecodeNestedSlice(elemType reflect.Type, v any, sliceO
 		return true
 	}
 	if this.isAssignableTo(v, elemType) {
-		return len(sliceOverrides.fields[idx]) > 0
+		return reflect.ValueOf(v).Len() > 0 && len(sliceOverrides.fields[idx]) > 0
 	}
 	return !this.isTextDecodableSlice(elemType)
 }
@@ -239,12 +261,12 @@ func (this *Config) unmarshalNestedSliceElement(sliceOverrides *sliceOverrideInd
 	return innerSlice, true, nil
 }
 
-// unmarshalSliceStructElement unmarshals a single map entry from a configuration slice into a struct element,
-// supporting util.MapEntry shorthand and pre-indexed overrides.
+// unmarshalSliceStructElement unmarshals a single map entry or typed struct from a configuration
+// slice into a struct element, supporting util.MapEntry shorthand and pre-indexed overrides.
 func (this *Config) unmarshalSliceStructElement(sliceOverrides *sliceOverrideIndex, idx int, raw any, elemType reflect.Type) (reflect.Value, bool, Error) {
 	c, ok := raw.(map[string]any)
 	if !ok {
-		return reflect.Value{}, false, nil
+		return this.unmarshalTypedSliceStructElement(sliceOverrides, idx, raw, elemType)
 	}
 
 	s := this.newChildConfig()
@@ -266,12 +288,88 @@ func (this *Config) unmarshalSliceStructElement(sliceOverrides *sliceOverrideInd
 	return e.Elem(), true, nil
 }
 
-// unmarshalSliceMapElement unmarshals a single map entry from a configuration slice into a typed map element,
-// applying pre-indexed overrides.
+// unmarshalTypedSliceStructElement preserves an already-typed struct slice element on a copy
+// and applies any descendant field overrides scoped to idx.
+func (this *Config) unmarshalTypedSliceStructElement(sliceOverrides *sliceOverrideIndex, idx int, raw any, elemType reflect.Type) (reflect.Value, bool, Error) {
+	if !this.isAssignableTo(raw, elemType) {
+		return reflect.Value{}, false, nil
+	}
+	e := reflect.New(elemType)
+	e.Elem().Set(reflect.ValueOf(raw))
+	if len(sliceOverrides.fields[idx]) == 0 {
+		return e.Elem(), true, nil
+	}
+	if err := this.applyOverridesToStructCopy(sliceOverrides, idx, e); err != nil {
+		return reflect.Value{}, false, err
+	}
+	return e.Elem(), true, nil
+}
+
+// unmarshalSliceStructPointerElement unmarshals a map entry, nil, or typed struct pointer from a
+// configuration slice into a pointer-to-struct element, applying descendant overrides onto a copy
+// of the affected pointee while preserving unmodified and nil pointers.
+func (this *Config) unmarshalSliceStructPointerElement(sliceOverrides *sliceOverrideIndex, idx int, raw any, elemType reflect.Type) (reflect.Value, bool, Error) {
+	if raw == nil {
+		if len(sliceOverrides.fields[idx]) == 0 {
+			return reflect.Zero(elemType), true, nil
+		}
+		return reflect.Value{}, false, NewError(conversionErrorName, fmt.Sprintf("cannot apply overrides to nil pointer element of type %v", elemType))
+	}
+	if c, ok := raw.(map[string]any); ok {
+		s := this.newChildConfig()
+		s.config.PutAll(NewHashMapFor(c))
+		this.applySliceIndexOverrides(s, sliceOverrides, idx)
+		ptr := reflect.New(elemType.Elem())
+		if err := s.unmarshal(ptr.Interface()); err != nil {
+			return reflect.Value{}, false, err
+		}
+		return ptr, true, nil
+	}
+	if !this.isAssignableTo(raw, elemType) {
+		return reflect.Value{}, false, nil
+	}
+	rv := reflect.ValueOf(raw)
+	if rv.IsNil() {
+		if len(sliceOverrides.fields[idx]) == 0 {
+			return reflect.Zero(elemType), true, nil
+		}
+		return reflect.Value{}, false, NewError(conversionErrorName, fmt.Sprintf("cannot apply overrides to nil pointer element of type %v", elemType))
+	}
+	if len(sliceOverrides.fields[idx]) == 0 {
+		return rv, true, nil
+	}
+	ptr := reflect.New(elemType.Elem())
+	ptr.Elem().Set(rv.Elem())
+	if err := this.applyOverridesToStructCopy(sliceOverrides, idx, ptr); err != nil {
+		return reflect.Value{}, false, err
+	}
+	return ptr, true, nil
+}
+
+// applyOverridesToStructCopy projects only the fields of ptr targeted by descendant overrides
+// at slice index idx and unmarshals those overrides onto ptr without traversing unrelated fields.
+func (this *Config) applyOverridesToStructCopy(sliceOverrides *sliceOverrideIndex, idx int, ptr reflect.Value) Error {
+	s := this.newChildConfig()
+	this.applySliceIndexOverrides(s, sliceOverrides, idx)
+	elem := ptr.Elem()
+	for i := range elem.Type().NumField() {
+		field := elem.Type().Field(i)
+		if !s.hasOverridePrefix(field.Name) {
+			continue
+		}
+		childScope := s.newChildConfig()
+		s.copyOverridesForKey(childScope, field.Name)
+		s.config.Put(field.Name, this.projectValueForOverrides(UnprotectValue(elem.Field(i)), childScope))
+	}
+	return s.unmarshal(ptr.Interface())
+}
+
+// unmarshalSliceMapElement unmarshals a single map entry or typed map from a configuration slice
+// into a typed map element, applying pre-indexed overrides.
 func (this *Config) unmarshalSliceMapElement(sliceOverrides *sliceOverrideIndex, idx int, raw any, elemType reflect.Type) (reflect.Value, bool, Error) {
 	c, ok := raw.(map[string]any)
 	if !ok {
-		return reflect.Value{}, false, nil
+		return this.unmarshalTypedSliceMapElement(sliceOverrides, idx, raw, elemType)
 	}
 
 	s := this.newChildConfig()
@@ -284,6 +382,97 @@ func (this *Config) unmarshalSliceMapElement(sliceOverrides *sliceOverrideIndex,
 		return reflect.Value{}, false, err
 	}
 	return m, true, nil
+}
+
+// unmarshalTypedSliceMapElement preserves an already-typed map slice element on an isolated copy,
+// applying any descendant overrides scoped to idx or returning a conversion error when overrides
+// cannot be applied to a nil or non-string-keyed map.
+func (this *Config) unmarshalTypedSliceMapElement(sliceOverrides *sliceOverrideIndex, idx int, raw any, elemType reflect.Type) (reflect.Value, bool, Error) {
+	if !this.isAssignableTo(raw, elemType) {
+		return reflect.Value{}, false, nil
+	}
+	rv := reflect.ValueOf(raw)
+	if len(sliceOverrides.fields[idx]) == 0 {
+		return reflect.ValueOf(this.deepCloneTypedMapVisited(rv, map[cloneVisitKey]any{})), true, nil
+	}
+	if rv.IsNil() || rv.Type().Key().Kind() != reflect.String {
+		return reflect.Value{}, false, NewError(conversionErrorName, fmt.Sprintf("cannot apply overrides to map element of type %v", elemType))
+	}
+
+	s := this.newChildConfig()
+	this.applySliceIndexOverrides(s, sliceOverrides, idx)
+	s.config.PutAll(NewHashMapFor(this.typedMapToConfigMap(rv, s)))
+	m, err := s.unmarshalMap(elemType)
+	if err != nil {
+		return reflect.Value{}, false, err
+	}
+	return m, true, nil
+}
+
+// hasOverridePrefix reports whether any registered override starts with key (case-insensitive).
+func (this *Config) hasOverridePrefix(key string) bool {
+	lower := String(key).ToLowerCase().String()
+	for i := range this.overrides {
+		if len(this.overrides[i].segments) > 0 && this.overrides[i].segments[0] == lower {
+			return true
+		}
+	}
+	return false
+}
+
+// typedMapToConfigMap converts a non-nil string-keyed Go map into a map[string]any,
+// projecting nested values only along paths targeted by descendant overrides in scope.
+func (this *Config) typedMapToConfigMap(rv reflect.Value, scope *Config) map[string]any {
+	m := make(map[string]any, rv.Len())
+	iter := rv.MapRange()
+	for iter.Next() {
+		keyStr := iter.Key().String()
+		childScope := scope.newChildConfig()
+		scope.copyOverridesForKey(childScope, keyStr)
+		m[keyStr] = this.projectValueForOverrides(iter.Value(), childScope)
+	}
+	return m
+}
+
+// projectStructForOverrides projects only struct fields of v targeted by descendant overrides in scope.
+func (this *Config) projectStructForOverrides(v reflect.Value, scope *Config) map[string]any {
+	cp := reflect.New(v.Type()).Elem()
+	cp.Set(v)
+	m := make(map[string]any)
+	for i := range v.Type().NumField() {
+		field := v.Type().Field(i)
+		if !scope.hasOverridePrefix(field.Name) {
+			continue
+		}
+		childScope := scope.newChildConfig()
+		scope.copyOverridesForKey(childScope, field.Name)
+		m[field.Name] = this.projectValueForOverrides(UnprotectValue(cp.Field(i)), childScope)
+	}
+	return m
+}
+
+// projectValueForOverrides projects only the branches of v needed to apply descendant overrides
+// recorded in scope, ensuring unrelated fields and pointer cycles are never traversed.
+func (this *Config) projectValueForOverrides(v reflect.Value, scope *Config) any {
+	if v.Kind() == reflect.Pointer {
+		if v.IsNil() {
+			return nil
+		}
+		if len(scope.overrides) == 0 {
+			return v.Elem().Interface()
+		}
+		return this.projectValueForOverrides(v.Elem(), scope)
+	}
+	if len(scope.overrides) == 0 {
+		return v.Interface()
+	}
+	if this.isNestedStruct(v.Type()) {
+		return this.projectStructForOverrides(v, scope)
+	}
+	if this.isNestedMap(v.Type()) && !v.IsNil() && v.Type().Key().Kind() == reflect.String {
+		return this.typedMapToConfigMap(v, scope)
+	}
+	return v.Interface()
 }
 
 // unmarshalMapField extracts an object-shaped sub-configuration for a map field and populates the target map.

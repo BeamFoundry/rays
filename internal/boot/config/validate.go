@@ -98,16 +98,26 @@ func (this *Config) uniqueExportFieldName(name string, used map[string]struct{})
 	}
 }
 
-// proxyType recursively generates a new reflect.Type where all struct fields are capitalized.
+// proxyType recursively generates a new reflect.Type where all struct fields are capitalized,
+// breaking recursive struct type cycles with any so validation does not overflow the stack.
 func (this *Config) proxyType(t reflect.Type) reflect.Type {
+	return this.proxyTypeVisited(t, map[reflect.Type]bool{})
+}
+
+func (this *Config) proxyTypeVisited(t reflect.Type, seen map[reflect.Type]bool) reflect.Type {
 	switch t.Kind() {
 	case reflect.Pointer:
-		return reflect.PointerTo(this.proxyType(t.Elem()))
+		return reflect.PointerTo(this.proxyTypeVisited(t.Elem(), seen))
 	case reflect.Slice:
-		return reflect.SliceOf(this.proxyType(t.Elem()))
+		return reflect.SliceOf(this.proxyTypeVisited(t.Elem(), seen))
 	case reflect.Map:
-		return reflect.MapOf(this.proxyType(t.Key()), this.proxyType(t.Elem()))
+		return reflect.MapOf(this.proxyTypeVisited(t.Key(), seen), this.proxyTypeVisited(t.Elem(), seen))
 	case reflect.Struct:
+		if seen[t] {
+			return reflect.TypeFor[any]()
+		}
+		seen[t] = true
+		defer delete(seen, t)
 		var fields []reflect.StructField
 		used := make(map[string]struct{}, t.NumField())
 		// Reserve all existing exported field names first so private fields can never
@@ -129,7 +139,7 @@ func (this *Config) proxyType(t reflect.Type) reflect.Type {
 			tag = tag + `private:"` + f.Name + `"`
 			fields = append(fields, reflect.StructField{
 				Name: exportName,
-				Type: this.proxyType(f.Type),
+				Type: this.proxyTypeVisited(f.Type, seen),
 				Tag:  reflect.StructTag(tag), // Preserve validation tags
 			})
 		}
@@ -142,24 +152,24 @@ func (this *Config) proxyType(t reflect.Type) reflect.Type {
 // proxyValue recursively traverses the data, extracts private fields using unsafe,
 // and populates the new dynamically generated shadow types.
 func (this *Config) proxyValue(v reflect.Value) reflect.Value {
-	//nolint:gocritic // Untestable for now
-	/*
-		if !v.IsValid() {
-			return v
-		}
-	*/
+	return this.proxyValueForType(v, this.proxyType(v.Type()))
+}
 
+func (this *Config) proxyValueForType(v reflect.Value, pt reflect.Type) reflect.Value {
 	switch v.Kind() {
 	case reflect.Pointer:
-		if v.IsNil() {
-			return reflect.Zero(this.proxyType(v.Type()))
+		if v.IsNil() || (pt.Elem() == reflect.TypeFor[any]() && v.Type().Elem().Kind() == reflect.Struct) {
+			return reflect.Zero(pt)
 		}
-		elem := this.proxyValue(v.Elem())
+		elem := this.proxyValueForType(v.Elem(), pt.Elem())
 		ptr := reflect.New(elem.Type())
 		ptr.Elem().Set(elem)
 		return ptr
 
 	case reflect.Struct:
+		if pt == reflect.TypeFor[any]() {
+			return reflect.Zero(pt)
+		}
 		if !v.CanAddr() {
 			addrVal := reflect.New(v.Type())
 			addrVal.Elem().Set(v) // .Set() safely copies private fields in Go!
@@ -167,7 +177,6 @@ func (this *Config) proxyValue(v reflect.Value) reflect.Value {
 		}
 
 		t := v.Type()
-		pt := this.proxyType(t)
 		pval := reflect.New(pt).Elem()
 
 		for i := 0; i < t.NumField(); i++ {
@@ -179,31 +188,29 @@ func (this *Config) proxyValue(v reflect.Value) reflect.Value {
 			}
 
 			// Recursively proxy the extracted field
-			pval.Field(i).Set(this.proxyValue(fieldVal))
+			pval.Field(i).Set(this.proxyValueForType(fieldVal, pt.Field(i).Type))
 		}
 		return pval
 
 	case reflect.Slice:
 		if v.IsNil() {
-			return reflect.Zero(this.proxyType(v.Type()))
+			return reflect.Zero(pt)
 		}
-		pt := this.proxyType(v.Type())
 		pval := reflect.MakeSlice(pt, v.Len(), v.Cap())
 		for i := 0; i < v.Len(); i++ {
-			pval.Index(i).Set(this.proxyValue(v.Index(i)))
+			pval.Index(i).Set(this.proxyValueForType(v.Index(i), pt.Elem()))
 		}
 		return pval
 
 	case reflect.Map:
 		if v.IsNil() {
-			return reflect.Zero(this.proxyType(v.Type()))
+			return reflect.Zero(pt)
 		}
-		pt := this.proxyType(v.Type())
 		pval := reflect.MakeMap(pt)
 		iter := v.MapRange()
 		for iter.Next() {
 			// Proxy both keys and values recursively
-			pval.SetMapIndex(this.proxyValue(iter.Key()), this.proxyValue(iter.Value()))
+			pval.SetMapIndex(this.proxyValueForType(iter.Key(), pt.Key()), this.proxyValueForType(iter.Value(), pt.Elem()))
 		}
 		return pval
 

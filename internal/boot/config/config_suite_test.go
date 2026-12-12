@@ -159,6 +159,17 @@ func (k *NonComparableKey) UnmarshalText(text []byte) error {
 	return nil
 }
 
+type MutatingPtrTextMap map[string]string
+
+func (m *MutatingPtrTextMap) UnmarshalText(text []byte) error {
+	k, v, ok := strings.Cut(string(text), "=")
+	if !ok {
+		return errors.New("invalid key=value pair")
+	}
+	(*m)[k] = v
+	return nil
+}
+
 //go:embed testdata/*
 var testdata embed.FS
 
@@ -3111,5 +3122,399 @@ var _ = Describe("config", func() {
 		parentMat := &MatrixStr{}
 		Expect(parentSub.Unmarshal(parentMat)).NotTo(HaveOccurred())
 		Expect(parentMat.matrix).To(Equal([][]string{{"a", "b"}}))
+	})
+
+	It("initializes pointer-receiver TextUnmarshaler maps across fields, slices, and map entries", func() {
+		type PtrTextMapHolder struct {
+			direct   MutatingPtrTextMap
+			replaced TextMap
+			byKey    map[string]MutatingPtrTextMap
+			list     []MutatingPtrTextMap
+		}
+		c := config.NewConfigFor(map[string]any{
+			"direct":   "a=1",
+			"replaced": "r=2",
+			"list":     []any{"b=3"},
+			"byKey":    map[string]any{"first": "c=4"},
+		})
+		Expect(c.InitConfig()).NotTo(HaveOccurred())
+		target := &PtrTextMapHolder{}
+		Expect(c.Unmarshal(target)).NotTo(HaveOccurred())
+		Expect(target.direct).To(Equal(MutatingPtrTextMap{"a": "1"}))
+		Expect(target.replaced).To(Equal(TextMap{"r": "2"}))
+		Expect(target.list).To(Equal([]MutatingPtrTextMap{{"b": "3"}}))
+		Expect(target.byKey).To(Equal(map[string]MutatingPtrTextMap{"first": {"c": "4"}}))
+	})
+
+	It("traverses typed slice rows in GetConfigValue consistently with bounds checks and literal map keys", func() {
+		c := config.NewConfigFor(map[string]any{
+			"matrix": []any{[]string{"a", "b"}},
+			"ports":  map[string]any{"80": "http"},
+		})
+		Expect(c.AddOverride("matrix.[+0].[01]", "z")).NotTo(HaveOccurred())
+		Expect(c.AddOverride("ports.80", "https")).NotTo(HaveOccurred())
+		Expect(c.InitConfig()).NotTo(HaveOccurred())
+
+		v0, err := c.GetConfigValue("matrix.[0].[0]")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(v0).To(Equal("a"))
+
+		v1, err := c.GetConfigValue("matrix.[0].[1]")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(v1).To(Equal("z"))
+
+		_, err = c.GetConfigValue("matrix.[0].[2]")
+		Expect(err).To(HaveOccurred())
+		_, err = c.GetConfigValue("matrix.[0].bad")
+		Expect(err).To(HaveOccurred())
+
+		portVal, err := c.GetConfigValue("ports.80")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(portVal).To(Equal("https"))
+	})
+
+	It("deep-clones mutable map elements in typed slices and safely breaks cycles across all clone paths", func() {
+		// Mutating a map entry inside a cloned typed slice must not affect the parent config
+		type MapMatrix struct {
+			rows [][]map[string]string
+		}
+		origEntry := map[string]string{"a": "1"}
+		parent := config.NewConfigFor(map[string]any{
+			"service": map[string]any{
+				"rows": []any{[]map[string]string{origEntry}},
+			},
+		})
+		Expect(parent.InitConfig()).NotTo(HaveOccurred())
+
+		child, err := parent.GetSubConfig("service")
+		Expect(err).NotTo(HaveOccurred())
+		childTarget := &MapMatrix{}
+		Expect(child.Unmarshal(childTarget)).NotTo(HaveOccurred())
+		Expect(childTarget.rows).To(Equal([][]map[string]string{{{"a": "1"}}}))
+
+		childTarget.rows[0][0]["a"] = "mutated"
+
+		parentSub, err := parent.GetSubConfig("service")
+		Expect(err).NotTo(HaveOccurred())
+		parentTarget := &MapMatrix{}
+		Expect(parentSub.Unmarshal(parentTarget)).NotTo(HaveOccurred())
+		Expect(parentTarget.rows).To(Equal([][]map[string]string{{{"a": "1"}}}))
+		Expect(origEntry["a"]).To(Equal("1"))
+
+		// Cyclic maps, slices, typed slices, and typed maps clone without infinite recursion
+		type CyclicSlice []CyclicSlice
+		type CyclicMap map[string]CyclicMap
+
+		cyclicMap := map[string]any{}
+		cyclicMap["self"] = cyclicMap
+		clonedMap := config.DeepCloneMap(cyclicMap)
+		Expect(reflect.ValueOf(clonedMap["self"]).Pointer()).To(Equal(reflect.ValueOf(clonedMap).Pointer()))
+		Expect(reflect.ValueOf(clonedMap).Pointer()).NotTo(Equal(reflect.ValueOf(cyclicMap).Pointer()))
+
+		cyclicSlice := []any{nil}
+		cyclicSlice[0] = cyclicSlice
+		clonedSlice := config.DeepCloneSlice(cyclicSlice)
+		Expect(reflect.ValueOf(clonedSlice[0]).Pointer()).To(Equal(reflect.ValueOf(clonedSlice).Pointer()))
+		Expect(reflect.ValueOf(clonedSlice).Pointer()).NotTo(Equal(reflect.ValueOf(cyclicSlice).Pointer()))
+		Expect(config.DeepCloneSlice([]any{})).To(BeEmpty())
+
+		cyclicTypedSlice := CyclicSlice{nil}
+		cyclicTypedSlice[0] = cyclicTypedSlice
+		cyclicTypedMap := CyclicMap{}
+		cyclicTypedMap["self"] = cyclicTypedMap
+
+		mixed := map[string]any{
+			"typedSlice": cyclicTypedSlice,
+			"emptySlice": []string{},
+			"typedMap":   cyclicTypedMap,
+			"nilMap":     map[string]string(nil),
+			"nilValMap":  map[string]error{"e": nil},
+		}
+		clonedMixed := config.DeepCloneMap(mixed)
+		Expect(clonedMixed["emptySlice"]).To(Equal([]string{}))
+		Expect(clonedMixed["nilMap"]).To(Equal(map[string]string(nil)))
+		Expect(clonedMixed["nilValMap"]).To(Equal(map[string]error{"e": nil}))
+	})
+
+	It("preserves nil typed rows and applies row overrides to typed struct and map elements without dropping siblings", func() {
+		// 1. Nil typed row remains nil when a descendant override has no target
+		type StrMatrix struct {
+			matrix [][]string
+		}
+		cNilRow := config.NewConfigFor(map[string]any{
+			"matrix": []any{
+				[]string(nil),
+				[]string{"a", "b"},
+			},
+		})
+		Expect(cNilRow.AddOverride("matrix.[0].[0]", "orphan")).NotTo(HaveOccurred())
+		Expect(cNilRow.AddOverride("matrix.[1].[1]", "z")).NotTo(HaveOccurred())
+		Expect(cNilRow.InitConfig()).NotTo(HaveOccurred())
+		strMat := &StrMatrix{}
+		Expect(cNilRow.Unmarshal(strMat)).NotTo(HaveOccurred())
+		Expect(strMat.matrix).To(HaveLen(2))
+		Expect(strMat.matrix[0]).To(BeNil())
+		Expect(strMat.matrix[1]).To(Equal([]string{"a", "z"}))
+
+		// 2. Typed struct rows apply overrides onto copies and keep siblings intact
+		type NestedItem struct {
+			labels map[string]string
+			inner  Book
+		}
+		type NestedItemMatrix struct {
+			items [][]NestedItem
+		}
+		lesMisTitle := "Les Mis"
+		monteCristoTitle := "Monte Cristo"
+		origBook := Book{author: "Hugo", title: &lesMisTitle, pages: 100}
+		siblingBook := Book{author: "Dumas", title: &monteCristoTitle, pages: 200}
+		cStructRow := config.NewConfigFor(map[string]any{
+			"items": []any{
+				[]NestedItem{
+					{inner: origBook, labels: map[string]string{"env": "dev"}},
+					{inner: siblingBook, labels: map[string]string{"env": "stage"}},
+				},
+			},
+		})
+		Expect(cStructRow.AddOverride("items.[0].[0].inner.author", "Zola")).NotTo(HaveOccurred())
+		Expect(cStructRow.AddOverride("items.[0].[0].labels.env", "prod")).NotTo(HaveOccurred())
+		Expect(cStructRow.InitConfig()).NotTo(HaveOccurred())
+		nestedTarget := &NestedItemMatrix{}
+		Expect(cStructRow.Unmarshal(nestedTarget)).NotTo(HaveOccurred())
+		Expect(nestedTarget.items).To(HaveLen(1))
+		Expect(nestedTarget.items[0]).To(HaveLen(2))
+		Expect(nestedTarget.items[0][0].inner.author).To(Equal("Zola"))
+		Expect(*nestedTarget.items[0][0].inner.title).To(Equal("Les Mis"))
+		Expect(nestedTarget.items[0][0].labels["env"]).To(Equal("prod"))
+		Expect(nestedTarget.items[0][1].inner.author).To(Equal("Dumas"))
+		Expect(origBook.author).To(Equal("Hugo"))
+
+		// Invalid override on a typed struct row (with nil pointer field) returns a conversion error
+		type BookMatrix struct {
+			books [][]Book
+		}
+		cStructRowErr := config.NewConfigFor(map[string]any{
+			"books": []any{[]Book{{author: "Hugo", pages: 100}}},
+		})
+		Expect(cStructRowErr.AddOverride("books.[0].[0].title", "New Title")).NotTo(HaveOccurred())
+		Expect(cStructRowErr.AddOverride("books.[0].[0].pages", "not-an-int")).NotTo(HaveOccurred())
+		Expect(cStructRowErr.InitConfig()).NotTo(HaveOccurred())
+		bookMatErr := &BookMatrix{}
+		Expect(cStructRowErr.Unmarshal(bookMatErr)).To(HaveOccurred())
+		Expect(bookMatErr.books).To(BeNil())
+
+		// 3. Typed map rows apply overrides onto copies, keep siblings intact, and reject unsupported map overrides
+		type StrMapMatrix struct {
+			maps [][]map[string]string
+		}
+		origMap := map[string]string{"a": "1", "b": "2"}
+		cMapRow := config.NewConfigFor(map[string]any{
+			"maps": []any{
+				[]map[string]string{origMap, {"c": "3"}},
+			},
+		})
+		Expect(cMapRow.AddOverride("maps.[0].[0].a", "override")).NotTo(HaveOccurred())
+		Expect(cMapRow.InitConfig()).NotTo(HaveOccurred())
+		mapMat := &StrMapMatrix{}
+		Expect(cMapRow.Unmarshal(mapMat)).NotTo(HaveOccurred())
+		Expect(mapMat.maps).To(Equal([][]map[string]string{{{"a": "override", "b": "2"}, {"c": "3"}}}))
+		Expect(origMap["a"]).To(Equal("1"))
+
+		// Invalid value conversion on a typed map row returns an error
+		type IntMapMatrix struct {
+			maps [][]map[string]int
+		}
+		cMapConvErr := config.NewConfigFor(map[string]any{
+			"maps": []any{[]map[string]int{{"n": 1}}},
+		})
+		Expect(cMapConvErr.AddOverride("maps.[0].[0].n", "bad-int")).NotTo(HaveOccurred())
+		Expect(cMapConvErr.InitConfig()).NotTo(HaveOccurred())
+		intMapErr := &IntMapMatrix{}
+		Expect(cMapConvErr.Unmarshal(intMapErr)).To(HaveOccurred())
+		Expect(intMapErr.maps).To(BeNil())
+
+		// Non-string-keyed typed map row with descendant override returns a conversion error
+		type IntKeyMapMatrix struct {
+			maps [][]map[int]string
+		}
+		cIntKeyErr := config.NewConfigFor(map[string]any{
+			"maps": []any{[]map[int]string{{80: "http"}}},
+		})
+		Expect(cIntKeyErr.AddOverride("maps.[0].[0].80", "https")).NotTo(HaveOccurred())
+		Expect(cIntKeyErr.InitConfig()).NotTo(HaveOccurred())
+		intKeyMapErr := &IntKeyMapMatrix{}
+		Expect(cIntKeyErr.Unmarshal(intKeyMapErr)).To(HaveOccurred())
+		Expect(intKeyMapErr.maps).To(BeNil())
+
+		// Nil typed map element with descendant override returns a conversion error
+		cNilMapErr := config.NewConfigFor(map[string]any{
+			"maps": []any{[]map[string]string{nil}},
+		})
+		Expect(cNilMapErr.AddOverride("maps.[0].[0].a", "x")).NotTo(HaveOccurred())
+		Expect(cNilMapErr.InitConfig()).NotTo(HaveOccurred())
+		Expect(cNilMapErr.Unmarshal(&StrMapMatrix{})).To(HaveOccurred())
+	})
+
+	It("applies descendant overrides to typed TextMap elements, typed slice fields, cyclic nodes, and typed pointer rows", func() {
+		// 1. Typed TextMap slice element with descendant override + string input + whole-element string override
+		type TextMapSlice struct {
+			items []TextMap
+		}
+		cTextMap := config.NewConfigFor(map[string]any{
+			"items": []any{
+				"a=b",
+				TextMap{"k": "old"},
+				TextMap{"x": "y"},
+			},
+		})
+		Expect(cTextMap.AddOverride("items.[1]", "k=replaced")).NotTo(HaveOccurred())
+		Expect(cTextMap.AddOverride("items.[2].x", "z")).NotTo(HaveOccurred())
+		Expect(cTextMap.InitConfig()).NotTo(HaveOccurred())
+		tmTarget := &TextMapSlice{}
+		Expect(cTextMap.Unmarshal(tmTarget)).NotTo(HaveOccurred())
+		Expect(tmTarget.items).To(Equal([]TextMap{
+			{"a": "b"},
+			{"k": "replaced"},
+			{"x": "z"},
+		}))
+
+		// 2. Cyclic *Node pointer in typed row struct: Name override finishes and leaves Next intact
+		type Node struct {
+			Next     *Node
+			Name     string
+			Children []Node
+		}
+		type NodeWrapper struct {
+			Node      *Node
+			Tags      []string
+			EmptyTags []string
+		}
+		type NodeMatrix struct {
+			items [][]NodeWrapper
+		}
+		cyclicNode := &Node{Name: "orig", Children: []Node{{Name: "child"}}}
+		cyclicNode.Next = cyclicNode
+		origTags := []string{"old", "keep"}
+		cCycle := config.NewConfigFor(map[string]any{
+			"items": []any{
+				[]NodeWrapper{
+					{Node: cyclicNode, Tags: origTags, EmptyTags: []string{}},
+				},
+			},
+		})
+		Expect(cCycle.AddOverride("items.[0].[0].Node.Name", "renamed")).NotTo(HaveOccurred())
+		Expect(cCycle.AddOverride("items.[0].[0].Tags.[0]", "new")).NotTo(HaveOccurred())
+		Expect(cCycle.AddOverride("items.[0].[0].EmptyTags.[0]", "ignored")).NotTo(HaveOccurred())
+		Expect(cCycle.InitConfig()).NotTo(HaveOccurred())
+		nodeTarget := &NodeMatrix{}
+		Expect(cCycle.Unmarshal(nodeTarget)).NotTo(HaveOccurred())
+		Expect(nodeTarget.items[0][0].Node.Name).To(Equal("renamed"))
+		Expect(nodeTarget.items[0][0].Node.Next).To(BeIdenticalTo(cyclicNode))
+		Expect(cyclicNode.Name).To(Equal("orig"))
+		Expect(nodeTarget.items[0][0].Tags).To(Equal([]string{"new", "keep"}))
+		Expect(origTags[0]).To(Equal("old"))
+		Expect(nodeTarget.items[0][0].EmptyTags).To(BeEmpty())
+
+		// 3. Typed pointer rows []*Book preserve unmodified/nil pointers and override copies of affected pointees
+		type BookPtrMatrix struct {
+			books [][]*Book
+		}
+		t1, t2 := "T1", "T2"
+		b1 := &Book{author: "Hugo", title: &t1, pages: 100}
+		b2 := &Book{author: "Dumas", title: &t2, pages: 200}
+		cPtrRow := config.NewConfigFor(map[string]any{
+			"books": []any{
+				[]*Book{b1, b2, nil},
+				[]any{
+					map[string]any{"author": "Balzac", "title": "T3", "pages": 300},
+					nil,
+					"not-a-book",
+				},
+			},
+		})
+		Expect(cPtrRow.AddOverride("books.[0].[0].author", "Zola")).NotTo(HaveOccurred())
+		Expect(cPtrRow.AddOverride("books.[0].[0].title", "NewT1")).NotTo(HaveOccurred())
+		Expect(cPtrRow.AddOverride("books.[1].[0].author", "Flaubert")).NotTo(HaveOccurred())
+		Expect(cPtrRow.InitConfig()).NotTo(HaveOccurred())
+		ptrMat := &BookPtrMatrix{}
+		Expect(cPtrRow.Unmarshal(ptrMat)).NotTo(HaveOccurred())
+		Expect(ptrMat.books).To(HaveLen(2))
+		Expect(ptrMat.books[0]).To(HaveLen(3))
+		Expect(ptrMat.books[0][0].author).To(Equal("Zola"))
+		Expect(*ptrMat.books[0][0].title).To(Equal("NewT1"))
+		Expect(b1.author).To(Equal("Hugo"))
+		Expect(*b1.title).To(Equal("T1"))
+		Expect(ptrMat.books[0][1]).To(BeIdenticalTo(b2))
+		Expect(ptrMat.books[0][2]).To(BeNil())
+		Expect(ptrMat.books[1]).To(HaveLen(2))
+		Expect(ptrMat.books[1][0].author).To(Equal("Flaubert"))
+		Expect(ptrMat.books[1][1]).To(BeNil())
+
+		// Pointer-slice error cases: whole-element override, nil-pointer override, invalid field override
+		cPtrWholeErr := config.NewConfigFor(map[string]any{"books": []any{[]*Book{b1}}})
+		Expect(cPtrWholeErr.AddOverride("books.[0].[0]", "bad")).NotTo(HaveOccurred())
+		Expect(cPtrWholeErr.InitConfig()).NotTo(HaveOccurred())
+		Expect(cPtrWholeErr.Unmarshal(&BookPtrMatrix{})).To(HaveOccurred())
+
+		cPtrNilTypedErr := config.NewConfigFor(map[string]any{"books": []any{[]*Book{nil}}})
+		Expect(cPtrNilTypedErr.AddOverride("books.[0].[0].author", "Zola")).NotTo(HaveOccurred())
+		Expect(cPtrNilTypedErr.InitConfig()).NotTo(HaveOccurred())
+		Expect(cPtrNilTypedErr.Unmarshal(&BookPtrMatrix{})).To(HaveOccurred())
+
+		cPtrNilUntypedErr := config.NewConfigFor(map[string]any{"books": []any{[]any{nil}}})
+		Expect(cPtrNilUntypedErr.AddOverride("books.[0].[0].author", "Zola")).NotTo(HaveOccurred())
+		Expect(cPtrNilUntypedErr.InitConfig()).NotTo(HaveOccurred())
+		Expect(cPtrNilUntypedErr.Unmarshal(&BookPtrMatrix{})).To(HaveOccurred())
+
+		cPtrFieldErr := config.NewConfigFor(map[string]any{"books": []any{[]*Book{b1}}})
+		Expect(cPtrFieldErr.AddOverride("books.[0].[0].pages", "bad")).NotTo(HaveOccurred())
+		Expect(cPtrFieldErr.InitConfig()).NotTo(HaveOccurred())
+		Expect(cPtrFieldErr.Unmarshal(&BookPtrMatrix{})).To(HaveOccurred())
+
+		cPtrObjErr := config.NewConfigFor(map[string]any{"books": []any{[]any{map[string]any{"pages": 1}}}})
+		Expect(cPtrObjErr.AddOverride("books.[0].[0].pages", "bad")).NotTo(HaveOccurred())
+		Expect(cPtrObjErr.InitConfig()).NotTo(HaveOccurred())
+		Expect(cPtrObjErr.Unmarshal(&BookPtrMatrix{})).To(HaveOccurred())
+	})
+
+	It("supports typed string-keyed maps in GetConfigValue, staged GetSubConfig on typed slice rows, and DAG clone memoization", func() {
+		// 1. Typed string-keyed maps in GetConfigValue (including nested typed maps and missing keys)
+		c := config.NewConfigFor(map[string]any{
+			"maps":   []any{[]map[string]string{{"a": "1"}}},
+			"nested": []any{map[string]map[string]string{"x": {"y": "val"}}},
+			"matrix": []any{[]string{"a", "b"}},
+		})
+		Expect(c.AddOverride("maps.[0].[0].a", "override")).NotTo(HaveOccurred())
+		Expect(c.AddOverride("matrix.[+0].[01]", "z")).NotTo(HaveOccurred())
+		Expect(c.InitConfig()).NotTo(HaveOccurred())
+
+		vMap, err := c.GetConfigValue("maps.[0].[0].a")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(vMap).To(Equal("override"))
+
+		vNested, err := c.GetConfigValue("nested.[0].x.y")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(vNested).To(Equal("val"))
+
+		_, err = c.GetConfigValue("nested.[0].x.missing")
+		Expect(err).To(HaveOccurred())
+
+		// 2. Staged GetSubConfig through typed slice rows preserves wrapped key and index metadata
+		sub, err := c.GetSubConfig("matrix.[0]")
+		Expect(err).NotTo(HaveOccurred())
+		stagedVal, err := sub.GetConfigValue("0.[1]")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(stagedVal).To(Equal("z"))
+
+		// 3. Shared DAG reuses completed clones within a single clone operation without exponential blowup
+		leaf := []string{"a"}
+		var level any = leaf
+		for range 22 {
+			level = []any{level, level}
+		}
+		clonedDAG := config.DeepCloneMap(map[string]any{"root": level})
+		rootPair := clonedDAG["root"].([]any)
+		Expect(reflect.ValueOf(rootPair[0]).Pointer()).To(Equal(reflect.ValueOf(rootPair[1]).Pointer()))
+		Expect(reflect.ValueOf(rootPair[0]).Pointer()).NotTo(Equal(reflect.ValueOf(level.([]any)[0]).Pointer()))
 	})
 })
