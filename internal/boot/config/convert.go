@@ -56,15 +56,19 @@ func (this *Config) convertFromString(val string, t reflect.Type) (reflect.Value
 	if t == reflect.TypeFor[[]byte]() {
 		return reflect.ValueOf([]byte(val)), nil
 	}
-	if unmarshaler, ok := reflect.New(this.pointerTo(t).Elem()).Interface().(encoding.TextUnmarshaler); ok {
+	elemType := this.pointerTo(t).Elem()
+	target := reflect.New(elemType)
+	if unmarshaler, ok := target.Interface().(encoding.TextUnmarshaler); ok {
+		if elemType.Kind() == reflect.Map && elemType.Implements(textUnmarshalerType) {
+			target.Elem().Set(reflect.MakeMap(elemType))
+		}
 		if err := unmarshaler.UnmarshalText([]byte(val)); err != nil {
 			return reflect.Value{}, NewErrorFrom(err)
 		}
-		v := reflect.ValueOf(unmarshaler)
 		if t.Kind() == reflect.Pointer {
-			return v, nil
+			return target, nil
 		}
-		return v.Elem(), nil
+		return target.Elem(), nil
 	}
 	if t.Kind() == reflect.String {
 		return reflect.ValueOf(val).Convert(t), nil

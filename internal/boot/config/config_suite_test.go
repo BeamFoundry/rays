@@ -137,6 +137,17 @@ func (m *TextMap) UnmarshalText(text []byte) error {
 	return nil
 }
 
+type ValueTextMap map[string]string
+
+func (m ValueTextMap) UnmarshalText(text []byte) error {
+	k, v, ok := strings.Cut(string(text), "=")
+	if !ok {
+		return errors.New("invalid key=value pair")
+	}
+	m[k] = v
+	return nil
+}
+
 //go:embed testdata/*
 var testdata embed.FS
 
@@ -2131,6 +2142,18 @@ var _ = Describe("config", func() {
 			{"a": "b"},
 			{"x": "z"},
 		}))
+
+		type ValueTextMapSliceTarget struct {
+			items []ValueTextMap
+		}
+		valMapTarget := &ValueTextMapSliceTarget{}
+		cValMap := config.NewConfigFor(map[string]any{
+			"items": []any{"k=v"},
+		})
+		Expect(cValMap.AddOverride("items.[0]", "a=b")).NotTo(HaveOccurred())
+		Expect(cValMap.InitConfig()).NotTo(HaveOccurred())
+		Expect(cValMap.Unmarshal(valMapTarget)).NotTo(HaveOccurred())
+		Expect(valMapTarget.items).To(Equal([]ValueTextMap{{"a": "b"}}))
 	})
 
 	It("matches numeric slice index aliases like [01] and prioritizes canonical [1] deterministically", func() {
@@ -2150,6 +2173,7 @@ var _ = Describe("config", func() {
 		// Unmarshal with only [01].released (without whole-element override)
 		cAliasUnmarshal := config.NewConfigFor(favoritesList)
 		Expect(cAliasUnmarshal.AddOverride("favorites.books.[01].released", "false")).NotTo(HaveOccurred())
+		Expect(cAliasUnmarshal.AddOverride("favorites.books.[-1].released", "false")).NotTo(HaveOccurred())
 		Expect(cAliasUnmarshal.AddOverride("favorites.books.foo.released", "false")).NotTo(HaveOccurred())
 		Expect(cAliasUnmarshal.AddOverride("favorites.other.key", "val")).NotTo(HaveOccurred())
 		Expect(cAliasUnmarshal.InitConfig()).NotTo(HaveOccurred())
@@ -2172,6 +2196,34 @@ var _ = Describe("config", func() {
 		Expect(cTok.Unmarshal(tokTarget)).NotTo(HaveOccurred())
 		Expect(tokTarget.tokens).To(Equal([]FailingTextUnmarshaler{{val: "blue"}, {val: "yellow"}}))
 
+		// Multiple non-canonical aliases resolve deterministically (lexicographically smallest "[+1]" < "[01]")
+		for range 20 {
+			cTie := config.NewConfigFor(favoritesList)
+			Expect(cTie.AddOverride("favorites.books.[01].author", "Alias01")).NotTo(HaveOccurred())
+			Expect(cTie.AddOverride("favorites.books.[+1].author", "AliasPlus1")).NotTo(HaveOccurred())
+			Expect(cTie.InitConfig()).NotTo(HaveOccurred())
+
+			author, err := cTie.GetConfigValue("favorites.books.1.author")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(author).To(Equal("AliasPlus1"))
+
+			tieElems := &BookElemsSlice{}
+			subTie, err := cTie.GetSubConfig("favorites")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(subTie.Unmarshal(tieElems)).NotTo(HaveOccurred())
+			Expect(tieElems.books[1].author).To(Equal("AliasPlus1"))
+
+			tokTieTarget := &TokenSliceTarget{}
+			cTokTie := config.NewConfigFor(map[string]any{
+				"tokens": []any{"blue", "red"},
+			})
+			Expect(cTokTie.AddOverride("tokens.[01]", "yellow")).NotTo(HaveOccurred())
+			Expect(cTokTie.AddOverride("tokens.[+1]", "green")).NotTo(HaveOccurred())
+			Expect(cTokTie.InitConfig()).NotTo(HaveOccurred())
+			Expect(cTokTie.Unmarshal(tokTieTarget)).NotTo(HaveOccurred())
+			Expect(tokTieTarget.tokens).To(Equal([]FailingTextUnmarshaler{{val: "blue"}, {val: "green"}}))
+		}
+
 		// Canonical [1] deterministically wins over both [+1] and [01] aliases
 		for range 20 {
 			cPrec := config.NewConfigFor(favoritesList)
@@ -2189,6 +2241,17 @@ var _ = Describe("config", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(subPrec.Unmarshal(precElems)).NotTo(HaveOccurred())
 			Expect(precElems.books[1].author).To(Equal("Canonical"))
+
+			tokPrecTarget := &TokenSliceTarget{}
+			cTokPrec := config.NewConfigFor(map[string]any{
+				"tokens": []any{"blue", "red"},
+			})
+			Expect(cTokPrec.AddOverride("tokens.[01]", "yellow")).NotTo(HaveOccurred())
+			Expect(cTokPrec.AddOverride("tokens.[+1]", "green")).NotTo(HaveOccurred())
+			Expect(cTokPrec.AddOverride("tokens.[1]", "purple")).NotTo(HaveOccurred())
+			Expect(cTokPrec.InitConfig()).NotTo(HaveOccurred())
+			Expect(cTokPrec.Unmarshal(tokPrecTarget)).NotTo(HaveOccurred())
+			Expect(tokPrecTarget.tokens).To(Equal([]FailingTextUnmarshaler{{val: "blue"}, {val: "purple"}}))
 		}
 	})
 

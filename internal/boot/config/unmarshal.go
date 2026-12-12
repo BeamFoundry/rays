@@ -131,9 +131,9 @@ func (this *Config) unmarshalSliceField(field *reflect.StructField, target refle
 
 	elemType := field.Type.Elem()
 	slice := reflect.MakeSlice(field.Type, 0, len(vals))
-	fieldPrefix := this.normalizeOverrideSegment(key)
+	sliceOverrides := this.buildSliceOverrideIndex(key)
 	for i, v := range vals {
-		if o, ok := this.sliceElementOverride(fieldPrefix, i); ok {
+		if o, ok := sliceOverrides.elements[i]; ok {
 			if this.isNestedMap(elemType) || this.isNestedStruct(elemType) {
 				return NewError(conversionErrorName, fmt.Sprintf("cannot convert value of type %T to %v", o, elemType))
 			}
@@ -141,7 +141,7 @@ func (this *Config) unmarshalSliceField(field *reflect.StructField, target refle
 		}
 		switch {
 		case elemType.Kind() == reflect.Struct && (this.isNestedStruct(elemType) || this.isMapValue(v)):
-			elem, ok, err := this.unmarshalSliceStructElement(key, i, v, elemType)
+			elem, ok, err := this.unmarshalSliceStructElement(sliceOverrides, i, v, elemType)
 			if err != nil {
 				return err
 			}
@@ -149,7 +149,7 @@ func (this *Config) unmarshalSliceField(field *reflect.StructField, target refle
 				slice = reflect.Append(slice, elem)
 			}
 		case elemType.Kind() == reflect.Map && (this.isNestedMap(elemType) || this.isMapValue(v)):
-			elem, ok, err := this.unmarshalSliceMapElement(key, i, v, elemType)
+			elem, ok, err := this.unmarshalSliceMapElement(sliceOverrides, i, v, elemType)
 			if err != nil {
 				return err
 			}
@@ -169,8 +169,8 @@ func (this *Config) unmarshalSliceField(field *reflect.StructField, target refle
 }
 
 // unmarshalSliceStructElement unmarshals a single map entry from a configuration slice into a struct element,
-// supporting util.MapEntry shorthand and index-scoped overrides.
-func (this *Config) unmarshalSliceStructElement(key string, idx int, raw any, elemType reflect.Type) (reflect.Value, bool, Error) {
+// supporting util.MapEntry shorthand and pre-indexed overrides.
+func (this *Config) unmarshalSliceStructElement(sliceOverrides *sliceOverrideIndex, idx int, raw any, elemType reflect.Type) (reflect.Value, bool, Error) {
 	c, ok := raw.(map[string]any)
 	if !ok {
 		return reflect.Value{}, false, nil
@@ -186,7 +186,7 @@ func (this *Config) unmarshalSliceStructElement(key string, idx int, raw any, el
 		s.config.PutAll(NewHashMapFor(c))
 	}
 
-	this.copySliceIndexOverrides(s, key, idx)
+	this.applySliceIndexOverrides(s, sliceOverrides, idx)
 
 	e := reflect.New(elemType)
 	if err := s.unmarshal(e.Interface()); err != nil {
@@ -196,8 +196,8 @@ func (this *Config) unmarshalSliceStructElement(key string, idx int, raw any, el
 }
 
 // unmarshalSliceMapElement unmarshals a single map entry from a configuration slice into a typed map element,
-// applying index-scoped overrides.
-func (this *Config) unmarshalSliceMapElement(key string, idx int, raw any, elemType reflect.Type) (reflect.Value, bool, Error) {
+// applying pre-indexed overrides.
+func (this *Config) unmarshalSliceMapElement(sliceOverrides *sliceOverrideIndex, idx int, raw any, elemType reflect.Type) (reflect.Value, bool, Error) {
 	c, ok := raw.(map[string]any)
 	if !ok {
 		return reflect.Value{}, false, nil
@@ -206,7 +206,7 @@ func (this *Config) unmarshalSliceMapElement(key string, idx int, raw any, elemT
 	s := this.newChildConfig()
 	s.config.PutAll(NewHashMapFor(c))
 
-	this.copySliceIndexOverrides(s, key, idx)
+	this.applySliceIndexOverrides(s, sliceOverrides, idx)
 
 	m, err := s.unmarshalMapScalarValues(elemType)
 	if err != nil {
