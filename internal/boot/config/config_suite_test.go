@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"io/fs"
 	"math"
+	"net"
+	"reflect"
+	"strings"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -122,6 +125,48 @@ func (f *FailingTextUnmarshaler) UnmarshalText(text []byte) error {
 		return errors.New("cannot unmarshal text")
 	}
 	f.val = string(text)
+	return nil
+}
+
+type TextMap map[string]string
+
+func (m *TextMap) UnmarshalText(text []byte) error {
+	k, v, ok := strings.Cut(string(text), "=")
+	if !ok {
+		return errors.New("invalid key=value pair")
+	}
+	*m = TextMap{k: v}
+	return nil
+}
+
+type ValueTextMap map[string]string
+
+func (m ValueTextMap) UnmarshalText(text []byte) error {
+	k, v, ok := strings.Cut(string(text), "=")
+	if !ok {
+		return errors.New("invalid key=value pair")
+	}
+	m[k] = v
+	return nil
+}
+
+type NonComparableKey struct {
+	Part any
+}
+
+func (k *NonComparableKey) UnmarshalText(text []byte) error {
+	k.Part = append([]byte(nil), text...)
+	return nil
+}
+
+type MutatingPtrTextMap map[string]string
+
+func (m *MutatingPtrTextMap) UnmarshalText(text []byte) error {
+	k, v, ok := strings.Cut(string(text), "=")
+	if !ok {
+		return errors.New("invalid key=value pair")
+	}
+	(*m)[k] = v
 	return nil
 }
 
@@ -1481,5 +1526,1995 @@ var _ = Describe("config", func() {
 			"app-v1.0.yaml":       "v1.0",
 			"my-app.yaml":         "app",
 		}))
+	})
+
+	It("creates independent validators per Config, shares parent validator in GetSubConfig, and preserves it across Clear and Reset", func() {
+		c1 := config.NewConfig()
+		c2 := config.NewConfig()
+		v1 := config.GetConfigValidator(c1)
+		v2 := config.GetConfigValidator(c2)
+		Expect(v1).NotTo(BeNil())
+		Expect(v2).NotTo(BeNil())
+		Expect(v1).NotTo(BeIdenticalTo(v2))
+
+		Expect(c1.LoadConfig(favorite)).NotTo(HaveOccurred())
+		Expect(c1.InitConfig()).NotTo(HaveOccurred())
+
+		sub, err := c1.GetSubConfig("favorite")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(config.GetConfigValidator(sub)).To(BeIdenticalTo(v1))
+
+		c1.Clear()
+		Expect(config.GetConfigValidator(c1)).To(BeIdenticalTo(v1))
+		c1.Reset()
+		Expect(config.GetConfigValidator(c1)).To(BeIdenticalTo(v1))
+	})
+
+	It("propagates overrides into nested maps and scalar maps", func() {
+		type Favorites struct {
+			favorites map[string]map[string]Book
+		}
+		elems := &Favorites{}
+		c := config.NewConfigFor(favorites)
+		Expect(c.AddOverride("favorites.books.germinal.author", "E. Zola")).NotTo(HaveOccurred())
+		Expect(c.InitConfig()).NotTo(HaveOccurred())
+		Expect(c.Unmarshal(elems)).NotTo(HaveOccurred())
+		Expect(elems.favorites["books"]["Germinal"].author).To(Equal("E. Zola"))
+
+		trans := &TranslationMap{}
+		cTrans := config.NewConfigFor(translations)
+		Expect(cTrans.AddOverride("translations.en.title", "Overridden Title")).NotTo(HaveOccurred())
+		Expect(cTrans.InitConfig()).NotTo(HaveOccurred())
+		sub, err := cTrans.GetSubConfig("translations")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(sub.Unmarshal(trans)).NotTo(HaveOccurred())
+		Expect(trans.en["title"]).To(Equal("Overridden Title"))
+	})
+
+	It("skips missing nested struct fields and non-map entries in nested maps", func() {
+		type OptionalNested struct {
+			book Book
+		}
+		target := &OptionalNested{
+			book: Book{pages: 1},
+		}
+		c := config.NewConfigFor(map[string]any{})
+		Expect(c.InitConfig()).NotTo(HaveOccurred())
+		Expect(c.Unmarshal(target)).NotTo(HaveOccurred())
+		Expect(target.book.pages).To(Equal(1))
+
+		type NestedMap struct {
+			groups map[string]map[string]string
+		}
+		nm := &NestedMap{}
+		cMap := config.NewConfigFor(map[string]any{
+			"groups": map[string]any{
+				"valid":   map[string]any{"k": "v"},
+				"invalid": "not-a-map",
+			},
+		})
+		Expect(cMap.InitConfig()).NotTo(HaveOccurred())
+		Expect(cMap.Unmarshal(nm)).NotTo(HaveOccurred())
+		Expect(nm.groups).To(HaveKey("valid"))
+		Expect(nm.groups).NotTo(HaveKey("invalid"))
+		Expect(nm.groups["valid"]["k"]).To(Equal("v"))
+	})
+
+	It("returns lookup errors for empty paths and out-of-bounds slice indices", func() {
+		c := config.NewConfigFor(favoritesList)
+		Expect(c.InitConfig()).NotTo(HaveOccurred())
+
+		_, err := c.GetSubConfig("")
+		Expect(err).To(HaveOccurred())
+		_, err = c.GetSubConfig("---")
+		Expect(err).To(HaveOccurred())
+		_, err = c.GetConfigValue("")
+		Expect(err).To(HaveOccurred())
+		_, err = c.GetConfigValue("---")
+		Expect(err).To(HaveOccurred())
+
+		author, err := c.GetConfigValue("favorites.books.[0].author")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(author).To(Equal("Victor Hugo"))
+
+		_, err = c.GetSubConfig("favorites.books.[5]")
+		Expect(err).To(HaveOccurred())
+		_, err = c.GetConfigValue("favorites.books.[5].author")
+		Expect(err).To(HaveOccurred())
+	})
+
+	It("rejects nil, typed-nil, and non-struct pointer targets in Unmarshal", func() {
+		c := config.NewConfigFor(lesmis)
+		Expect(c.InitConfig()).NotTo(HaveOccurred())
+
+		Expect(c.Unmarshal(nil)).To(HaveOccurred())
+		var nilBook *Book
+		Expect(c.Unmarshal(nilBook)).To(HaveOccurred())
+		Expect(c.Unmarshal(new(int))).To(HaveOccurred())
+	})
+
+	It("decodes string-backed and sequence-backed []byte fields", func() {
+		type BytePayload struct {
+			payload []byte
+			seq     []byte
+			missing []byte
+		}
+		target := &BytePayload{}
+		c := config.NewConfigFor(map[string]any{
+			"payload": "abc",
+			"seq":     []any{65, 66},
+		})
+		Expect(c.InitConfig()).NotTo(HaveOccurred())
+		Expect(c.Unmarshal(target)).NotTo(HaveOccurred())
+		Expect(target.payload).To(Equal([]byte("abc")))
+		Expect(target.seq).To(Equal([]byte{65, 66}))
+		Expect(target.missing).To(BeNil())
+
+		overridden := &BytePayload{}
+		cOver := config.NewConfigFor(map[string]any{
+			"seq": []any{65, 66},
+		})
+		Expect(cOver.AddOverride("seq", "xyz")).NotTo(HaveOccurred())
+		Expect(cOver.InitConfig()).NotTo(HaveOccurred())
+		Expect(cOver.Unmarshal(overridden)).NotTo(HaveOccurred())
+		Expect(overridden.seq).To(Equal([]byte("xyz")))
+	})
+
+	It("decodes TextUnmarshaler slice elements and pointer-receiver TextUnmarshaler map values", func() {
+		type TokenSliceTarget struct {
+			tokens []FailingTextUnmarshaler
+		}
+		sliceTarget := &TokenSliceTarget{}
+		cSlice := config.NewConfigFor(map[string]any{
+			"tokens": []any{"blue", "red"},
+		})
+		Expect(cSlice.InitConfig()).NotTo(HaveOccurred())
+		Expect(cSlice.Unmarshal(sliceTarget)).NotTo(HaveOccurred())
+		Expect(sliceTarget.tokens).To(Equal([]FailingTextUnmarshaler{{val: "blue"}, {val: "red"}}))
+
+		type TokenMapPtrTarget struct {
+			tokens map[string]*FailingTextUnmarshaler
+		}
+		mapTarget := &TokenMapPtrTarget{}
+		cMap := config.NewConfigFor(map[string]any{
+			"tokens": map[string]any{
+				"primary": "blue",
+			},
+		})
+		Expect(cMap.InitConfig()).NotTo(HaveOccurred())
+		Expect(cMap.Unmarshal(mapTarget)).NotTo(HaveOccurred())
+		Expect(mapTarget.tokens["primary"]).NotTo(BeNil())
+		Expect(mapTarget.tokens["primary"].val).To(Equal("blue"))
+	})
+
+	It("handles literal hyphenated map keys, skips non-map entries, and propagates nested map errors", func() {
+		type HyphenMaps struct {
+			structs  map[string]Book
+			pointers map[string]*Book
+			nested   map[string]map[string]any
+		}
+		target := &HyphenMaps{}
+		c := config.NewConfigFor(map[string]any{
+			"structs": map[string]any{
+				"eu-west-1": lesmis,
+				"skip-me":   "not-a-map",
+			},
+			"pointers": map[string]any{
+				"eu-west-1": germinal,
+				"empty":     nil,
+			},
+			"nested": map[string]any{
+				"eu-west-1": map[string]any{"zone": "a"},
+				"bad-slice": []any{"x"},
+			},
+		})
+		Expect(c.InitConfig()).NotTo(HaveOccurred())
+		Expect(c.Unmarshal(target)).NotTo(HaveOccurred())
+		Expect(target.structs).To(HaveKey("eu-west-1"))
+		Expect(target.structs).NotTo(HaveKey("skip-me"))
+		Expect(target.structs["eu-west-1"].author).To(Equal("Victor Hugo"))
+		Expect(target.pointers["eu-west-1"]).NotTo(BeNil())
+		Expect(target.pointers["eu-west-1"].author).To(Equal("Emile Zola"))
+		Expect(target.pointers).To(HaveKey("empty"))
+		Expect(target.pointers["empty"]).To(BeNil())
+		Expect(target.nested).To(HaveKey("eu-west-1"))
+		Expect(target.nested).NotTo(HaveKey("bad-slice"))
+
+		type NestedBoolMap struct {
+			groups map[string]map[string]bool
+		}
+		errTarget := &NestedBoolMap{}
+		cErr := config.NewConfigFor(map[string]any{
+			"groups": map[string]any{
+				"g1": map[string]any{"enabled": "invalid"},
+			},
+		})
+		Expect(cErr.InitConfig()).NotTo(HaveOccurred())
+		Expect(cErr.Unmarshal(errTarget)).To(HaveOccurred())
+		Expect(errTarget.groups).To(BeNil())
+	})
+
+	It("converts scalar and composite map keys and returns conversion errors before insertion", func() {
+		type PortMap struct {
+			ports map[uint16]string
+		}
+		okPorts := &PortMap{}
+		cOk := config.NewConfigFor(map[string]any{
+			"ports": map[string]any{"80": "http"},
+		})
+		Expect(cOk.InitConfig()).NotTo(HaveOccurred())
+		Expect(cOk.Unmarshal(okPorts)).NotTo(HaveOccurred())
+		Expect(okPorts.ports[80]).To(Equal("http"))
+
+		cBadScalar := config.NewConfigFor(map[string]any{
+			"ports": map[string]any{"http": "80"},
+		})
+		Expect(cBadScalar.InitConfig()).NotTo(HaveOccurred())
+		Expect(cBadScalar.Unmarshal(&PortMap{})).To(HaveOccurred())
+
+		type Region string
+		type RegionMaps struct {
+			structs  map[Region]Book
+			pointers map[Region]*Book
+			nested   map[Region]map[string]string
+		}
+		regionTarget := &RegionMaps{}
+		cRegion := config.NewConfigFor(map[string]any{
+			"structs": map[string]any{
+				"east": lesmis,
+			},
+			"pointers": map[string]any{
+				"east": germinal,
+				"none": nil,
+			},
+			"nested": map[string]any{
+				"east": map[string]any{"host": "db.local"},
+			},
+		})
+		Expect(cRegion.InitConfig()).NotTo(HaveOccurred())
+		Expect(cRegion.Unmarshal(regionTarget)).NotTo(HaveOccurred())
+		Expect(regionTarget.structs[Region("east")].author).To(Equal("Victor Hugo"))
+		Expect(regionTarget.pointers[Region("east")].author).To(Equal("Emile Zola"))
+		Expect(regionTarget.pointers[Region("none")]).To(BeNil())
+		Expect(regionTarget.nested[Region("east")]["host"]).To(Equal("db.local"))
+
+		type BadStructKey struct {
+			items map[uint16]Book
+		}
+		badStruct := &BadStructKey{}
+		cBadStruct := config.NewConfigFor(map[string]any{
+			"items": map[string]any{"bad": lesmis},
+		})
+		Expect(cBadStruct.InitConfig()).NotTo(HaveOccurred())
+		Expect(cBadStruct.Unmarshal(badStruct)).To(HaveOccurred())
+		Expect(badStruct.items).To(BeNil())
+
+		type BadPtrKey struct {
+			items map[uint16]*Book
+		}
+		badPtr := &BadPtrKey{}
+		cBadPtr := config.NewConfigFor(map[string]any{
+			"items": map[string]any{"bad": germinal},
+		})
+		Expect(cBadPtr.InitConfig()).NotTo(HaveOccurred())
+		Expect(cBadPtr.Unmarshal(badPtr)).To(HaveOccurred())
+		Expect(badPtr.items).To(BeNil())
+
+		type BadNestedKey struct {
+			items map[uint16]map[string]string
+		}
+		badNested := &BadNestedKey{}
+		cBadNested := config.NewConfigFor(map[string]any{
+			"items": map[string]any{"bad": map[string]any{"k": "v"}},
+		})
+		Expect(cBadNested.InitConfig()).NotTo(HaveOccurred())
+		Expect(cBadNested.Unmarshal(badNested)).To(HaveOccurred())
+		Expect(badNested.items).To(BeNil())
+	})
+
+	It("preserves object-form elements alongside text-form elements for TextUnmarshaler slices and pointer maps", func() {
+		type TokenSliceTarget struct {
+			tokens []FailingTextUnmarshaler
+		}
+		sliceTarget := &TokenSliceTarget{}
+		cSlice := config.NewConfigFor(map[string]any{
+			"tokens": []any{
+				map[string]any{"val": "blue"},
+				"red",
+			},
+		})
+		Expect(cSlice.InitConfig()).NotTo(HaveOccurred())
+		Expect(cSlice.Unmarshal(sliceTarget)).NotTo(HaveOccurred())
+		Expect(sliceTarget.tokens).To(Equal([]FailingTextUnmarshaler{{val: "blue"}, {val: "red"}}))
+
+		type TokenMapPtrTarget struct {
+			tokens map[string]*FailingTextUnmarshaler
+		}
+		mapTarget := &TokenMapPtrTarget{}
+		cMap := config.NewConfigFor(map[string]any{
+			"tokens": map[string]any{
+				"object":     map[string]any{"val": "blue"},
+				"text":       "red",
+				"overridden": "blue",
+				"empty":      nil,
+			},
+		})
+		Expect(cMap.AddOverride("tokens.overridden", "green")).NotTo(HaveOccurred())
+		Expect(cMap.InitConfig()).NotTo(HaveOccurred())
+		Expect(cMap.Unmarshal(mapTarget)).NotTo(HaveOccurred())
+		Expect(mapTarget.tokens["object"]).NotTo(BeNil())
+		Expect(mapTarget.tokens["object"].val).To(Equal("blue"))
+		Expect(mapTarget.tokens["text"]).NotTo(BeNil())
+		Expect(mapTarget.tokens["text"].val).To(Equal("red"))
+		Expect(mapTarget.tokens["overridden"]).NotTo(BeNil())
+		Expect(mapTarget.tokens["overridden"].val).To(Equal("green"))
+		Expect(mapTarget.tokens).To(HaveKey("empty"))
+		Expect(mapTarget.tokens["empty"]).To(BeNil())
+
+		badTokenMap := &TokenMapPtrTarget{}
+		cBadToken := config.NewConfigFor(map[string]any{
+			"tokens": map[string]any{"bad": "invalid"},
+		})
+		Expect(cBadToken.InitConfig()).NotTo(HaveOccurred())
+		Expect(cBadToken.Unmarshal(badTokenMap)).To(HaveOccurred())
+		Expect(badTokenMap.tokens).To(BeNil())
+	})
+
+	It("rejects duplicate converted map keys across scalar and composite maps", func() {
+		type StructPortMap struct {
+			items map[uint16]Book
+		}
+		structTarget := &StructPortMap{}
+		cStruct := config.NewConfigFor(map[string]any{
+			"items": map[string]any{
+				"80":  lesmis,
+				"080": germinal,
+			},
+		})
+		Expect(cStruct.InitConfig()).NotTo(HaveOccurred())
+		err := cStruct.Unmarshal(structTarget)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("duplicate map key"))
+		Expect(structTarget.items).To(BeNil())
+
+		type PtrPortMap struct {
+			items map[uint16]*Book
+		}
+		ptrTarget := &PtrPortMap{}
+		cPtr := config.NewConfigFor(map[string]any{
+			"items": map[string]any{
+				"80":  lesmis,
+				"080": germinal,
+			},
+		})
+		Expect(cPtr.InitConfig()).NotTo(HaveOccurred())
+		err = cPtr.Unmarshal(ptrTarget)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("duplicate map key"))
+		Expect(ptrTarget.items).To(BeNil())
+
+		nilPtrTarget := &PtrPortMap{}
+		cNilPtr := config.NewConfigFor(map[string]any{
+			"items": map[string]any{
+				"80":  nil,
+				"080": nil,
+			},
+		})
+		Expect(cNilPtr.InitConfig()).NotTo(HaveOccurred())
+		err = cNilPtr.Unmarshal(nilPtrTarget)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("duplicate map key"))
+		Expect(nilPtrTarget.items).To(BeNil())
+
+		type TokenPtrPortMap struct {
+			items map[uint16]*FailingTextUnmarshaler
+		}
+		tokenPtrTarget := &TokenPtrPortMap{}
+		cTokenPtr := config.NewConfigFor(map[string]any{
+			"items": map[string]any{
+				"80":  "blue",
+				"080": "red",
+			},
+		})
+		Expect(cTokenPtr.InitConfig()).NotTo(HaveOccurred())
+		err = cTokenPtr.Unmarshal(tokenPtrTarget)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("duplicate map key"))
+		Expect(tokenPtrTarget.items).To(BeNil())
+
+		type NestedPortMap struct {
+			items map[uint16]map[string]string
+		}
+		nestedTarget := &NestedPortMap{}
+		cNested := config.NewConfigFor(map[string]any{
+			"items": map[string]any{
+				"80":  map[string]any{"proto": "http"},
+				"080": map[string]any{"proto": "alt"},
+			},
+		})
+		Expect(cNested.InitConfig()).NotTo(HaveOccurred())
+		err = cNested.Unmarshal(nestedTarget)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("duplicate map key"))
+		Expect(nestedTarget.items).To(BeNil())
+
+		type ScalarPortMap struct {
+			items map[uint16]string
+		}
+		scalarTarget := &ScalarPortMap{}
+		cScalar := config.NewConfigFor(map[string]any{
+			"items": map[string]any{
+				"80":  "http",
+				"080": "alt",
+			},
+		})
+		Expect(cScalar.InitConfig()).NotTo(HaveOccurred())
+		err = cScalar.Unmarshal(scalarTarget)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("duplicate map key"))
+		Expect(scalarTarget.items).To(BeNil())
+	})
+
+	It("applies overrides for bracketed literal keys and numeric map keys", func() {
+		type OverrideMaps struct {
+			structs  map[string]Book
+			pointers map[string]*Book
+			nested   map[string]map[string]string
+			ports    map[uint16]string
+		}
+		target := &OverrideMaps{}
+		c := config.NewConfigFor(map[string]any{
+			"structs": map[string]any{
+				"eu-west-1": lesmis,
+			},
+			"pointers": map[string]any{
+				"eu-west-1": germinal,
+			},
+			"nested": map[string]any{
+				"eu-west-1": map[string]any{"zone": "a"},
+			},
+			"ports": map[string]any{
+				"80": "http",
+			},
+		})
+		Expect(c.AddOverride("structs.[eu-west-1].author", "Override Struct")).NotTo(HaveOccurred())
+		Expect(c.AddOverride("pointers.[eu-west-1].author", "Override Pointer")).NotTo(HaveOccurred())
+		Expect(c.AddOverride("nested.[eu-west-1].zone", "b")).NotTo(HaveOccurred())
+		Expect(c.AddOverride("ports.80", "web")).NotTo(HaveOccurred())
+		Expect(c.InitConfig()).NotTo(HaveOccurred())
+		Expect(c.Unmarshal(target)).NotTo(HaveOccurred())
+
+		Expect(target.structs["eu-west-1"].author).To(Equal("Override Struct"))
+		Expect(target.pointers["eu-west-1"].author).To(Equal("Override Pointer"))
+		Expect(target.nested["eu-west-1"]["zone"]).To(Equal("b"))
+		Expect(target.ports[80]).To(Equal("web"))
+
+		portVal, err := c.GetConfigValue("ports.80")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(portVal).To(Equal("web"))
+	})
+
+	It("validates full configuration paths consistently across AddOverride, GetSubConfig, and GetConfigValue", func() {
+		c := config.NewConfigFor(map[string]any{
+			"port":        "80",
+			"-port":       "90",
+			"eu-west-1":   "ireland",
+			"server.port": map[string]any{"host": "localhost"},
+		})
+
+		for _, invalid := range []string{"", ".", ".port", "port.", "a..b", "[]", "[port", "port]", "[a]b", "[a[b]]", "-port"} {
+			Expect(c.AddOverride(invalid, "x")).To(HaveOccurred(), invalid)
+			_, err := c.GetConfigValue(invalid)
+			Expect(err).To(HaveOccurred(), invalid)
+			_, err = c.GetSubConfig(invalid)
+			Expect(err).To(HaveOccurred(), invalid)
+		}
+
+		Expect(c.AddOverride("[server.port].host", "127.0.0.1")).NotTo(HaveOccurred())
+		Expect(c.InitConfig()).NotTo(HaveOccurred())
+
+		v, err := c.GetConfigValue("port")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(v).To(Equal("80"))
+
+		v, err = c.GetConfigValue("[-port]")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(v).To(Equal("90"))
+
+		v, err = c.GetConfigValue("[eu-west-1]")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(v).To(Equal("ireland"))
+
+		v, err = c.GetConfigValue("[server.port].host")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(v).To(Equal("127.0.0.1"))
+	})
+
+	It("preserves literal brackets in raw map keys and distinguishes leading-zero keys while canonicalizing [+1] slice indices", func() {
+		type RawKeyMaps struct {
+			regions map[string]string
+			codes   map[string]string
+		}
+		target := &RawKeyMaps{}
+		c := config.NewConfigFor(map[string]any{
+			"regions": map[string]any{
+				"east":   "a",
+				"[east]": "b",
+			},
+			"codes": map[string]any{
+				"01":   "leading-zero",
+				"1":    "one",
+				"+1":   "plus-one",
+				"+01":  "plus-leading-zero",
+				"+abc": "plus-alpha",
+			},
+		})
+		Expect(c.AddOverride("regions.east", "override-a")).NotTo(HaveOccurred())
+		Expect(c.AddOverride("codes.01", "override-01")).NotTo(HaveOccurred())
+		Expect(c.AddOverride("codes.1", "override-1")).NotTo(HaveOccurred())
+		Expect(c.InitConfig()).NotTo(HaveOccurred())
+		Expect(c.Unmarshal(target)).NotTo(HaveOccurred())
+
+		Expect(target.regions["east"]).To(Equal("override-a"))
+		Expect(target.regions["[east]"]).To(Equal("b"))
+		Expect(target.codes["01"]).To(Equal("override-01"))
+		Expect(target.codes["1"]).To(Equal("override-1"))
+		Expect(target.codes["+1"]).To(Equal("plus-one"))
+		Expect(target.codes["+01"]).To(Equal("plus-leading-zero"))
+		Expect(target.codes["+abc"]).To(Equal("plus-alpha"))
+
+		plusOneVal, err := c.GetConfigValue("codes.[+1]")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(plusOneVal).To(Equal("plus-one"))
+
+		cPlus := config.NewConfigFor(map[string]any{
+			"codes": map[string]any{
+				"1":  "one",
+				"+1": "plus-one",
+			},
+		})
+		Expect(cPlus.AddOverride("codes.[+1]", "override-plus-1")).NotTo(HaveOccurred())
+		Expect(cPlus.InitConfig()).NotTo(HaveOccurred())
+		v1, err := cPlus.GetConfigValue("codes.1")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(v1).To(Equal("one"))
+		vPlus1, err := cPlus.GetConfigValue("codes.[+1]")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(vPlus1).To(Equal("override-plus-1"))
+
+		elems := &BookElemsSlice{}
+		cSlice := config.NewConfigFor(favoritesList)
+		Expect(cSlice.AddOverride("favorites.books.[+1].released", "false")).NotTo(HaveOccurred())
+		Expect(cSlice.AddOverride("favorites.books.[0].author", "V. Hugo")).NotTo(HaveOccurred())
+		Expect(cSlice.InitConfig()).NotTo(HaveOccurred())
+
+		released, err := cSlice.GetConfigValue("favorites.books.[+1].released")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(released).To(Equal("false"))
+		releasedCanonical, err := cSlice.GetConfigValue("favorites.books.1.released")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(releasedCanonical).To(Equal("false"))
+		author0, err := cSlice.GetConfigValue("favorites.books.[+0].author")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(author0).To(Equal("V. Hugo"))
+
+		sub, err := cSlice.GetSubConfig("favorites")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(sub.Unmarshal(elems)).NotTo(HaveOccurred())
+		Expect(elems.books[0].author).To(Equal("V. Hugo"))
+		Expect(elems.books[1].released).To(BeFalse())
+	})
+
+	It("applies exact indexed slice element overrides while preserving field-scoped overrides", func() {
+		type TokenSliceTarget struct {
+			tokens []FailingTextUnmarshaler
+		}
+		target := &TokenSliceTarget{}
+		c := config.NewConfigFor(map[string]any{
+			"tokens": []any{
+				"blue",
+				map[string]any{"val": "red"},
+				map[string]any{"val": "purple"},
+			},
+		})
+		Expect(c.AddOverride("tokens.[+0]", "green")).NotTo(HaveOccurred())
+		Expect(c.AddOverride("tokens.[1].val", "yellow")).NotTo(HaveOccurred())
+		Expect(c.AddOverride("tokens.[2]", "orange")).NotTo(HaveOccurred())
+		Expect(c.InitConfig()).NotTo(HaveOccurred())
+		Expect(c.Unmarshal(target)).NotTo(HaveOccurred())
+		Expect(target.tokens).To(Equal([]FailingTextUnmarshaler{
+			{val: "green"},
+			{val: "yellow"},
+			{val: "orange"},
+		}))
+
+		badStructSlice := &BookElemsSlice{}
+		cBadStruct := config.NewConfigFor(favoritesList)
+		Expect(cBadStruct.AddOverride("favorites.books.[0]", "not-a-book")).NotTo(HaveOccurred())
+		Expect(cBadStruct.InitConfig()).NotTo(HaveOccurred())
+		subStruct, err := cBadStruct.GetSubConfig("favorites")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(subStruct.Unmarshal(badStructSlice)).To(HaveOccurred())
+
+		badMapSlice := &BookElemsMap{}
+		cBadMap := config.NewConfigFor(favoritesListElems)
+		Expect(cBadMap.AddOverride("favorites.books.[0]", "not-a-map")).NotTo(HaveOccurred())
+		Expect(cBadMap.InitConfig()).NotTo(HaveOccurred())
+		subMap, err := cBadMap.GetSubConfig("favorites")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(subMap.Unmarshal(badMapSlice)).To(HaveOccurred())
+
+		type TextMapSliceTarget struct {
+			items []TextMap
+		}
+		textMapTarget := &TextMapSliceTarget{}
+		cTextMap := config.NewConfigFor(map[string]any{
+			"items": []any{
+				map[string]any{"k": "orig"},
+				"a=b",
+				map[string]any{"x": "y"},
+			},
+		})
+		Expect(cTextMap.AddOverride("items.[0]", "k=overridden")).NotTo(HaveOccurred())
+		Expect(cTextMap.AddOverride("items.[2].x", "z")).NotTo(HaveOccurred())
+		Expect(cTextMap.InitConfig()).NotTo(HaveOccurred())
+		Expect(cTextMap.Unmarshal(textMapTarget)).NotTo(HaveOccurred())
+		Expect(textMapTarget.items).To(Equal([]TextMap{
+			{"k": "overridden"},
+			{"a": "b"},
+			{"x": "z"},
+		}))
+
+		type ValueTextMapSliceTarget struct {
+			items []ValueTextMap
+		}
+		valMapTarget := &ValueTextMapSliceTarget{}
+		cValMap := config.NewConfigFor(map[string]any{
+			"items": []any{"k=v"},
+		})
+		Expect(cValMap.AddOverride("items.[0]", "a=b")).NotTo(HaveOccurred())
+		Expect(cValMap.InitConfig()).NotTo(HaveOccurred())
+		Expect(cValMap.Unmarshal(valMapTarget)).NotTo(HaveOccurred())
+		Expect(valMapTarget.items).To(Equal([]ValueTextMap{{"a": "b"}}))
+	})
+
+	It("matches numeric slice index aliases like [01] and prioritizes canonical [1] deterministically", func() {
+		// Numeric alias [01] matches slice position 1 in both GetConfigValue and Unmarshal
+		elems := &BookElemsSlice{}
+		cAlias := config.NewConfigFor(favoritesList)
+		Expect(cAlias.AddOverride("favorites.books.[01].released", "false")).NotTo(HaveOccurred())
+		Expect(cAlias.AddOverride("favorites.books.foo.released", "false")).NotTo(HaveOccurred())
+		Expect(cAlias.AddOverride("favorites.books.[01]", "ignored-by-prefix")).NotTo(HaveOccurred())
+		Expect(cAlias.AddOverride("other.key", "val")).NotTo(HaveOccurred())
+		Expect(cAlias.InitConfig()).NotTo(HaveOccurred())
+
+		released, err := cAlias.GetConfigValue("favorites.books.1.released")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(released).To(Equal("false"))
+
+		// Unmarshal with only [01].released (without whole-element override)
+		cAliasUnmarshal := config.NewConfigFor(favoritesList)
+		Expect(cAliasUnmarshal.AddOverride("favorites.books.[01].released", "false")).NotTo(HaveOccurred())
+		Expect(cAliasUnmarshal.AddOverride("favorites.books.[-1].released", "false")).NotTo(HaveOccurred())
+		Expect(cAliasUnmarshal.AddOverride("favorites.books.foo.released", "false")).NotTo(HaveOccurred())
+		Expect(cAliasUnmarshal.AddOverride("favorites.other.key", "val")).NotTo(HaveOccurred())
+		Expect(cAliasUnmarshal.InitConfig()).NotTo(HaveOccurred())
+		subAlias, err := cAliasUnmarshal.GetSubConfig("favorites")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(subAlias.Unmarshal(elems)).NotTo(HaveOccurred())
+		Expect(elems.books[1].released).To(BeFalse())
+
+		// Whole-element alias [01] matches slice position 1
+		type TokenSliceTarget struct {
+			tokens []FailingTextUnmarshaler
+		}
+		tokTarget := &TokenSliceTarget{}
+		cTok := config.NewConfigFor(map[string]any{
+			"tokens": []any{"blue", "red"},
+		})
+		Expect(cTok.AddOverride("other.key", "val")).NotTo(HaveOccurred())
+		Expect(cTok.AddOverride("tokens.[01]", "yellow")).NotTo(HaveOccurred())
+		Expect(cTok.InitConfig()).NotTo(HaveOccurred())
+		Expect(cTok.Unmarshal(tokTarget)).NotTo(HaveOccurred())
+		Expect(tokTarget.tokens).To(Equal([]FailingTextUnmarshaler{{val: "blue"}, {val: "yellow"}}))
+
+		// Multiple non-canonical aliases resolve deterministically (lexicographically smallest "[+1]" < "[01]")
+		for range 20 {
+			cTie := config.NewConfigFor(favoritesList)
+			Expect(cTie.AddOverride("favorites.books.[01].author", "Alias01")).NotTo(HaveOccurred())
+			Expect(cTie.AddOverride("favorites.books.[+1].author", "AliasPlus1")).NotTo(HaveOccurred())
+			Expect(cTie.InitConfig()).NotTo(HaveOccurred())
+
+			author, err := cTie.GetConfigValue("favorites.books.1.author")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(author).To(Equal("AliasPlus1"))
+
+			tieElems := &BookElemsSlice{}
+			subTie, err := cTie.GetSubConfig("favorites")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(subTie.Unmarshal(tieElems)).NotTo(HaveOccurred())
+			Expect(tieElems.books[1].author).To(Equal("AliasPlus1"))
+
+			tokTieTarget := &TokenSliceTarget{}
+			cTokTie := config.NewConfigFor(map[string]any{
+				"tokens": []any{"blue", "red"},
+			})
+			Expect(cTokTie.AddOverride("tokens.[01]", "yellow")).NotTo(HaveOccurred())
+			Expect(cTokTie.AddOverride("tokens.[+1]", "green")).NotTo(HaveOccurred())
+			Expect(cTokTie.InitConfig()).NotTo(HaveOccurred())
+			Expect(cTokTie.Unmarshal(tokTieTarget)).NotTo(HaveOccurred())
+			Expect(tokTieTarget.tokens).To(Equal([]FailingTextUnmarshaler{{val: "blue"}, {val: "green"}}))
+		}
+
+		// Canonical [1] deterministically wins over both [+1] and [01] aliases
+		for range 20 {
+			cPrec := config.NewConfigFor(favoritesList)
+			Expect(cPrec.AddOverride("favorites.books.[01].author", "Alias01")).NotTo(HaveOccurred())
+			Expect(cPrec.AddOverride("favorites.books.[+1].author", "AliasPlus1")).NotTo(HaveOccurred())
+			Expect(cPrec.AddOverride("favorites.books.[1].author", "Canonical")).NotTo(HaveOccurred())
+			Expect(cPrec.InitConfig()).NotTo(HaveOccurred())
+
+			author, err := cPrec.GetConfigValue("favorites.books.[+1].author")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(author).To(Equal("Canonical"))
+
+			precElems := &BookElemsSlice{}
+			subPrec, err := cPrec.GetSubConfig("favorites")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(subPrec.Unmarshal(precElems)).NotTo(HaveOccurred())
+			Expect(precElems.books[1].author).To(Equal("Canonical"))
+
+			tokPrecTarget := &TokenSliceTarget{}
+			cTokPrec := config.NewConfigFor(map[string]any{
+				"tokens": []any{"blue", "red"},
+			})
+			Expect(cTokPrec.AddOverride("tokens.[01]", "yellow")).NotTo(HaveOccurred())
+			Expect(cTokPrec.AddOverride("tokens.[+1]", "green")).NotTo(HaveOccurred())
+			Expect(cTokPrec.AddOverride("tokens.[1]", "purple")).NotTo(HaveOccurred())
+			Expect(cTokPrec.InitConfig()).NotTo(HaveOccurred())
+			Expect(cTokPrec.Unmarshal(tokPrecTarget)).NotTo(HaveOccurred())
+			Expect(tokPrecTarget.tokens).To(Equal([]FailingTextUnmarshaler{{val: "blue"}, {val: "purple"}}))
+		}
+	})
+
+	It("resolves multi-level slice override precedence consistently across GetConfigValue, staged GetSubConfig, and recursive Unmarshal", func() {
+		type NestedGroup struct {
+			items []Book
+		}
+		type NestedRoot struct {
+			groups []NestedGroup
+		}
+		nestedData := map[string]any{
+			"groups": []any{
+				map[string]any{"items": []any{lesmis, germinal}},
+				map[string]any{"items": []any{lesmis, germinal}},
+			},
+		}
+
+		cases := []struct {
+			name      string
+			overrides map[string]string
+			expected  string
+		}{
+			{
+				name: "outer canonical beats outer alias even when inner is canonical on alias",
+				overrides: map[string]string{
+					"groups.[1].items.[+1].author": "OuterCanonical",
+					"groups.[01].items.[1].author": "InnerCanonical",
+				},
+				expected: "OuterCanonical",
+			},
+			{
+				name: "outer canonical beats outer alias with identical inner alias",
+				overrides: map[string]string{
+					"groups.[1].items.[+1].author":  "OuterCanonical",
+					"groups.[01].items.[+1].author": "OuterAlias",
+				},
+				expected: "OuterCanonical",
+			},
+			{
+				name: "same outer alias defers to inner canonical over inner alias",
+				overrides: map[string]string{
+					"groups.[+1].items.[1].author":  "InnerCanonical",
+					"groups.[+1].items.[01].author": "InnerAlias",
+				},
+				expected: "InnerCanonical",
+			},
+			{
+				name: "outer alias tie-breaker prefers lexicographically smaller token",
+				overrides: map[string]string{
+					"groups.[+1].items.[1].author": "OuterPlus",
+					"groups.[01].items.[1].author": "OuterZero",
+				},
+				expected: "OuterPlus",
+			},
+		}
+
+		for _, tc := range cases {
+			for range 10 {
+				c := config.NewConfigFor(nestedData)
+				for k, v := range tc.overrides {
+					Expect(c.AddOverride(k, v)).NotTo(HaveOccurred(), tc.name)
+				}
+				Expect(c.InitConfig()).NotTo(HaveOccurred(), tc.name)
+
+				// 1. Complete GetConfigValue traversal
+				directVal, err := c.GetConfigValue("groups.[1].items.[1].author")
+				Expect(err).NotTo(HaveOccurred(), tc.name)
+				Expect(directVal).To(Equal(tc.expected), tc.name)
+
+				// 2. Staged GetSubConfig traversal
+				stage1, err := c.GetSubConfig("groups.[1]")
+				Expect(err).NotTo(HaveOccurred(), tc.name)
+				stagedVal, err := stage1.GetConfigValue("items.[1].author")
+				Expect(err).NotTo(HaveOccurred(), tc.name)
+				Expect(stagedVal).To(Equal(tc.expected), tc.name)
+
+				stage2, err := stage1.GetSubConfig("items.[1]")
+				Expect(err).NotTo(HaveOccurred(), tc.name)
+				stagedLeaf, err := stage2.GetConfigValue("author")
+				Expect(err).NotTo(HaveOccurred(), tc.name)
+				Expect(stagedLeaf).To(Equal(tc.expected), tc.name)
+
+				// 3. Recursive Unmarshal traversal
+				root := &NestedRoot{}
+				Expect(c.Unmarshal(root)).NotTo(HaveOccurred(), tc.name)
+				Expect(root.groups[1].items[1].author).To(Equal(tc.expected), tc.name)
+
+				// 4. Staged GetSubConfig + Unmarshal
+				group := &NestedGroup{}
+				Expect(stage1.Unmarshal(group)).NotTo(HaveOccurred(), tc.name)
+				Expect(group.items[1].author).To(Equal(tc.expected), tc.name)
+			}
+		}
+	})
+
+	It("validates safely on a zero-value Config without panicking", func() {
+		zero := &config.Config{}
+		Expect(config.Validate(zero, &Book{pages: 0})).To(HaveOccurred())
+		Expect(config.Validate(zero, &Book{pages: 10})).NotTo(HaveOccurred())
+	})
+
+	It("supports non-ASCII map field names, struct-valued map slice elements, and direct TextUnmarshaler map fields", func() {
+		uniType := reflect.StructOf([]reflect.StructField{
+			{
+				Name: "R\u00e9gions",
+				Type: reflect.TypeFor[map[string]string](),
+			},
+		})
+		uniTarget := reflect.New(uniType)
+		cUni := config.NewConfigFor(map[string]any{
+			"R\u00e9gions": map[string]any{
+				"eu": "europe",
+			},
+		})
+		Expect(cUni.AddOverride("[R\u00e9gions].eu", "eu-west")).NotTo(HaveOccurred())
+		Expect(cUni.InitConfig()).NotTo(HaveOccurred())
+		Expect(cUni.Unmarshal(uniTarget.Interface())).NotTo(HaveOccurred())
+		uniMap, ok := uniTarget.Elem().Field(0).Interface().(map[string]string)
+		Expect(ok).To(BeTrue())
+		Expect(uniMap["eu"]).To(Equal("eu-west"))
+
+		type SliceOfStructMaps struct {
+			books []map[string]Book
+		}
+		sliceMapTarget := &SliceOfStructMaps{}
+		cSliceMap := config.NewConfigFor(map[string]any{
+			"books": []any{
+				map[string]any{"germinal": germinal},
+			},
+		})
+		Expect(cSliceMap.AddOverride("books.[0].germinal.author", "E. Zola")).NotTo(HaveOccurred())
+		Expect(cSliceMap.InitConfig()).NotTo(HaveOccurred())
+		Expect(cSliceMap.Unmarshal(sliceMapTarget)).NotTo(HaveOccurred())
+		Expect(sliceMapTarget.books).To(HaveLen(1))
+		Expect(sliceMapTarget.books[0]["germinal"].author).To(Equal("E. Zola"))
+
+		type DirectTextMapTarget struct {
+			fromText   TextMap
+			fromObject TextMap
+			overridden TextMap
+			valueMap   ValueTextMap
+		}
+		directTarget := &DirectTextMapTarget{}
+		cDirect := config.NewConfigFor(map[string]any{
+			"fromText":   "a=b",
+			"fromObject": map[string]any{"x": "y"},
+			"overridden": map[string]any{"k": "orig"},
+			"valueMap":   "v=1",
+		})
+		Expect(cDirect.AddOverride("overridden", "k=override")).NotTo(HaveOccurred())
+		Expect(cDirect.InitConfig()).NotTo(HaveOccurred())
+		Expect(cDirect.Unmarshal(directTarget)).NotTo(HaveOccurred())
+		Expect(directTarget.fromText).To(Equal(TextMap{"a": "b"}))
+		Expect(directTarget.fromObject).To(Equal(TextMap{"x": "y"}))
+		Expect(directTarget.overridden).To(Equal(TextMap{"k": "override"}))
+		Expect(directTarget.valueMap).To(Equal(ValueTextMap{"v": "1"}))
+	})
+
+	It("decodes text-decodable nested map values with exact overrides, text entries, and object entries", func() {
+		type MapOfTextMaps struct {
+			items map[string]TextMap
+		}
+		target := &MapOfTextMaps{}
+		c := config.NewConfigFor(map[string]any{
+			"items": map[string]any{
+				"primary":  map[string]any{"k": "orig"},
+				"fromText": "a=b",
+				"fromObj":  map[string]any{"x": "y"},
+			},
+		})
+		Expect(c.AddOverride("items.primary", "k=replacement")).NotTo(HaveOccurred())
+		Expect(c.AddOverride("items.fromObj.x", "z")).NotTo(HaveOccurred())
+		Expect(c.InitConfig()).NotTo(HaveOccurred())
+		Expect(c.Unmarshal(target)).NotTo(HaveOccurred())
+		Expect(target.items["primary"]).To(Equal(TextMap{"k": "replacement"}))
+		Expect(target.items["fromText"]).To(Equal(TextMap{"a": "b"}))
+		Expect(target.items["fromObj"]).To(Equal(TextMap{"x": "z"}))
+
+		type PortTextMap struct {
+			items map[uint16]TextMap
+		}
+		badKeyTarget := &PortTextMap{}
+		cBadKey := config.NewConfigFor(map[string]any{
+			"items": map[string]any{"bad": "a=b"},
+		})
+		Expect(cBadKey.InitConfig()).NotTo(HaveOccurred())
+		Expect(cBadKey.Unmarshal(badKeyTarget)).To(HaveOccurred())
+		Expect(badKeyTarget.items).To(BeNil())
+
+		badValTarget := &MapOfTextMaps{}
+		cBadVal := config.NewConfigFor(map[string]any{
+			"items": map[string]any{"primary": "no-equals"},
+		})
+		Expect(cBadVal.InitConfig()).NotTo(HaveOccurred())
+		Expect(cBadVal.Unmarshal(badValTarget)).To(HaveOccurred())
+		Expect(badValTarget.items).To(BeNil())
+
+		dupTarget := &PortTextMap{}
+		cDup := config.NewConfigFor(map[string]any{
+			"items": map[string]any{
+				"80":  "a=b",
+				"080": "c=d",
+			},
+		})
+		Expect(cDup.InitConfig()).NotTo(HaveOccurred())
+		err := cDup.Unmarshal(dupTarget)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("duplicate map key"))
+		Expect(dupTarget.items).To(BeNil())
+	})
+
+	It("resolves final slice indices in GetConfigValue and preserves overrides on wrapped-slice GetSubConfig", func() {
+		c := config.NewConfigFor(map[string]any{
+			"items": []any{"a", "b"},
+		})
+		Expect(c.InitConfig()).NotTo(HaveOccurred())
+
+		v0, err := c.GetConfigValue("items.[0]")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(v0).To(Equal("a"))
+		_, err = c.GetConfigValue("items.[2]")
+		Expect(err).To(HaveOccurred())
+		_, err = c.GetConfigValue("items.bad")
+		Expect(err).To(HaveOccurred())
+
+		cOver := config.NewConfigFor(map[string]any{
+			"items": []any{"a"},
+		})
+		Expect(cOver.AddOverride("items.[+0]", "b")).NotTo(HaveOccurred())
+		Expect(cOver.InitConfig()).NotTo(HaveOccurred())
+
+		vOver, err := cOver.GetConfigValue("items.[0]")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(vOver).To(Equal("b"))
+
+		type ItemsSlice struct {
+			items []string
+		}
+		rootTarget := &ItemsSlice{}
+		Expect(cOver.Unmarshal(rootTarget)).NotTo(HaveOccurred())
+		Expect(rootTarget.items).To(Equal([]string{"b"}))
+
+		subSlice, err := cOver.GetSubConfig("items")
+		Expect(err).NotTo(HaveOccurred())
+		subTarget := &ItemsSlice{}
+		Expect(subSlice.Unmarshal(subTarget)).NotTo(HaveOccurred())
+		Expect(subTarget.items).To(Equal([]string{"b"}))
+
+		cFavs := config.NewConfigFor(favoritesList)
+		Expect(cFavs.AddOverride("favorites.books.[0].author", "V. Hugo")).NotTo(HaveOccurred())
+		Expect(cFavs.InitConfig()).NotTo(HaveOccurred())
+		_, err = cFavs.GetConfigValue("favorites.books.[0]")
+		Expect(err).To(HaveOccurred())
+
+		subBooks, err := cFavs.GetSubConfig("favorites.books")
+		Expect(err).NotTo(HaveOccurred())
+		booksTarget := &BookElemsSlice{}
+		Expect(subBooks.Unmarshal(booksTarget)).NotTo(HaveOccurred())
+		Expect(booksTarget.books[0].author).To(Equal("V. Hugo"))
+	})
+
+	It("validates underscore-prefixed and colliding struct fields without panicking", func() {
+		type Settings struct {
+			X_limit int
+			_limit  int `validate:"gt=0"`
+		}
+		bad := &Settings{}
+		cBad := config.NewConfigFor(map[string]any{"X_limit": 1, "_limit": 0})
+		Expect(cBad.InitConfig()).NotTo(HaveOccurred())
+		err := cBad.Unmarshal(bad)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("_limit"))
+
+		good := &Settings{}
+		cGood := config.NewConfigFor(map[string]any{"X_limit": 1, "_limit": 5})
+		Expect(cGood.InitConfig()).NotTo(HaveOccurred())
+		Expect(cGood.Unmarshal(good)).NotTo(HaveOccurred())
+		Expect(good.X_limit).To(Equal(1))
+		Expect(good._limit).To(Equal(5))
+	})
+
+	It("supports bracketed literal paths in Load*At and leaves nil []byte fields unset", func() {
+		c := config.NewConfig()
+		Expect(c.LoadConfigAt(map[string]any{"host": "localhost"}, "[server.port]")).NotTo(HaveOccurred())
+		Expect(c.LoadConfigAt(map[string]any{"host": "x"}, "")).To(HaveOccurred())
+		Expect(c.LoadDefaultConfigAt(map[string]any{"host": "x"}, "")).To(HaveOccurred())
+		Expect(c.LoadConfigForProfileAt(map[string]any{"host": "x"}, "dev", "")).To(HaveOccurred())
+		Expect(c.InitConfig()).NotTo(HaveOccurred())
+
+		host, err := c.GetConfigValue("[server.port].host")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(host).To(Equal("localhost"))
+
+		type NilBytes struct {
+			payload []byte
+		}
+		nilTarget := &NilBytes{}
+		cNil := config.NewConfigFor(map[string]any{"payload": nil})
+		Expect(cNil.InitConfig()).NotTo(HaveOccurred())
+		Expect(cNil.Unmarshal(nilTarget)).NotTo(HaveOccurred())
+		Expect(nilTarget.payload).To(BeNil())
+	})
+
+	It("resolves mixed-scope slice override precedence independently of registration order", func() {
+		type NestedGroup struct {
+			items []Book
+		}
+		nestedData := map[string]any{
+			"groups": []any{
+				map[string]any{"items": []any{lesmis, germinal}},
+				map[string]any{"items": []any{lesmis, germinal}},
+			},
+		}
+
+		// Test both registration orders of the mixed-scope cycle scenario
+		orders := [][]struct {
+			k string
+			v string
+		}{
+			{
+				{"groups.[01].items.[+1].author", "InheritedReplaced"},
+				{"groups.[1].items.[01].author", "OuterCanonical"},
+				{"groups.[01].items.[1].author", "InnerCanonical"},
+			},
+			{
+				{"groups.[1].items.[01].author", "OuterCanonical"},
+				{"groups.[01].items.[1].author", "InnerCanonical"},
+				{"groups.[01].items.[+1].author", "InheritedReplaced"},
+			},
+		}
+
+		for _, order := range orders {
+			parent := config.NewConfigFor(nestedData)
+			for _, ov := range order {
+				Expect(parent.AddOverride(ov.k, ov.v)).NotTo(HaveOccurred())
+			}
+			Expect(parent.InitConfig()).NotTo(HaveOccurred())
+
+			child, err := parent.GetSubConfig("groups.[1]")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(child.AddOverride("items.[+1].author", "LocalOverride")).NotTo(HaveOccurred())
+
+			// Closer-scoped local override wins deterministically in both registration orders
+			author, err := child.GetConfigValue("items.[1].author")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(author).To(Equal("LocalOverride"))
+
+			group := &NestedGroup{}
+			Expect(child.Unmarshal(group)).NotTo(HaveOccurred())
+			Expect(group.items[1].author).To(Equal("LocalOverride"))
+
+			// Canonical local override beats local alias override at the same scope
+			Expect(child.AddOverride("items.[1].author", "LocalCanonical")).NotTo(HaveOccurred())
+			author2, err := child.GetConfigValue("items.[1].author")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(author2).To(Equal("LocalCanonical"))
+
+			group2 := &NestedGroup{}
+			Expect(child.Unmarshal(group2)).NotTo(HaveOccurred())
+			Expect(group2.items[1].author).To(Equal("LocalCanonical"))
+		}
+	})
+
+	It("resolves nested slice-of-slices and rejects scalar intermediate paths in GetConfigValue", func() {
+		c := config.NewConfigFor(map[string]any{
+			"matrix": []any{
+				[]any{"a", "b"},
+				[]any{"c", "d"},
+			},
+			"items": []any{"scalar"},
+		})
+		Expect(c.AddOverride("matrix.[+0].[01]", "z")).NotTo(HaveOccurred())
+		Expect(c.AddOverride("matrix.[+0].[01]", "z2")).NotTo(HaveOccurred())
+		Expect(c.InitConfig()).NotTo(HaveOccurred())
+
+		v, err := c.GetConfigValue("matrix.[0].[1]")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(v).To(Equal("z2"))
+
+		v2, err := c.GetConfigValue("matrix.[1].[0]")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(v2).To(Equal("c"))
+
+		_, err = c.GetConfigValue("items.[0].sub")
+		Expect(err).To(HaveOccurred())
+
+		cBook := config.NewConfigFor(favorite)
+		Expect(cBook.InitConfig()).NotTo(HaveOccurred())
+		_, err = cBook.GetConfigValue("favorite.book.title.sub")
+		Expect(err).To(HaveOccurred())
+	})
+
+	It("validates destination paths in CopyDefaultConfig and CopyDefaultConfigForProfile before InitConfig", func() {
+		c := config.NewConfig()
+		Expect(c.LoadDefaultConfig(favorites)).NotTo(HaveOccurred())
+		Expect(c.CopyDefaultConfig("favorites.books", "regions.us east")).To(HaveOccurred())
+		Expect(c.CopyDefaultConfigForProfile("favorites.books", "regions.us east", "test")).To(HaveOccurred())
+		Expect(c.CopyDefaultConfig("favorites.books", "regions.[us east]")).NotTo(HaveOccurred())
+		Expect(c.CopyDefaultConfigForProfile("favorites.books", "profile.[us east]", "test")).NotTo(HaveOccurred())
+		Expect(c.SetActiveProfiles([]string{"test"})).NotTo(HaveOccurred())
+		Expect(c.InitConfig()).NotTo(HaveOccurred())
+
+		author, err := c.GetConfigValue("regions.[us east].Germinal.author")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(author).To(Equal("Emile Zola"))
+
+		profileAuthor, err := c.GetConfigValue("profile.[us east].Germinal.author")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(profileAuthor).To(Equal("Emile Zola"))
+	})
+
+	It("skips nil entries in text-decodable nested maps and prevents multi-segment override collisions with literal keys", func() {
+		type MapOfTextMaps struct {
+			items map[string]TextMap
+		}
+		target := &MapOfTextMaps{}
+		c := config.NewConfigFor(map[string]any{
+			"items": map[string]any{
+				"empty":       nil,
+				"overrideNil": nil,
+				"a-1].[b-2":   "k=literal",
+				"1].[2":       "k=literal-num",
+			},
+		})
+		Expect(c.AddOverride("items.overrideNil", "a=b")).NotTo(HaveOccurred())
+		Expect(c.AddOverride("items.[a-1].[b-2]", "k=nested-collision")).NotTo(HaveOccurred())
+		Expect(c.AddOverride("items.1.2", "k=nested-num-collision")).NotTo(HaveOccurred())
+		Expect(c.InitConfig()).NotTo(HaveOccurred())
+		Expect(c.Unmarshal(target)).NotTo(HaveOccurred())
+
+		Expect(target.items).NotTo(HaveKey("empty"))
+		Expect(target.items["overrideNil"]).To(Equal(TextMap{"a": "b"}))
+		Expect(target.items["a-1].[b-2"]).To(Equal(TextMap{"k": "literal"}))
+		Expect(target.items["1].[2"]).To(Equal(TextMap{"k": "literal-num"}))
+	})
+
+	It("reserves exported field names before private fields so cross-field validation stays bound to exported fields", func() {
+		type RangeSettings struct {
+			_limit  int `validate:"gt=0"`
+			X_limit int `validate:"gt=0"`
+			Max     int `validate:"gtefield=X_limit"`
+		}
+
+		// Max (10) >= X_limit (5) must pass even when _limit (100) is declared first
+		valid := &RangeSettings{}
+		cValid := config.NewConfigFor(map[string]any{
+			"_limit":  100,
+			"X_limit": 5,
+			"Max":     10,
+		})
+		Expect(cValid.InitConfig()).NotTo(HaveOccurred())
+		Expect(cValid.Unmarshal(valid)).NotTo(HaveOccurred())
+		Expect(valid._limit).To(Equal(100))
+
+		// Max (10) < X_limit (50) must fail even when _limit (1) is smaller than Max
+		invalid := &RangeSettings{}
+		cInvalid := config.NewConfigFor(map[string]any{
+			"_limit":  1,
+			"X_limit": 50,
+			"Max":     10,
+		})
+		Expect(cInvalid.InitConfig()).NotTo(HaveOccurred())
+		Expect(cInvalid.Unmarshal(invalid)).To(HaveOccurred())
+	})
+
+	It("enforces source shapes for map, slice, struct, and pointer-to-struct fields", func() {
+		// Slice source must not decode as a map field, and absent map field stays nil
+		type MapField struct {
+			items   map[string]any
+			missing map[string]any
+		}
+		mfSlice := &MapField{}
+		cSlice := config.NewConfigFor(map[string]any{"items": []any{"x"}})
+		Expect(cSlice.InitConfig()).NotTo(HaveOccurred())
+		Expect(cSlice.Unmarshal(mfSlice)).NotTo(HaveOccurred())
+		Expect(mfSlice.items).To(BeNil())
+		Expect(mfSlice.missing).To(BeNil())
+
+		// Genuine object containing inner "items" key still decodes normally
+		mfObj := &MapField{}
+		cObj := config.NewConfigFor(map[string]any{"items": map[string]any{"items": []any{"x"}}})
+		Expect(cObj.InitConfig()).NotTo(HaveOccurred())
+		Expect(cObj.Unmarshal(mfObj)).NotTo(HaveOccurred())
+		Expect(mfObj.items).To(HaveKeyWithValue("items", []any{"x"}))
+
+		// Object source containing inner "items" slice must not decode as a slice field
+		type SliceField struct {
+			items []string
+		}
+		sfObj := &SliceField{}
+		Expect(cObj.Unmarshal(sfObj)).NotTo(HaveOccurred())
+		Expect(sfObj.items).To(BeNil())
+
+		// Slice source must be rejected for pointer-to-struct and ignored for value struct
+		type ServerCfg struct {
+			Server []string
+		}
+		type PtrHolder struct {
+			Server *ServerCfg
+		}
+		type ValHolder struct {
+			Server ServerCfg
+		}
+		cServerSlice := config.NewConfigFor(map[string]any{"Server": []any{"x"}})
+		Expect(cServerSlice.InitConfig()).NotTo(HaveOccurred())
+		ptrTarget := &PtrHolder{}
+		Expect(cServerSlice.Unmarshal(ptrTarget)).To(HaveOccurred())
+		Expect(ptrTarget.Server).To(BeNil())
+
+		valTarget := &ValHolder{}
+		Expect(cServerSlice.Unmarshal(valTarget)).NotTo(HaveOccurred())
+		Expect(valTarget.Server.Server).To(BeNil())
+
+		cServerObj := config.NewConfigFor(map[string]any{"Server": map[string]any{"Server": []any{"x"}}})
+		Expect(cServerObj.InitConfig()).NotTo(HaveOccurred())
+		ptrGood := &PtrHolder{}
+		Expect(cServerObj.Unmarshal(ptrGood)).NotTo(HaveOccurred())
+		Expect(ptrGood.Server).NotTo(BeNil())
+		Expect(ptrGood.Server.Server).To(Equal([]string{"x"}))
+	})
+
+	It("rejects non-reflexive converted map keys such as NaN", func() {
+		type FloatMap struct {
+			weights map[float64]string
+		}
+		cNaN := config.NewConfigFor(map[string]any{
+			"weights": map[string]any{
+				"NaN": "first",
+				"nan": "second",
+			},
+		})
+		Expect(cNaN.InitConfig()).NotTo(HaveOccurred())
+		nanTarget := &FloatMap{}
+		Expect(cNaN.Unmarshal(nanTarget)).To(HaveOccurred())
+		Expect(nanTarget.weights).To(BeNil())
+
+		cOk := config.NewConfigFor(map[string]any{
+			"weights": map[string]any{"3.5": "ok"},
+		})
+		Expect(cOk.InitConfig()).NotTo(HaveOccurred())
+		okTarget := &FloatMap{}
+		Expect(cOk.Unmarshal(okTarget)).NotTo(HaveOccurred())
+		Expect(okTarget.weights[3.5]).To(Equal("ok"))
+	})
+
+	It("decodes text-decodable slice types like net.IP, preserves exact wrapped-slice overrides, and applies overrides to explicit nulls", func() {
+		type NetCfg struct {
+			ip  net.IP
+			seq net.IP
+		}
+		netTarget := &NetCfg{}
+		cNet := config.NewConfigFor(map[string]any{
+			"ip":  "192.0.2.1",
+			"seq": []any{192, 0, 2, 2},
+		})
+		Expect(cNet.InitConfig()).NotTo(HaveOccurred())
+		Expect(cNet.Unmarshal(netTarget)).NotTo(HaveOccurred())
+		Expect(netTarget.ip).To(Equal(net.ParseIP("192.0.2.1")))
+		Expect(netTarget.seq).To(Equal(net.IP{192, 0, 2, 2}))
+
+		// Wrapped slice subconfig preserves exact override on retained key
+		type ByteHolder struct {
+			payload []byte
+		}
+		cPayload := config.NewConfigFor(map[string]any{"payload": []any{65}})
+		Expect(cPayload.AddOverride("payload", "xyz")).NotTo(HaveOccurred())
+		Expect(cPayload.InitConfig()).NotTo(HaveOccurred())
+
+		rootBytes := &ByteHolder{}
+		Expect(cPayload.Unmarshal(rootBytes)).NotTo(HaveOccurred())
+		Expect(rootBytes.payload).To(Equal([]byte("xyz")))
+
+		subPayload, err := cPayload.GetSubConfig("payload")
+		Expect(err).NotTo(HaveOccurred())
+		subBytes := &ByteHolder{}
+		Expect(subPayload.Unmarshal(subBytes)).NotTo(HaveOccurred())
+		Expect(subBytes.payload).To(Equal([]byte("xyz")))
+
+		// Map subconfig discards exact match on the map key itself, and missing multi-segment root returns error
+		cMapExact := config.NewConfigFor(favorite)
+		Expect(cMapExact.AddOverride("favorite.book", "ignored-on-map")).NotTo(HaveOccurred())
+		Expect(cMapExact.AddOverride("other.key", "unrelated")).NotTo(HaveOccurred())
+		Expect(cMapExact.InitConfig()).NotTo(HaveOccurred())
+		_, err = cMapExact.GetConfigValue("missing.book.author")
+		Expect(err).To(HaveOccurred())
+		subBook, err := cMapExact.GetSubConfig("favorite.book")
+		Expect(err).NotTo(HaveOccurred())
+		bookTarget := &Book{}
+		Expect(subBook.Unmarshal(bookTarget)).NotTo(HaveOccurred())
+		Expect(bookTarget.author).To(Equal("Victor Hugo"))
+
+		// Explicit null fields accept registered overrides while absent or unoverridden nulls stay unset
+		type NullOverrideTarget struct {
+			author  string
+			kept    string
+			payload []byte
+		}
+		nullTarget := &NullOverrideTarget{kept: "initial"}
+		cNull := config.NewConfigFor(map[string]any{
+			"payload": nil,
+			"author":  nil,
+			"kept":    nil,
+		})
+		Expect(cNull.AddOverride("payload", "xyz")).NotTo(HaveOccurred())
+		Expect(cNull.AddOverride("author", "Victor")).NotTo(HaveOccurred())
+		Expect(cNull.InitConfig()).NotTo(HaveOccurred())
+
+		pv, err := cNull.GetConfigValue("payload")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(pv).To(Equal("xyz"))
+		_, err = cNull.GetConfigValue("kept")
+		Expect(err).To(HaveOccurred())
+
+		Expect(cNull.Unmarshal(nullTarget)).NotTo(HaveOccurred())
+		Expect(nullTarget.payload).To(Equal([]byte("xyz")))
+		Expect(nullTarget.author).To(Equal("Victor"))
+		Expect(nullTarget.kept).To(Equal("initial"))
+	})
+
+	It("applies inner index overrides when decoding nested slices and validates incompatible nested overrides", func() {
+		type MatrixAny struct {
+			matrix [][]any
+		}
+		type MatrixInt struct {
+			matrix [][]int
+		}
+		cMat := config.NewConfigFor(map[string]any{
+			"matrix": []any{
+				[]any{"a", "b"},
+				"not-a-slice",
+			},
+		})
+		Expect(cMat.AddOverride("matrix.[0].[1]", "z")).NotTo(HaveOccurred())
+		Expect(cMat.InitConfig()).NotTo(HaveOccurred())
+
+		matAny := &MatrixAny{}
+		Expect(cMat.Unmarshal(matAny)).NotTo(HaveOccurred())
+		Expect(matAny.matrix).To(Equal([][]any{{"a", "z"}}))
+
+		// Inner conversion error propagates
+		cMatErr := config.NewConfigFor(map[string]any{
+			"matrix": []any{[]any{"1", "bad-int"}},
+		})
+		Expect(cMatErr.InitConfig()).NotTo(HaveOccurred())
+		matInt := &MatrixInt{}
+		Expect(cMatErr.Unmarshal(matInt)).To(HaveOccurred())
+		Expect(matInt.matrix).To(BeNil())
+
+		// Whole-element string override on non-text-decodable nested slice returns error
+		cMatOverErr := config.NewConfigFor(map[string]any{
+			"matrix": []any{[]any{"1"}},
+		})
+		Expect(cMatOverErr.AddOverride("matrix.[0]", "not-a-slice")).NotTo(HaveOccurred())
+		Expect(cMatOverErr.InitConfig()).NotTo(HaveOccurred())
+		matInt2 := &MatrixInt{}
+		Expect(cMatOverErr.Unmarshal(matInt2)).To(HaveOccurred())
+		Expect(matInt2.matrix).To(BeNil())
+
+		// Nested text-decodable slice supports both string and sequence elements
+		type ByteMatrix struct {
+			rows [][]byte
+		}
+		cByteMat := config.NewConfigFor(map[string]any{
+			"rows": []any{
+				"abc",
+				[]any{65, 66},
+			},
+		})
+		Expect(cByteMat.AddOverride("rows.[1].[1]", "67")).NotTo(HaveOccurred())
+		Expect(cByteMat.InitConfig()).NotTo(HaveOccurred())
+		byteMat := &ByteMatrix{}
+		Expect(cByteMat.Unmarshal(byteMat)).NotTo(HaveOccurred())
+		Expect(byteMat.rows).To(Equal([][]byte{[]byte("abc"), {65, 67}}))
+
+		// Assignable typed rows (e.g. []string in [][]string) are preserved alongside []any rows, while unrelated shapes are skipped
+		type MatrixStr struct {
+			matrix [][]string
+		}
+		cMatStr := config.NewConfigFor(map[string]any{
+			"matrix": []any{
+				[]string{"a", "b"},
+				[]any{"c", "d"},
+				"not-a-slice",
+			},
+		})
+		Expect(cMatStr.AddOverride("matrix.[1].[1]", "z")).NotTo(HaveOccurred())
+		Expect(cMatStr.InitConfig()).NotTo(HaveOccurred())
+		matStr := &MatrixStr{}
+		Expect(cMatStr.Unmarshal(matStr)).NotTo(HaveOccurred())
+		Expect(matStr.matrix).To(Equal([][]string{{"a", "b"}, {"c", "z"}}))
+	})
+
+	It("validates from-path syntax on CopyDefaultConfig registration while deferring source lookup to InitConfig", func() {
+		c := config.NewConfig()
+		Expect(c.CopyDefaultConfig("", "dst.book")).To(HaveOccurred())
+		Expect(c.CopyDefaultConfig("regions.us east", "dst.book")).To(HaveOccurred())
+		Expect(c.CopyDefaultConfigForProfile("", "dst.book", "dev")).To(HaveOccurred())
+		Expect(c.CopyDefaultConfigForProfile("regions.us east", "dst.book", "dev")).To(HaveOccurred())
+
+		// Valid from path can be registered before defaults are loaded
+		Expect(c.CopyDefaultConfig("regions.[us east]", "copied.region")).NotTo(HaveOccurred())
+		Expect(c.CopyDefaultConfigForProfile("regions.[us east]", "copied.devRegion", "dev")).NotTo(HaveOccurred())
+		Expect(c.SetActiveProfiles([]string{"dev"})).NotTo(HaveOccurred())
+		Expect(c.LoadDefaultConfig(map[string]any{
+			"regions": map[string]any{
+				"us east": map[string]any{"host": "east.internal"},
+			},
+		})).NotTo(HaveOccurred())
+		Expect(c.InitConfig()).NotTo(HaveOccurred())
+
+		v, err := c.GetConfigValue("copied.region.host")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(v).To(Equal("east.internal"))
+
+		vDev, err := c.GetConfigValue("copied.devRegion.host")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(vDev).To(Equal("east.internal"))
+	})
+
+	It("ranks child-local overrides above inherited overrides across map boundaries and probes map overrides directly", func() {
+		type ItemsHolder struct {
+			items []Book
+		}
+
+		// Parent registers canonical slice override under a map boundary, child registers local alias
+		parent := config.NewConfigFor(map[string]any{
+			"groups": map[string]any{
+				"east": map[string]any{
+					"label": "orig",
+					"items": []any{
+						map[string]any{"author": "Base", "title": "T", "pages": 10},
+					},
+				},
+			},
+		})
+		Expect(parent.AddOverride("groups.east.items.[0].author", "InheritedCanonical")).NotTo(HaveOccurred())
+		Expect(parent.AddOverride("groups.east.label", "MapOverride")).NotTo(HaveOccurred())
+		Expect(parent.InitConfig()).NotTo(HaveOccurred())
+
+		// Direct O(1) lookup for non-slice multi-segment paths (hit and miss)
+		labelVal, err := parent.GetConfigValue("groups.east.label")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(labelVal).To(Equal("MapOverride"))
+
+		child, err := parent.GetSubConfig("groups.east")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(child.AddOverride("items.[+0].author", "LocalAlias")).NotTo(HaveOccurred())
+
+		// Direct lookup, staged lookup, and Unmarshal all pick LocalAlias over InheritedCanonical
+		val, err := child.GetConfigValue("items.[0].author")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(val).To(Equal("LocalAlias"))
+
+		staged, err := child.GetSubConfig("items.[0]")
+		Expect(err).NotTo(HaveOccurred())
+		stagedVal, err := staged.GetConfigValue("author")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(stagedVal).To(Equal("LocalAlias"))
+
+		holder := &ItemsHolder{}
+		Expect(child.Unmarshal(holder)).NotTo(HaveOccurred())
+		Expect(holder.items).To(HaveLen(1))
+		Expect(holder.items[0].author).To(Equal("LocalAlias"))
+
+		// Within the same local scope, canonical spelling still outranks local alias
+		Expect(child.AddOverride("items.[0].author", "LocalCanonical")).NotTo(HaveOccurred())
+		val2, err := child.GetConfigValue("items.[0].author")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(val2).To(Equal("LocalCanonical"))
+
+		holder2 := &ItemsHolder{}
+		Expect(child.Unmarshal(holder2)).NotTo(HaveOccurred())
+		Expect(holder2.items[0].author).To(Equal("LocalCanonical"))
+	})
+
+	It("supports uintptr string overrides, rejects non-comparable map keys, applies overrides to typed rows, and isolates cloned typed slices", func() {
+		// 1. uintptr string override (valid, out-of-range overflow, and uintptr-to-string formatting)
+		type PtrNumCfg struct {
+			text string
+			addr uintptr
+		}
+		cPtr := config.NewConfigFor(map[string]any{
+			"addr": uintptr(42),
+			"text": uintptr(7),
+		})
+		Expect(cPtr.AddOverride("addr", "43")).NotTo(HaveOccurred())
+		Expect(cPtr.InitConfig()).NotTo(HaveOccurred())
+		ptrTarget := &PtrNumCfg{}
+		Expect(cPtr.Unmarshal(ptrTarget)).NotTo(HaveOccurred())
+		Expect(ptrTarget.addr).To(Equal(uintptr(43)))
+		Expect(ptrTarget.text).To(Equal("7"))
+
+		cPtrOverflow := config.NewConfigFor(map[string]any{"addr": uintptr(42)})
+		Expect(cPtrOverflow.AddOverride("addr", "999999999999999999999999999999")).NotTo(HaveOccurred())
+		Expect(cPtrOverflow.InitConfig()).NotTo(HaveOccurred())
+		Expect(cPtrOverflow.Unmarshal(&PtrNumCfg{})).To(HaveOccurred())
+
+		// 2. Non-comparable converted map key returns error instead of panicking
+		type BadKeyMap struct {
+			items map[NonComparableKey]string
+		}
+		cBadKey := config.NewConfigFor(map[string]any{
+			"items": map[string]any{"raw": "val"},
+		})
+		Expect(cBadKey.InitConfig()).NotTo(HaveOccurred())
+		badKeyTarget := &BadKeyMap{}
+		Expect(cBadKey.Unmarshal(badKeyTarget)).To(HaveOccurred())
+		Expect(badKeyTarget.items).To(BeNil())
+
+		// 3. Descendant overrides apply to assignable typed rows while unoverridden typed rows keep the fast path
+		type MatrixStr struct {
+			matrix [][]string
+		}
+		cTypedMat := config.NewConfigFor(map[string]any{
+			"matrix": []any{
+				[]string{"a", "b"},
+				[]string{"c", "d"},
+			},
+		})
+		Expect(cTypedMat.AddOverride("matrix.[0].[1]", "z")).NotTo(HaveOccurred())
+		Expect(cTypedMat.InitConfig()).NotTo(HaveOccurred())
+		typedMat := &MatrixStr{}
+		Expect(cTypedMat.Unmarshal(typedMat)).NotTo(HaveOccurred())
+		Expect(typedMat.matrix).To(Equal([][]string{{"a", "z"}, {"c", "d"}}))
+
+		// 4. GetSubConfig clones mutable typed slices so child mutations do not affect the parent
+		parent := config.NewConfigFor(map[string]any{
+			"service": map[string]any{
+				"matrix":   []any{[]string{"a", "b"}},
+				"nilRow":   []string(nil),
+				"ifaceRow": []error{nil},
+			},
+		})
+		Expect(parent.InitConfig()).NotTo(HaveOccurred())
+
+		child, err := parent.GetSubConfig("service")
+		Expect(err).NotTo(HaveOccurred())
+		childMat := &MatrixStr{}
+		Expect(child.Unmarshal(childMat)).NotTo(HaveOccurred())
+		Expect(childMat.matrix).To(Equal([][]string{{"a", "b"}}))
+
+		childMat.matrix[0][0] = "mutated"
+
+		parentSub, err := parent.GetSubConfig("service")
+		Expect(err).NotTo(HaveOccurred())
+		parentMat := &MatrixStr{}
+		Expect(parentSub.Unmarshal(parentMat)).NotTo(HaveOccurred())
+		Expect(parentMat.matrix).To(Equal([][]string{{"a", "b"}}))
+	})
+
+	It("initializes pointer-receiver TextUnmarshaler maps across fields, slices, and map entries", func() {
+		type PtrTextMapHolder struct {
+			direct   MutatingPtrTextMap
+			replaced TextMap
+			byKey    map[string]MutatingPtrTextMap
+			list     []MutatingPtrTextMap
+		}
+		c := config.NewConfigFor(map[string]any{
+			"direct":   "a=1",
+			"replaced": "r=2",
+			"list":     []any{"b=3"},
+			"byKey":    map[string]any{"first": "c=4"},
+		})
+		Expect(c.InitConfig()).NotTo(HaveOccurred())
+		target := &PtrTextMapHolder{}
+		Expect(c.Unmarshal(target)).NotTo(HaveOccurred())
+		Expect(target.direct).To(Equal(MutatingPtrTextMap{"a": "1"}))
+		Expect(target.replaced).To(Equal(TextMap{"r": "2"}))
+		Expect(target.list).To(Equal([]MutatingPtrTextMap{{"b": "3"}}))
+		Expect(target.byKey).To(Equal(map[string]MutatingPtrTextMap{"first": {"c": "4"}}))
+	})
+
+	It("traverses typed slice rows in GetConfigValue consistently with bounds checks and literal map keys", func() {
+		c := config.NewConfigFor(map[string]any{
+			"matrix": []any{[]string{"a", "b"}},
+			"ports":  map[string]any{"80": "http"},
+		})
+		Expect(c.AddOverride("matrix.[+0].[01]", "z")).NotTo(HaveOccurred())
+		Expect(c.AddOverride("ports.80", "https")).NotTo(HaveOccurred())
+		Expect(c.InitConfig()).NotTo(HaveOccurred())
+
+		v0, err := c.GetConfigValue("matrix.[0].[0]")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(v0).To(Equal("a"))
+
+		v1, err := c.GetConfigValue("matrix.[0].[1]")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(v1).To(Equal("z"))
+
+		_, err = c.GetConfigValue("matrix.[0].[2]")
+		Expect(err).To(HaveOccurred())
+		_, err = c.GetConfigValue("matrix.[0].bad")
+		Expect(err).To(HaveOccurred())
+
+		portVal, err := c.GetConfigValue("ports.80")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(portVal).To(Equal("https"))
+	})
+
+	It("deep-clones mutable map elements in typed slices and safely breaks cycles across all clone paths", func() {
+		// Mutating a map entry inside a cloned typed slice must not affect the parent config
+		type MapMatrix struct {
+			rows [][]map[string]string
+		}
+		origEntry := map[string]string{"a": "1"}
+		parent := config.NewConfigFor(map[string]any{
+			"service": map[string]any{
+				"rows": []any{[]map[string]string{origEntry}},
+			},
+		})
+		Expect(parent.InitConfig()).NotTo(HaveOccurred())
+
+		child, err := parent.GetSubConfig("service")
+		Expect(err).NotTo(HaveOccurred())
+		childTarget := &MapMatrix{}
+		Expect(child.Unmarshal(childTarget)).NotTo(HaveOccurred())
+		Expect(childTarget.rows).To(Equal([][]map[string]string{{{"a": "1"}}}))
+
+		childTarget.rows[0][0]["a"] = "mutated"
+
+		parentSub, err := parent.GetSubConfig("service")
+		Expect(err).NotTo(HaveOccurred())
+		parentTarget := &MapMatrix{}
+		Expect(parentSub.Unmarshal(parentTarget)).NotTo(HaveOccurred())
+		Expect(parentTarget.rows).To(Equal([][]map[string]string{{{"a": "1"}}}))
+		Expect(origEntry["a"]).To(Equal("1"))
+
+		// Cyclic maps, slices, typed slices, and typed maps clone without infinite recursion
+		type CyclicSlice []CyclicSlice
+		type CyclicMap map[string]CyclicMap
+
+		cyclicMap := map[string]any{}
+		cyclicMap["self"] = cyclicMap
+		clonedMap := config.DeepCloneMap(cyclicMap)
+		Expect(reflect.ValueOf(clonedMap["self"]).Pointer()).To(Equal(reflect.ValueOf(clonedMap).Pointer()))
+		Expect(reflect.ValueOf(clonedMap).Pointer()).NotTo(Equal(reflect.ValueOf(cyclicMap).Pointer()))
+
+		cyclicSlice := []any{nil}
+		cyclicSlice[0] = cyclicSlice
+		clonedSlice := config.DeepCloneSlice(cyclicSlice)
+		Expect(reflect.ValueOf(clonedSlice[0]).Pointer()).To(Equal(reflect.ValueOf(clonedSlice).Pointer()))
+		Expect(reflect.ValueOf(clonedSlice).Pointer()).NotTo(Equal(reflect.ValueOf(cyclicSlice).Pointer()))
+		Expect(config.DeepCloneSlice([]any{})).To(BeEmpty())
+
+		cyclicTypedSlice := CyclicSlice{nil}
+		cyclicTypedSlice[0] = cyclicTypedSlice
+		cyclicTypedMap := CyclicMap{}
+		cyclicTypedMap["self"] = cyclicTypedMap
+
+		mixed := map[string]any{
+			"typedSlice": cyclicTypedSlice,
+			"emptySlice": []string{},
+			"typedMap":   cyclicTypedMap,
+			"nilMap":     map[string]string(nil),
+			"nilValMap":  map[string]error{"e": nil},
+		}
+		clonedMixed := config.DeepCloneMap(mixed)
+		Expect(clonedMixed["emptySlice"]).To(Equal([]string{}))
+		Expect(clonedMixed["nilMap"]).To(Equal(map[string]string(nil)))
+		Expect(clonedMixed["nilValMap"]).To(Equal(map[string]error{"e": nil}))
+	})
+
+	It("preserves nil typed rows and applies row overrides to typed struct and map elements without dropping siblings", func() {
+		// 1. Nil typed row remains nil when a descendant override has no target
+		type StrMatrix struct {
+			matrix [][]string
+		}
+		cNilRow := config.NewConfigFor(map[string]any{
+			"matrix": []any{
+				[]string(nil),
+				[]string{"a", "b"},
+			},
+		})
+		Expect(cNilRow.AddOverride("matrix.[0].[0]", "orphan")).NotTo(HaveOccurred())
+		Expect(cNilRow.AddOverride("matrix.[1].[1]", "z")).NotTo(HaveOccurred())
+		Expect(cNilRow.InitConfig()).NotTo(HaveOccurred())
+		strMat := &StrMatrix{}
+		Expect(cNilRow.Unmarshal(strMat)).NotTo(HaveOccurred())
+		Expect(strMat.matrix).To(HaveLen(2))
+		Expect(strMat.matrix[0]).To(BeNil())
+		Expect(strMat.matrix[1]).To(Equal([]string{"a", "z"}))
+
+		// 2. Typed struct rows apply overrides onto copies and keep siblings intact
+		type NestedItem struct {
+			labels map[string]string
+			inner  Book
+		}
+		type NestedItemMatrix struct {
+			items [][]NestedItem
+		}
+		lesMisTitle := "Les Mis"
+		monteCristoTitle := "Monte Cristo"
+		origBook := Book{author: "Hugo", title: &lesMisTitle, pages: 100}
+		siblingBook := Book{author: "Dumas", title: &monteCristoTitle, pages: 200}
+		cStructRow := config.NewConfigFor(map[string]any{
+			"items": []any{
+				[]NestedItem{
+					{inner: origBook, labels: map[string]string{"env": "dev"}},
+					{inner: siblingBook, labels: map[string]string{"env": "stage"}},
+				},
+			},
+		})
+		Expect(cStructRow.AddOverride("items.[0].[0].inner.author", "Zola")).NotTo(HaveOccurred())
+		Expect(cStructRow.AddOverride("items.[0].[0].labels.env", "prod")).NotTo(HaveOccurred())
+		Expect(cStructRow.InitConfig()).NotTo(HaveOccurred())
+		nestedTarget := &NestedItemMatrix{}
+		Expect(cStructRow.Unmarshal(nestedTarget)).NotTo(HaveOccurred())
+		Expect(nestedTarget.items).To(HaveLen(1))
+		Expect(nestedTarget.items[0]).To(HaveLen(2))
+		Expect(nestedTarget.items[0][0].inner.author).To(Equal("Zola"))
+		Expect(*nestedTarget.items[0][0].inner.title).To(Equal("Les Mis"))
+		Expect(nestedTarget.items[0][0].labels["env"]).To(Equal("prod"))
+		Expect(nestedTarget.items[0][1].inner.author).To(Equal("Dumas"))
+		Expect(origBook.author).To(Equal("Hugo"))
+
+		// Invalid override on a typed struct row (with nil pointer field) returns a conversion error
+		type BookMatrix struct {
+			books [][]Book
+		}
+		cStructRowErr := config.NewConfigFor(map[string]any{
+			"books": []any{[]Book{{author: "Hugo", pages: 100}}},
+		})
+		Expect(cStructRowErr.AddOverride("books.[0].[0].title", "New Title")).NotTo(HaveOccurred())
+		Expect(cStructRowErr.AddOverride("books.[0].[0].pages", "not-an-int")).NotTo(HaveOccurred())
+		Expect(cStructRowErr.InitConfig()).NotTo(HaveOccurred())
+		bookMatErr := &BookMatrix{}
+		Expect(cStructRowErr.Unmarshal(bookMatErr)).To(HaveOccurred())
+		Expect(bookMatErr.books).To(BeNil())
+
+		// 3. Typed map rows apply overrides onto copies, keep siblings intact, and reject unsupported map overrides
+		type StrMapMatrix struct {
+			maps [][]map[string]string
+		}
+		origMap := map[string]string{"a": "1", "b": "2"}
+		cMapRow := config.NewConfigFor(map[string]any{
+			"maps": []any{
+				[]map[string]string{origMap, {"c": "3"}},
+			},
+		})
+		Expect(cMapRow.AddOverride("maps.[0].[0].a", "override")).NotTo(HaveOccurred())
+		Expect(cMapRow.InitConfig()).NotTo(HaveOccurred())
+		mapMat := &StrMapMatrix{}
+		Expect(cMapRow.Unmarshal(mapMat)).NotTo(HaveOccurred())
+		Expect(mapMat.maps).To(Equal([][]map[string]string{{{"a": "override", "b": "2"}, {"c": "3"}}}))
+		Expect(origMap["a"]).To(Equal("1"))
+
+		// Invalid value conversion on a typed map row returns an error
+		type IntMapMatrix struct {
+			maps [][]map[string]int
+		}
+		cMapConvErr := config.NewConfigFor(map[string]any{
+			"maps": []any{[]map[string]int{{"n": 1}}},
+		})
+		Expect(cMapConvErr.AddOverride("maps.[0].[0].n", "bad-int")).NotTo(HaveOccurred())
+		Expect(cMapConvErr.InitConfig()).NotTo(HaveOccurred())
+		intMapErr := &IntMapMatrix{}
+		Expect(cMapConvErr.Unmarshal(intMapErr)).To(HaveOccurred())
+		Expect(intMapErr.maps).To(BeNil())
+
+		// Non-string-keyed typed map row with descendant override returns a conversion error
+		type IntKeyMapMatrix struct {
+			maps [][]map[int]string
+		}
+		cIntKeyErr := config.NewConfigFor(map[string]any{
+			"maps": []any{[]map[int]string{{80: "http"}}},
+		})
+		Expect(cIntKeyErr.AddOverride("maps.[0].[0].80", "https")).NotTo(HaveOccurred())
+		Expect(cIntKeyErr.InitConfig()).NotTo(HaveOccurred())
+		intKeyMapErr := &IntKeyMapMatrix{}
+		Expect(cIntKeyErr.Unmarshal(intKeyMapErr)).To(HaveOccurred())
+		Expect(intKeyMapErr.maps).To(BeNil())
+
+		// Nil typed map element with descendant override returns a conversion error
+		cNilMapErr := config.NewConfigFor(map[string]any{
+			"maps": []any{[]map[string]string{nil}},
+		})
+		Expect(cNilMapErr.AddOverride("maps.[0].[0].a", "x")).NotTo(HaveOccurred())
+		Expect(cNilMapErr.InitConfig()).NotTo(HaveOccurred())
+		Expect(cNilMapErr.Unmarshal(&StrMapMatrix{})).To(HaveOccurred())
+	})
+
+	It("applies descendant overrides to typed TextMap elements, typed slice fields, cyclic nodes, and typed pointer rows", func() {
+		// 1. Typed TextMap slice element with descendant override + string input + whole-element string override
+		type TextMapSlice struct {
+			items []TextMap
+		}
+		cTextMap := config.NewConfigFor(map[string]any{
+			"items": []any{
+				"a=b",
+				TextMap{"k": "old"},
+				TextMap{"x": "y"},
+			},
+		})
+		Expect(cTextMap.AddOverride("items.[1]", "k=replaced")).NotTo(HaveOccurred())
+		Expect(cTextMap.AddOverride("items.[2].x", "z")).NotTo(HaveOccurred())
+		Expect(cTextMap.InitConfig()).NotTo(HaveOccurred())
+		tmTarget := &TextMapSlice{}
+		Expect(cTextMap.Unmarshal(tmTarget)).NotTo(HaveOccurred())
+		Expect(tmTarget.items).To(Equal([]TextMap{
+			{"a": "b"},
+			{"k": "replaced"},
+			{"x": "z"},
+		}))
+
+		// 2. Cyclic *Node pointer in typed row struct: Name override finishes and leaves Next intact
+		type Node struct {
+			Next     *Node
+			Name     string
+			Children []Node
+		}
+		type NodeWrapper struct {
+			Node      *Node
+			Tags      []string
+			EmptyTags []string
+		}
+		type NodeMatrix struct {
+			items [][]NodeWrapper
+		}
+		cyclicNode := &Node{Name: "orig", Children: []Node{{Name: "child"}}}
+		cyclicNode.Next = cyclicNode
+		origTags := []string{"old", "keep"}
+		cCycle := config.NewConfigFor(map[string]any{
+			"items": []any{
+				[]NodeWrapper{
+					{Node: cyclicNode, Tags: origTags, EmptyTags: []string{}},
+				},
+			},
+		})
+		Expect(cCycle.AddOverride("items.[0].[0].Node.Name", "renamed")).NotTo(HaveOccurred())
+		Expect(cCycle.AddOverride("items.[0].[0].Tags.[0]", "new")).NotTo(HaveOccurred())
+		Expect(cCycle.AddOverride("items.[0].[0].EmptyTags.[0]", "ignored")).NotTo(HaveOccurred())
+		Expect(cCycle.InitConfig()).NotTo(HaveOccurred())
+		nodeTarget := &NodeMatrix{}
+		Expect(cCycle.Unmarshal(nodeTarget)).NotTo(HaveOccurred())
+		Expect(nodeTarget.items[0][0].Node.Name).To(Equal("renamed"))
+		Expect(nodeTarget.items[0][0].Node.Next).To(BeIdenticalTo(cyclicNode))
+		Expect(cyclicNode.Name).To(Equal("orig"))
+		Expect(nodeTarget.items[0][0].Tags).To(Equal([]string{"new", "keep"}))
+		Expect(origTags[0]).To(Equal("old"))
+		Expect(nodeTarget.items[0][0].EmptyTags).To(BeEmpty())
+
+		// 3. Typed pointer rows []*Book preserve unmodified/nil pointers and override copies of affected pointees
+		type BookPtrMatrix struct {
+			books [][]*Book
+		}
+		t1, t2 := "T1", "T2"
+		b1 := &Book{author: "Hugo", title: &t1, pages: 100}
+		b2 := &Book{author: "Dumas", title: &t2, pages: 200}
+		cPtrRow := config.NewConfigFor(map[string]any{
+			"books": []any{
+				[]*Book{b1, b2, nil},
+				[]any{
+					map[string]any{"author": "Balzac", "title": "T3", "pages": 300},
+					nil,
+					"not-a-book",
+				},
+			},
+		})
+		Expect(cPtrRow.AddOverride("books.[0].[0].author", "Zola")).NotTo(HaveOccurred())
+		Expect(cPtrRow.AddOverride("books.[0].[0].title", "NewT1")).NotTo(HaveOccurred())
+		Expect(cPtrRow.AddOverride("books.[1].[0].author", "Flaubert")).NotTo(HaveOccurred())
+		Expect(cPtrRow.InitConfig()).NotTo(HaveOccurred())
+		ptrMat := &BookPtrMatrix{}
+		Expect(cPtrRow.Unmarshal(ptrMat)).NotTo(HaveOccurred())
+		Expect(ptrMat.books).To(HaveLen(2))
+		Expect(ptrMat.books[0]).To(HaveLen(3))
+		Expect(ptrMat.books[0][0].author).To(Equal("Zola"))
+		Expect(*ptrMat.books[0][0].title).To(Equal("NewT1"))
+		Expect(b1.author).To(Equal("Hugo"))
+		Expect(*b1.title).To(Equal("T1"))
+		Expect(ptrMat.books[0][1]).To(BeIdenticalTo(b2))
+		Expect(ptrMat.books[0][2]).To(BeNil())
+		Expect(ptrMat.books[1]).To(HaveLen(2))
+		Expect(ptrMat.books[1][0].author).To(Equal("Flaubert"))
+		Expect(ptrMat.books[1][1]).To(BeNil())
+
+		// Pointer-slice error cases: whole-element override, nil-pointer override, invalid field override
+		cPtrWholeErr := config.NewConfigFor(map[string]any{"books": []any{[]*Book{b1}}})
+		Expect(cPtrWholeErr.AddOverride("books.[0].[0]", "bad")).NotTo(HaveOccurred())
+		Expect(cPtrWholeErr.InitConfig()).NotTo(HaveOccurred())
+		Expect(cPtrWholeErr.Unmarshal(&BookPtrMatrix{})).To(HaveOccurred())
+
+		cPtrNilTypedErr := config.NewConfigFor(map[string]any{"books": []any{[]*Book{nil}}})
+		Expect(cPtrNilTypedErr.AddOverride("books.[0].[0].author", "Zola")).NotTo(HaveOccurred())
+		Expect(cPtrNilTypedErr.InitConfig()).NotTo(HaveOccurred())
+		Expect(cPtrNilTypedErr.Unmarshal(&BookPtrMatrix{})).To(HaveOccurred())
+
+		cPtrNilUntypedErr := config.NewConfigFor(map[string]any{"books": []any{[]any{nil}}})
+		Expect(cPtrNilUntypedErr.AddOverride("books.[0].[0].author", "Zola")).NotTo(HaveOccurred())
+		Expect(cPtrNilUntypedErr.InitConfig()).NotTo(HaveOccurred())
+		Expect(cPtrNilUntypedErr.Unmarshal(&BookPtrMatrix{})).To(HaveOccurred())
+
+		cPtrFieldErr := config.NewConfigFor(map[string]any{"books": []any{[]*Book{b1}}})
+		Expect(cPtrFieldErr.AddOverride("books.[0].[0].pages", "bad")).NotTo(HaveOccurred())
+		Expect(cPtrFieldErr.InitConfig()).NotTo(HaveOccurred())
+		Expect(cPtrFieldErr.Unmarshal(&BookPtrMatrix{})).To(HaveOccurred())
+
+		cPtrObjErr := config.NewConfigFor(map[string]any{"books": []any{[]any{map[string]any{"pages": 1}}}})
+		Expect(cPtrObjErr.AddOverride("books.[0].[0].pages", "bad")).NotTo(HaveOccurred())
+		Expect(cPtrObjErr.InitConfig()).NotTo(HaveOccurred())
+		Expect(cPtrObjErr.Unmarshal(&BookPtrMatrix{})).To(HaveOccurred())
+	})
+
+	It("supports typed string-keyed maps in GetConfigValue, staged GetSubConfig on typed slice rows, and DAG clone memoization", func() {
+		// 1. Typed string-keyed maps in GetConfigValue (including nested typed maps and missing keys)
+		c := config.NewConfigFor(map[string]any{
+			"maps":   []any{[]map[string]string{{"a": "1"}}},
+			"nested": []any{map[string]map[string]string{"x": {"y": "val"}}},
+			"matrix": []any{[]string{"a", "b"}},
+		})
+		Expect(c.AddOverride("maps.[0].[0].a", "override")).NotTo(HaveOccurred())
+		Expect(c.AddOverride("matrix.[+0].[01]", "z")).NotTo(HaveOccurred())
+		Expect(c.InitConfig()).NotTo(HaveOccurred())
+
+		vMap, err := c.GetConfigValue("maps.[0].[0].a")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(vMap).To(Equal("override"))
+
+		vNested, err := c.GetConfigValue("nested.[0].x.y")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(vNested).To(Equal("val"))
+
+		_, err = c.GetConfigValue("nested.[0].x.missing")
+		Expect(err).To(HaveOccurred())
+
+		// 2. Staged GetSubConfig through typed slice rows preserves wrapped key and index metadata
+		sub, err := c.GetSubConfig("matrix.[0]")
+		Expect(err).NotTo(HaveOccurred())
+		stagedVal, err := sub.GetConfigValue("0.[1]")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(stagedVal).To(Equal("z"))
+
+		// 3. Shared DAG reuses completed clones within a single clone operation without exponential blowup
+		leaf := []string{"a"}
+		var level any = leaf
+		for range 22 {
+			level = []any{level, level}
+		}
+		clonedDAG := config.DeepCloneMap(map[string]any{"root": level})
+		rootPair := clonedDAG["root"].([]any)
+		Expect(reflect.ValueOf(rootPair[0]).Pointer()).To(Equal(reflect.ValueOf(rootPair[1]).Pointer()))
+		Expect(reflect.ValueOf(rootPair[0]).Pointer()).NotTo(Equal(reflect.ValueOf(level.([]any)[0]).Pointer()))
 	})
 })

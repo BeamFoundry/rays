@@ -49,6 +49,7 @@ var _ = Describe("Config", func() {
 
 		instance := GetBeamDefaultInstance[*BeamWithConfig]()
 		Expect(instance.config.beam.GetValue()).To(Equal("config"))
+		Expect(instance.config.fail).To(BeFalse())
 	})
 	It("can override a value", func() {
 		Expect(GetContainer().LoadConfig(config)).NotTo(HaveOccurred())
@@ -139,9 +140,6 @@ var _ = Describe("Config", func() {
 		AddBeamFor(&BeamWithConfig{})
 
 		err := GetContainer().Initialize()
-		Expect(err).NotTo(HaveOccurred())
-
-		instance := GetBeamDefaultInstance[*BeamWithConfig]()
-		Expect(instance.config.fail).To(BeFalse())
+		Expect(err).To(HaveOccurred())
 	})
 })
