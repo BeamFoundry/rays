@@ -150,6 +150,15 @@ func (m ValueTextMap) UnmarshalText(text []byte) error {
 	return nil
 }
 
+type NonComparableKey struct {
+	Part any
+}
+
+func (k *NonComparableKey) UnmarshalText(text []byte) error {
+	k.Part = append([]byte(nil), text...)
+	return nil
+}
+
 //go:embed testdata/*
 var testdata embed.FS
 
@@ -2927,5 +2936,180 @@ var _ = Describe("config", func() {
 		byteMat := &ByteMatrix{}
 		Expect(cByteMat.Unmarshal(byteMat)).NotTo(HaveOccurred())
 		Expect(byteMat.rows).To(Equal([][]byte{[]byte("abc"), {65, 67}}))
+
+		// Assignable typed rows (e.g. []string in [][]string) are preserved alongside []any rows, while unrelated shapes are skipped
+		type MatrixStr struct {
+			matrix [][]string
+		}
+		cMatStr := config.NewConfigFor(map[string]any{
+			"matrix": []any{
+				[]string{"a", "b"},
+				[]any{"c", "d"},
+				"not-a-slice",
+			},
+		})
+		Expect(cMatStr.AddOverride("matrix.[1].[1]", "z")).NotTo(HaveOccurred())
+		Expect(cMatStr.InitConfig()).NotTo(HaveOccurred())
+		matStr := &MatrixStr{}
+		Expect(cMatStr.Unmarshal(matStr)).NotTo(HaveOccurred())
+		Expect(matStr.matrix).To(Equal([][]string{{"a", "b"}, {"c", "z"}}))
+	})
+
+	It("validates from-path syntax on CopyDefaultConfig registration while deferring source lookup to InitConfig", func() {
+		c := config.NewConfig()
+		Expect(c.CopyDefaultConfig("", "dst.book")).To(HaveOccurred())
+		Expect(c.CopyDefaultConfig("regions.us east", "dst.book")).To(HaveOccurred())
+		Expect(c.CopyDefaultConfigForProfile("", "dst.book", "dev")).To(HaveOccurred())
+		Expect(c.CopyDefaultConfigForProfile("regions.us east", "dst.book", "dev")).To(HaveOccurred())
+
+		// Valid from path can be registered before defaults are loaded
+		Expect(c.CopyDefaultConfig("regions.[us east]", "copied.region")).NotTo(HaveOccurred())
+		Expect(c.CopyDefaultConfigForProfile("regions.[us east]", "copied.devRegion", "dev")).NotTo(HaveOccurred())
+		Expect(c.SetActiveProfiles([]string{"dev"})).NotTo(HaveOccurred())
+		Expect(c.LoadDefaultConfig(map[string]any{
+			"regions": map[string]any{
+				"us east": map[string]any{"host": "east.internal"},
+			},
+		})).NotTo(HaveOccurred())
+		Expect(c.InitConfig()).NotTo(HaveOccurred())
+
+		v, err := c.GetConfigValue("copied.region.host")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(v).To(Equal("east.internal"))
+
+		vDev, err := c.GetConfigValue("copied.devRegion.host")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(vDev).To(Equal("east.internal"))
+	})
+
+	It("ranks child-local overrides above inherited overrides across map boundaries and probes map overrides directly", func() {
+		type ItemsHolder struct {
+			items []Book
+		}
+
+		// Parent registers canonical slice override under a map boundary, child registers local alias
+		parent := config.NewConfigFor(map[string]any{
+			"groups": map[string]any{
+				"east": map[string]any{
+					"label": "orig",
+					"items": []any{
+						map[string]any{"author": "Base", "title": "T", "pages": 10},
+					},
+				},
+			},
+		})
+		Expect(parent.AddOverride("groups.east.items.[0].author", "InheritedCanonical")).NotTo(HaveOccurred())
+		Expect(parent.AddOverride("groups.east.label", "MapOverride")).NotTo(HaveOccurred())
+		Expect(parent.InitConfig()).NotTo(HaveOccurred())
+
+		// Direct O(1) lookup for non-slice multi-segment paths (hit and miss)
+		labelVal, err := parent.GetConfigValue("groups.east.label")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(labelVal).To(Equal("MapOverride"))
+
+		child, err := parent.GetSubConfig("groups.east")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(child.AddOverride("items.[+0].author", "LocalAlias")).NotTo(HaveOccurred())
+
+		// Direct lookup, staged lookup, and Unmarshal all pick LocalAlias over InheritedCanonical
+		val, err := child.GetConfigValue("items.[0].author")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(val).To(Equal("LocalAlias"))
+
+		staged, err := child.GetSubConfig("items.[0]")
+		Expect(err).NotTo(HaveOccurred())
+		stagedVal, err := staged.GetConfigValue("author")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(stagedVal).To(Equal("LocalAlias"))
+
+		holder := &ItemsHolder{}
+		Expect(child.Unmarshal(holder)).NotTo(HaveOccurred())
+		Expect(holder.items).To(HaveLen(1))
+		Expect(holder.items[0].author).To(Equal("LocalAlias"))
+
+		// Within the same local scope, canonical spelling still outranks local alias
+		Expect(child.AddOverride("items.[0].author", "LocalCanonical")).NotTo(HaveOccurred())
+		val2, err := child.GetConfigValue("items.[0].author")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(val2).To(Equal("LocalCanonical"))
+
+		holder2 := &ItemsHolder{}
+		Expect(child.Unmarshal(holder2)).NotTo(HaveOccurred())
+		Expect(holder2.items[0].author).To(Equal("LocalCanonical"))
+	})
+
+	It("supports uintptr string overrides, rejects non-comparable map keys, applies overrides to typed rows, and isolates cloned typed slices", func() {
+		// 1. uintptr string override (valid, out-of-range overflow, and uintptr-to-string formatting)
+		type PtrNumCfg struct {
+			text string
+			addr uintptr
+		}
+		cPtr := config.NewConfigFor(map[string]any{
+			"addr": uintptr(42),
+			"text": uintptr(7),
+		})
+		Expect(cPtr.AddOverride("addr", "43")).NotTo(HaveOccurred())
+		Expect(cPtr.InitConfig()).NotTo(HaveOccurred())
+		ptrTarget := &PtrNumCfg{}
+		Expect(cPtr.Unmarshal(ptrTarget)).NotTo(HaveOccurred())
+		Expect(ptrTarget.addr).To(Equal(uintptr(43)))
+		Expect(ptrTarget.text).To(Equal("7"))
+
+		cPtrOverflow := config.NewConfigFor(map[string]any{"addr": uintptr(42)})
+		Expect(cPtrOverflow.AddOverride("addr", "999999999999999999999999999999")).NotTo(HaveOccurred())
+		Expect(cPtrOverflow.InitConfig()).NotTo(HaveOccurred())
+		Expect(cPtrOverflow.Unmarshal(&PtrNumCfg{})).To(HaveOccurred())
+
+		// 2. Non-comparable converted map key returns error instead of panicking
+		type BadKeyMap struct {
+			items map[NonComparableKey]string
+		}
+		cBadKey := config.NewConfigFor(map[string]any{
+			"items": map[string]any{"raw": "val"},
+		})
+		Expect(cBadKey.InitConfig()).NotTo(HaveOccurred())
+		badKeyTarget := &BadKeyMap{}
+		Expect(cBadKey.Unmarshal(badKeyTarget)).To(HaveOccurred())
+		Expect(badKeyTarget.items).To(BeNil())
+
+		// 3. Descendant overrides apply to assignable typed rows while unoverridden typed rows keep the fast path
+		type MatrixStr struct {
+			matrix [][]string
+		}
+		cTypedMat := config.NewConfigFor(map[string]any{
+			"matrix": []any{
+				[]string{"a", "b"},
+				[]string{"c", "d"},
+			},
+		})
+		Expect(cTypedMat.AddOverride("matrix.[0].[1]", "z")).NotTo(HaveOccurred())
+		Expect(cTypedMat.InitConfig()).NotTo(HaveOccurred())
+		typedMat := &MatrixStr{}
+		Expect(cTypedMat.Unmarshal(typedMat)).NotTo(HaveOccurred())
+		Expect(typedMat.matrix).To(Equal([][]string{{"a", "z"}, {"c", "d"}}))
+
+		// 4. GetSubConfig clones mutable typed slices so child mutations do not affect the parent
+		parent := config.NewConfigFor(map[string]any{
+			"service": map[string]any{
+				"matrix":   []any{[]string{"a", "b"}},
+				"nilRow":   []string(nil),
+				"ifaceRow": []error{nil},
+			},
+		})
+		Expect(parent.InitConfig()).NotTo(HaveOccurred())
+
+		child, err := parent.GetSubConfig("service")
+		Expect(err).NotTo(HaveOccurred())
+		childMat := &MatrixStr{}
+		Expect(child.Unmarshal(childMat)).NotTo(HaveOccurred())
+		Expect(childMat.matrix).To(Equal([][]string{{"a", "b"}}))
+
+		childMat.matrix[0][0] = "mutated"
+
+		parentSub, err := parent.GetSubConfig("service")
+		Expect(err).NotTo(HaveOccurred())
+		parentMat := &MatrixStr{}
+		Expect(parentSub.Unmarshal(parentMat)).NotTo(HaveOccurred())
+		Expect(parentMat.matrix).To(Equal([][]string{{"a", "b"}}))
 	})
 })

@@ -54,11 +54,13 @@ type overrideRank struct {
 }
 
 // overrideEntry stores a registered override by its exact lowercased path segments,
-// its string value, and any slice-index precedence ranks accumulated from stripped prefixes.
+// its string value, any slice-index precedence ranks accumulated from stripped prefixes,
+// and its inheritance scope depth (0 for local overrides, incremented on each child copy).
 type overrideEntry struct {
 	value    string
 	segments []string
 	ranks    []overrideRank
+	scope    int
 }
 
 // sliceOverrideIndex stores pre-indexed exact whole-element and field-scoped overrides
@@ -287,12 +289,15 @@ func (this *Config) LoadDefaultConfigAt(config map[string]any, root string) Erro
 }
 
 // CopyDefaultConfig registers a duplication rule copying default configuration from one path to another.
-// Returns an error if the container has already been initialized or if to is not a valid destination path.
+// Returns an error if the container has already been initialized or if from or to is not a valid path.
 func (this *Config) CopyDefaultConfig(from, to string) Error {
 	this.lock.Lock()
 	defer this.lock.Unlock()
 	if this.isInitialized() {
 		return NewError("InitializationError", "Container is already initialized")
+	}
+	if _, err := this.parsePath(from); err != nil {
+		return err
 	}
 	if _, err := this.parsePath(to); err != nil {
 		return err
@@ -305,12 +310,15 @@ func (this *Config) CopyDefaultConfig(from, to string) Error {
 }
 
 // CopyDefaultConfigForProfile registers a duplication rule copying default configuration for a specific profile.
-// Returns an error if the container has already been initialized or if to is not a valid destination path.
+// Returns an error if the container has already been initialized or if from or to is not a valid path.
 func (this *Config) CopyDefaultConfigForProfile(from, to, profile string) Error {
 	this.lock.Lock()
 	defer this.lock.Unlock()
 	if this.isInitialized() {
 		return NewError("InitializationError", "Container is already initialized")
+	}
+	if _, err := this.parsePath(from); err != nil {
+		return err
 	}
 	if _, err := this.parsePath(to); err != nil {
 		return err
@@ -519,7 +527,22 @@ func (this *Config) deepCloneSlice(s []any) []any {
 	return cp
 }
 
-// deepCloneValue returns a deep copy of v if v is a map[string]any or []any,
+// deepCloneTypedSlice returns an independent copy of a typed Go slice while preserving
+// its concrete slice type and recursively cloning any nested mutable values.
+func (this *Config) deepCloneTypedSlice(rv reflect.Value) any {
+	if rv.IsNil() {
+		return rv.Interface()
+	}
+	cp := reflect.MakeSlice(rv.Type(), rv.Len(), rv.Len())
+	for i := range rv.Len() {
+		if cloned := this.deepCloneValue(rv.Index(i).Interface()); cloned != nil {
+			cp.Index(i).Set(reflect.ValueOf(cloned))
+		}
+	}
+	return cp.Interface()
+}
+
+// deepCloneValue returns a deep copy of v if v is a map[string]any, []any, or typed slice,
 // or returns v unaltered if it is an immutable scalar type.
 func (this *Config) deepCloneValue(v any) any {
 	switch val := v.(type) {
@@ -528,6 +551,11 @@ func (this *Config) deepCloneValue(v any) any {
 	case []any:
 		return this.deepCloneSlice(val)
 	default:
+		if v != nil {
+			if rv := reflect.ValueOf(v); rv.Kind() == reflect.Slice {
+				return this.deepCloneTypedSlice(rv)
+			}
+		}
 		return v
 	}
 }
@@ -630,13 +658,14 @@ func (this *Config) encodeOverrideSegments(segments []string) string {
 }
 
 // upsertOverride inserts or replaces an override entry matching the exact segment sequence
-// in O(1) time via overrideIndex, keeping the higher-precedence entry when ranks are present
-// or replacing on re-registration.
+// in O(1) time via overrideIndex, keeping the higher-precedence entry or replacing on
+// same-scope re-registration without accumulated slice ranks.
 func (this *Config) upsertOverride(candidate overrideEntry) {
 	encoded := this.encodeOverrideSegments(candidate.segments)
 	if pos, exists := this.overrideIndex[encoded]; exists {
-		if (len(candidate.ranks) == 0 && len(this.overrides[pos].ranks) == 0) ||
-			this.isHigherOverridePrecedence(candidate.ranks, this.overrides[pos].ranks) {
+		existing := this.overrides[pos]
+		if (candidate.scope == existing.scope && len(candidate.ranks) == 0 && len(existing.ranks) == 0) ||
+			this.isHigherOverridePrecedence(candidate, existing) {
 			this.overrides[pos] = candidate
 		}
 		return
@@ -661,7 +690,7 @@ func (this *Config) getSegmentOverride(key string) (string, bool) {
 }
 
 // copyOverridesForKey copies child overrides whose first segment matches key (case-insensitive)
-// into target, stripping only that first segment while preserving remaining segments and ranks.
+// into target, stripping only that first segment while incrementing inheritance scope and preserving ranks.
 func (this *Config) copyOverridesForKey(target *Config, key string) {
 	if len(this.overrides) == 0 {
 		return
@@ -674,23 +703,24 @@ func (this *Config) copyOverridesForKey(target *Config, key string) {
 				value:    entry.value,
 				segments: entry.segments[1:],
 				ranks:    entry.ranks,
+				scope:    entry.scope + 1,
 			})
 		}
 	}
 }
 
-// isHigherOverridePrecedence defines a strict total order over override rank slices, making
-// precedence independent of registration order: closer-scoped overrides (fewer inherited outer
-// slice levels, i.e. shorter ranks) outrank inherited ancestor overrides; within the same scope
-// depth, ranks are compared outermost to innermost with canonical "[N]" outranking aliases and
-// lexicographically smaller alias tokens winning.
-func (this *Config) isHigherOverridePrecedence(candidate, existing []overrideRank) bool {
-	if len(candidate) != len(existing) {
-		return len(candidate) < len(existing)
+// isHigherOverridePrecedence defines a strict total order over override entries, making
+// precedence independent of registration order: closer-scoped overrides (smaller scope depth)
+// outrank inherited ancestor overrides across both map and slice boundaries; within the same
+// scope depth, slice ranks are compared outermost to innermost with canonical "[N]" outranking
+// aliases and lexicographically smaller alias tokens winning.
+func (this *Config) isHigherOverridePrecedence(candidate, existing overrideEntry) bool {
+	if candidate.scope != existing.scope {
+		return candidate.scope < existing.scope
 	}
 	better := false
-	for i := range len(candidate) {
-		a, b := candidate[i], existing[i]
+	for i := range min(len(candidate.ranks), len(existing.ranks)) {
+		a, b := candidate.ranks[i], existing.ranks[i]
 		if a.canonical != b.canonical {
 			better = a.canonical
 			break
@@ -732,8 +762,23 @@ func (this *Config) matchOverridePath(entrySegments, querySegments []string, sli
 }
 
 // findOverrideForSegments finds the highest-precedence exact override matching segments
-// with slice traversal positions recorded in sliceIndices.
+// with slice traversal positions recorded in sliceIndices. When no slice indices were
+// traversed, it probes overrideIndex directly in O(1) time.
 func (this *Config) findOverrideForSegments(segments []string, sliceIndices map[int]int) (string, bool) {
+	if len(this.overrides) == 0 {
+		return "", false
+	}
+	if len(sliceIndices) == 0 {
+		lowered := make([]string, len(segments))
+		for i, seg := range segments {
+			lowered[i] = String(seg).ToLowerCase().String()
+		}
+		pos, exists := this.overrideIndex[this.encodeOverrideSegments(lowered)]
+		if !exists {
+			return "", false
+		}
+		return this.overrides[pos].value, true
+	}
 	var best overrideEntry
 	found := false
 	for i := range this.overrides {
@@ -745,8 +790,9 @@ func (this *Config) findOverrideForSegments(segments []string, sliceIndices map[
 		candidate := overrideEntry{
 			value: entry.value,
 			ranks: slices.Concat(entry.ranks, matchedRanks),
+			scope: entry.scope,
 		}
-		if !found || this.isHigherOverridePrecedence(candidate.ranks, best.ranks) {
+		if !found || this.isHigherOverridePrecedence(candidate, best) {
 			best = candidate
 			found = true
 		}
@@ -754,11 +800,12 @@ func (this *Config) findOverrideForSegments(segments []string, sliceIndices map[
 	return best.value, found
 }
 
-// copyOverridesForSegments copies overrides matching segments into target, appending the
-// precedence ranks of stripped slice prefixes and resolving collisions deterministically so
-// complete and staged traversals always agree. When retainedSegment is non-empty (for a
-// wrapped slice child retaining its field name), exact matches are preserved under retainedSegment
-// as well as child overrides; otherwise exact matches with no remaining path are discarded.
+// copyOverridesForSegments copies overrides matching segments into target, incrementing scope
+// depth, appending the precedence ranks of stripped slice prefixes, and resolving collisions
+// deterministically so complete and staged traversals always agree. When retainedSegment is
+// non-empty (for a wrapped slice child retaining its field name), exact matches are preserved
+// under retainedSegment as well as child overrides; otherwise exact matches with no remaining
+// path are discarded.
 func (this *Config) copyOverridesForSegments(target *Config, segments []string, sliceIndices map[int]int, retainedSegment string) {
 	for i := range this.overrides {
 		entry := this.overrides[i]
@@ -777,6 +824,7 @@ func (this *Config) copyOverridesForSegments(target *Config, segments []string, 
 			value:    entry.value,
 			segments: childSegs,
 			ranks:    slices.Concat(entry.ranks, matchedRanks),
+			scope:    entry.scope + 1,
 		})
 	}
 }
@@ -795,9 +843,10 @@ func (this *Config) indexSliceOverrideEntry(idx *sliceOverrideIndex, idxSeg stri
 			token:     idxSeg,
 			canonical: idxSeg == strconv.Itoa(parsed),
 		}),
+		scope: entry.scope,
 	}
 	if len(restSegs) == 0 {
-		if existing, exists := idx.elements[parsed]; !exists || this.isHigherOverridePrecedence(candidate.ranks, existing.ranks) {
+		if existing, exists := idx.elements[parsed]; !exists || this.isHigherOverridePrecedence(candidate, existing) {
 			idx.elements[parsed] = candidate
 		}
 		return
@@ -808,7 +857,7 @@ func (this *Config) indexSliceOverrideEntry(idx *sliceOverrideIndex, idxSeg stri
 		idx.fields[parsed] = fieldMap
 	}
 	encoded := this.encodeOverrideSegments(restSegs)
-	if existing, exists := fieldMap[encoded]; !exists || this.isHigherOverridePrecedence(candidate.ranks, existing.ranks) {
+	if existing, exists := fieldMap[encoded]; !exists || this.isHigherOverridePrecedence(candidate, existing) {
 		fieldMap[encoded] = candidate
 	}
 }
@@ -850,9 +899,10 @@ func (this *Config) buildDirectSliceOverrideIndex() *sliceOverrideIndex {
 }
 
 // applySliceIndexOverrides copies the pre-indexed field-scoped overrides for elemIdx into target,
-// preserving their segment sequences and accumulated prefix precedence ranks.
+// incrementing inheritance scope depth while preserving segment sequences and prefix precedence ranks.
 func (this *Config) applySliceIndexOverrides(target *Config, idx *sliceOverrideIndex, elemIdx int) {
 	for _, entry := range idx.fields[elemIdx] {
+		entry.scope++
 		target.upsertOverride(entry)
 	}
 }

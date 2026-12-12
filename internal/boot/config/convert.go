@@ -92,7 +92,7 @@ func (this *Config) convertStringToNumeric(val string, t reflect.Type) (reflect.
 			return reflect.Value{}, NewErrorFrom(err)
 		}
 		return reflect.ValueOf(integer).Convert(t), nil
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
 		integer, err := strconv.ParseUint(val, 10, t.Bits())
 		if err != nil {
 			return reflect.Value{}, NewErrorFrom(err)
@@ -118,7 +118,7 @@ func (this *Config) convertToString(value any, t reflect.Type) (reflect.Value, E
 		str = strconv.FormatBool(v.Bool())
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
 		str = strconv.FormatInt(v.Int(), 10)
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
 		str = strconv.FormatUint(v.Uint(), 10)
 	case reflect.Float32:
 		str = strconv.FormatFloat(v.Float(), 'g', -1, 32)

@@ -171,7 +171,7 @@ func (this *Config) unmarshalSliceValues(sliceType reflect.Type, vals []any, sli
 			if ok {
 				slice = reflect.Append(slice, elem)
 			}
-		case elemType.Kind() == reflect.Slice && (!this.isTextDecodableSlice(elemType) || this.isSliceValue(v)):
+		case this.shouldDecodeNestedSlice(elemType, v, sliceOverrides, i):
 			elem, ok, err := this.unmarshalNestedSliceElement(sliceOverrides, i, v, elemType)
 			if err != nil {
 				return reflect.Value{}, err
@@ -190,10 +190,42 @@ func (this *Config) unmarshalSliceValues(sliceType reflect.Type, vals []any, sli
 	return slice, nil
 }
 
+// shouldDecodeNestedSlice reports whether element v at index idx should be recursively
+// decoded as a nested sequence rather than converted directly as a scalar or assignable row.
+// Assignable typed rows keep the fast path unless they have descendant overrides to apply.
+func (this *Config) shouldDecodeNestedSlice(elemType reflect.Type, v any, sliceOverrides *sliceOverrideIndex, idx int) bool {
+	if elemType.Kind() != reflect.Slice {
+		return false
+	}
+	if this.isSliceValue(v) {
+		return true
+	}
+	if this.isAssignableTo(v, elemType) {
+		return len(sliceOverrides.fields[idx]) > 0
+	}
+	return !this.isTextDecodableSlice(elemType)
+}
+
+// extractNestedSliceElements converts a nested []any or assignable typed slice into []any elements.
+func (this *Config) extractNestedSliceElements(raw any, elemType reflect.Type) ([]any, bool) {
+	if innerVals, ok := raw.([]any); ok {
+		return innerVals, true
+	}
+	if !this.isAssignableTo(raw, elemType) {
+		return nil, false
+	}
+	rv := reflect.ValueOf(raw)
+	innerVals := make([]any, rv.Len())
+	for i := range rv.Len() {
+		innerVals[i] = rv.Index(i).Interface()
+	}
+	return innerVals, true
+}
+
 // unmarshalNestedSliceElement decodes a nested sequence element into elemType, applying
 // descendant overrides scoped to outer index idx.
 func (this *Config) unmarshalNestedSliceElement(sliceOverrides *sliceOverrideIndex, idx int, raw any, elemType reflect.Type) (reflect.Value, bool, Error) {
-	innerVals, ok := raw.([]any)
+	innerVals, ok := this.extractNestedSliceElements(raw, elemType)
 	if !ok {
 		return reflect.Value{}, false, nil
 	}
@@ -288,9 +320,12 @@ func (this *Config) unmarshalMap(mapType reflect.Type) (reflect.Value, Error) {
 	}
 }
 
-// setMapEntry inserts val at kval into m after rejecting non-reflexive keys (e.g. NaN)
-// and verifying that no earlier source key converted to the same map key.
+// setMapEntry inserts val at kval into m after rejecting non-comparable and non-reflexive keys
+// (e.g. structs containing slices or NaN) and verifying that no earlier source key converted to the same map key.
 func (this *Config) setMapEntry(m reflect.Value, seen map[any]string, rawKey string, kval, val reflect.Value) Error {
+	if !kval.Comparable() {
+		return NewError(conversionErrorName, fmt.Sprintf("map key %q converts to non-comparable value", rawKey))
+	}
 	keyIface := kval.Interface()
 	if !kval.Equal(reflect.ValueOf(keyIface)) {
 		return NewError(conversionErrorName, fmt.Sprintf("map key %q converts to non-reflexive value %v", rawKey, keyIface))
@@ -507,4 +542,9 @@ func (this *Config) isMapValue(v any) bool {
 func (this *Config) isSliceValue(v any) bool {
 	_, ok := v.([]any)
 	return ok
+}
+
+// isAssignableTo reports whether non-nil value v is directly assignable to t.
+func (this *Config) isAssignableTo(v any, t reflect.Type) bool {
+	return v != nil && reflect.TypeOf(v).AssignableTo(t)
 }
