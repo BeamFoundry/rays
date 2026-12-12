@@ -53,26 +53,19 @@ type overrideRank struct {
 	canonical bool
 }
 
-// overrideValue pairs a registered override value with the precedence ranks of any
-// slice-index prefixes stripped while propagating into child configurations.
-type overrideValue struct {
-	value string
-	ranks []overrideRank
-}
-
-// parsedSliceIndex holds the result of parsing a leading bracketed non-negative slice index token.
-type parsedSliceIndex struct {
-	token     string
-	rest      string
-	idx       int
-	canonical bool
+// overrideEntry stores a registered override by its exact lowercased path segments,
+// its string value, and any slice-index precedence ranks accumulated from stripped prefixes.
+type overrideEntry struct {
+	value    string
+	segments []string
+	ranks    []overrideRank
 }
 
 // sliceOverrideIndex stores pre-indexed exact whole-element and field-scoped overrides
 // for a single slice field, preserving multi-level precedence metadata across canonical and alias spellings.
 type sliceOverrideIndex struct {
-	elements map[int]overrideValue
-	fields   map[int]map[string]overrideValue
+	elements map[int]overrideEntry
+	fields   map[int]map[string]overrideEntry
 }
 
 // Config manages hierarchical configuration data, profiles, defaults, overrides,
@@ -82,9 +75,10 @@ type Config struct {
 	validator       *validator.Validate
 	config          HashMap[string, any]
 	profileConfig   HashMap[string, HashMap[string, any]]
-	overrides       HashMap[string, overrideValue]
 	result          HashMap[string, any]
 	defaultConfig   HashMap[string, any]
+	overrideIndex   map[string]int
+	overrides       []overrideEntry
 	profiles        []string
 	defaultConfigFS []fs.FS
 	duplicators     []configDuplicator
@@ -102,7 +96,8 @@ func NewConfig() *Config {
 		defaultConfigFS: []fs.FS{},
 		defaultConfig:   NewHashMap[string, any](),
 		duplicators:     []configDuplicator{},
-		overrides:       NewHashMap[string, overrideValue](),
+		overrideIndex:   map[string]int{},
+		overrides:       []overrideEntry{},
 		profileConfig:   NewHashMap[string, HashMap[string, any]](),
 		profiles:        []string{},
 		result:          NewHashMap[string, any](),
@@ -128,7 +123,8 @@ func (this *Config) newChildConfig() *Config {
 		defaultConfigFS: []fs.FS{},
 		defaultConfig:   NewHashMap[string, any](),
 		duplicators:     []configDuplicator{},
-		overrides:       NewHashMap[string, overrideValue](),
+		overrideIndex:   map[string]int{},
+		overrides:       []overrideEntry{},
 		profileConfig:   NewHashMap[string, HashMap[string, any]](),
 		profiles:        []string{},
 		result:          NewHashMap[string, any](),
@@ -162,6 +158,17 @@ func (this *Config) getActiveConfig() HashMap[string, any] {
 	return this.config
 }
 
+// getActiveValue looks up key in the active configuration without cloning the root map,
+// distinguishing an explicitly present nil value (nil, true) from an absent key (nil, false).
+func (this *Config) getActiveValue(key string) (any, bool) {
+	active := this.getActiveConfig()
+	if !active.ContainsKey(key) {
+		return nil, false
+	}
+	v, _ := active.Get(key).Get()
+	return v, true
+}
+
 // Reset clears all configurations, profiles, overrides, registered filesystems, and cached state.
 func (this *Config) Reset() {
 	this.lock.Lock()
@@ -169,7 +176,8 @@ func (this *Config) Reset() {
 	this.profiles = []string{}
 	this.config.Clear()
 	this.result.Clear()
-	this.overrides.Clear()
+	this.overrides = []overrideEntry{}
+	clear(this.overrideIndex)
 	this.configFS = []fs.FS{}
 	this.defaultConfig.Remove("test")
 	this.defaultConfigFS = slices.DeleteFunc(this.defaultConfigFS, func(f fs.FS) bool {
@@ -193,11 +201,14 @@ func (this *Config) AddOverride(key, value string) Error {
 	if err != nil {
 		return err
 	}
-	normalized := make([]string, len(segments))
+	lowered := make([]string, len(segments))
 	for i, seg := range segments {
-		normalized[i] = this.normalizeOverrideSegment(seg)
+		lowered[i] = String(seg).ToLowerCase().String()
 	}
-	this.overrides.Put(strings.Join(normalized, "."), overrideValue{value: value})
+	this.upsertOverride(overrideEntry{
+		value:    value,
+		segments: lowered,
+	})
 	return nil
 }
 
@@ -276,12 +287,15 @@ func (this *Config) LoadDefaultConfigAt(config map[string]any, root string) Erro
 }
 
 // CopyDefaultConfig registers a duplication rule copying default configuration from one path to another.
-// Returns an error if the container has already been initialized.
+// Returns an error if the container has already been initialized or if to is not a valid destination path.
 func (this *Config) CopyDefaultConfig(from, to string) Error {
 	this.lock.Lock()
 	defer this.lock.Unlock()
 	if this.isInitialized() {
 		return NewError("InitializationError", "Container is already initialized")
+	}
+	if _, err := this.parsePath(to); err != nil {
+		return err
 	}
 	this.duplicators = append(this.duplicators, configDuplicator{
 		from: from,
@@ -291,12 +305,15 @@ func (this *Config) CopyDefaultConfig(from, to string) Error {
 }
 
 // CopyDefaultConfigForProfile registers a duplication rule copying default configuration for a specific profile.
-// Returns an error if the container has already been initialized.
+// Returns an error if the container has already been initialized or if to is not a valid destination path.
 func (this *Config) CopyDefaultConfigForProfile(from, to, profile string) Error {
 	this.lock.Lock()
 	defer this.lock.Unlock()
 	if this.isInitialized() {
 		return NewError("InitializationError", "Container is already initialized")
+	}
+	if _, err := this.parsePath(to); err != nil {
+		return err
 	}
 	this.duplicators = append(this.duplicators, configDuplicator{
 		from:    from,
@@ -407,71 +424,73 @@ func (this *Config) ActiveProfiles() []string {
 }
 
 // GetConfigValue retrieves a string configuration value by dot-notated key path,
-// applying registered overrides and converting the value to string.
+// applying registered overrides and converting the value to string without cloning backing containers.
 func (this *Config) GetConfigValue(key string) (string, Error) {
 	segments, err := this.parsePath(key)
 	if err != nil {
 		return "", err
 	}
 
-	if len(segments) == 1 {
-		return this.getConfigValueBySegment(segments[0], key)
-	}
-	parentSegments := segments[:len(segments)-1]
-	c, wrappedSlice, err := this.getSubConfigBySegments(parentSegments, key)
-	if err != nil {
-		err.LogError()
+	firstVal, ok := this.getActiveValue(segments[0])
+	if !ok {
+		err := NewKeyNotFoundError(key, segments[0])
+		if len(segments) > 1 {
+			err.LogError()
+		} else {
+			this.logger.Debug("GetConfigValue: last key failed")
+		}
 		return "", err
 	}
 
-	lastSeg := segments[len(segments)-1]
-	if wrappedSlice {
-		return c.getSliceConfigValue(parentSegments[len(parentSegments)-1], lastSeg, key)
+	sliceIndices := map[int]int{}
+	v := firstVal
+	if len(segments) > 1 {
+		v, err = this.resolveChildValue(firstVal, segments, key, 0, sliceIndices)
+		if err != nil {
+			err.LogError()
+			return "", err
+		}
 	}
-	return c.getConfigValueBySegment(lastSeg, key)
-}
-
-// getSliceConfigValue resolves a final slice index segment against the wrapped slice fieldName,
-// validating index bounds and applying the highest-precedence whole-element override.
-func (this *Config) getSliceConfigValue(fieldName, indexSeg, fullKey string) (string, Error) {
-	idx, err := strconv.Atoi(indexSeg)
-	if err != nil {
-		return "", NewInvalidTypeKeyError(fieldName, fullKey)
-	}
-	raw, _ := this.getActiveConfig().Get(fieldName).Get()
-	vals, _ := raw.([]any)
-	if idx < 0 || idx >= len(vals) {
-		return "", NewKeyNotFoundError(indexSeg, fullKey)
-	}
-	v := vals[idx]
-	sliceOverrides := this.buildSliceOverrideIndex(fieldName)
-	if o, ok := sliceOverrides.elements[idx]; ok {
-		v = o.value
-	}
-	val, convErr := this.convert(v, reflect.TypeFor[string]())
-	if convErr != nil {
-		return "", convErr
-	}
-	return val.String(), nil
-}
-
-// getConfigValueBySegment retrieves a single decoded key from the active config map,
-// applying any registered override and converting the value to string.
-func (this *Config) getConfigValueBySegment(segment, fullKey string) (string, Error) {
-	override := this.normalizeOverrideSegment(segment)
-	v, ok := this.getActiveConfig().Get(segment).Get()
-	if !ok {
-		this.logger.Debug("GetConfigValue: last key failed")
-		return "", NewKeyNotFoundError(fullKey, segment)
-	}
-	if o, ok := this.overrides.Get(override).Get(); ok {
-		v = o.value
+	if o, ok := this.findOverrideForSegments(segments, sliceIndices); ok {
+		v = o
 	}
 	val, err := this.convert(v, reflect.TypeFor[string]())
 	if err != nil {
 		return "", err
 	}
 	return val.String(), nil
+}
+
+// resolveChildValue traverses nested maps and slices starting from the already-looked-up value
+// at segments[0] (at position offset), validating slice bounds without copying containers.
+func (this *Config) resolveChildValue(current any, segments []string, fullKey string, offset int, sliceIndices map[int]int) (any, Error) {
+	if childMap, ok := current.(map[string]any); ok {
+		nextKey := segments[1]
+		nextVal, exists := childMap[nextKey]
+		if !exists {
+			return nil, NewKeyNotFoundError(fullKey, nextKey)
+		}
+		if len(segments) == 2 {
+			return nextVal, nil
+		}
+		return this.resolveChildValue(nextVal, segments[1:], fullKey, offset+1, sliceIndices)
+	}
+	if childSlice, ok := current.([]any); ok {
+		idx, err := strconv.Atoi(segments[1])
+		if err != nil {
+			return nil, NewInvalidTypeKeyError(segments[0], fullKey)
+		}
+		if idx < 0 || idx >= len(childSlice) {
+			return nil, NewKeyNotFoundError(segments[1], fullKey)
+		}
+		sliceIndices[offset+1] = idx
+		elem := childSlice[idx]
+		if len(segments) == 2 {
+			return elem, nil
+		}
+		return this.resolveChildValue(elem, segments[1:], fullKey, offset+1, sliceIndices)
+	}
+	return nil, NewInvalidTypeKeyError(segments[0], fullKey)
 }
 
 // deepCloneMap returns an independent deep copy of the provided string-to-any map,
@@ -600,44 +619,77 @@ func (this *Config) getMapValue(m map[string]any, keys []string, fullKey string,
 	return nil, false, NewInvalidTypeKeyError(k, fullKey)
 }
 
-// copyOverridesWithPrefix copies overrides matching prefix from this container into target,
-// stripping prefix from each copied override key.
-func (this *Config) copyOverridesWithPrefix(target *Config, prefix string) {
-	for k, v := range this.overrides.Iterator() {
-		if p := String(k); p.StartsWith(prefix) {
-			target.overrides.Put(Strings(p).TrimPrefix(prefix), v)
+// encodeOverrideSegments encodes an exact sequence of lowercased path segments into a
+// collision-free length-prefixed index key so distinct segment sequences never collide.
+func (this *Config) encodeOverrideSegments(segments []string) string {
+	parts := make([]string, len(segments))
+	for i, seg := range segments {
+		parts[i] = strconv.Itoa(len(seg)) + ":" + seg + ";"
+	}
+	return strings.Join(parts, "")
+}
+
+// upsertOverride inserts or replaces an override entry matching the exact segment sequence
+// in O(1) time via overrideIndex, keeping the higher-precedence entry when ranks are present
+// or replacing on re-registration.
+func (this *Config) upsertOverride(candidate overrideEntry) {
+	encoded := this.encodeOverrideSegments(candidate.segments)
+	if pos, exists := this.overrideIndex[encoded]; exists {
+		if (len(candidate.ranks) == 0 && len(this.overrides[pos].ranks) == 0) ||
+			this.isHigherOverridePrecedence(candidate.ranks, this.overrides[pos].ranks) {
+			this.overrides[pos] = candidate
+		}
+		return
+	}
+	this.overrideIndex[encoded] = len(this.overrides)
+	this.overrides = append(this.overrides, candidate)
+}
+
+// getSegmentOverride looks up an exact single-segment override in O(1) time by literal key
+// identity (case-insensitive) without joining segments into a string.
+func (this *Config) getSegmentOverride(key string) (string, bool) {
+	if len(this.overrides) == 0 {
+		return "", false
+	}
+	lower := String(key).ToLowerCase().String()
+	encoded := strconv.Itoa(len(lower)) + ":" + lower + ";"
+	pos, exists := this.overrideIndex[encoded]
+	if !exists {
+		return "", false
+	}
+	return this.overrides[pos].value, true
+}
+
+// copyOverridesForKey copies child overrides whose first segment matches key (case-insensitive)
+// into target, stripping only that first segment while preserving remaining segments and ranks.
+func (this *Config) copyOverridesForKey(target *Config, key string) {
+	if len(this.overrides) == 0 {
+		return
+	}
+	lower := String(key).ToLowerCase().String()
+	for i := range this.overrides {
+		entry := this.overrides[i]
+		if len(entry.segments) > 1 && entry.segments[0] == lower {
+			target.upsertOverride(overrideEntry{
+				value:    entry.value,
+				segments: entry.segments[1:],
+				ranks:    entry.ranks,
+			})
 		}
 	}
 }
 
-// parseBracketedSliceIndex parses a leading bracketed non-negative integer index from rem
-// (e.g. "[1]", "[+1]", "[01]"), returning the raw token, parsed index, remainder after "]",
-// and whether the token used the exact canonical "[idx]" spelling.
-func (this *Config) parseBracketedSliceIndex(rem string) (parsedSliceIndex, bool) {
-	afterOpen, hasOpen := strings.CutPrefix(rem, "[")
-	if !hasOpen {
-		return parsedSliceIndex{}, false
-	}
-	token, rest, hasClose := strings.Cut(afterOpen, "]")
-	parsed, err := strconv.Atoi(token)
-	if !hasClose || err != nil || parsed < 0 {
-		return parsedSliceIndex{}, false
-	}
-	return parsedSliceIndex{
-		token:     token,
-		rest:      rest,
-		idx:       parsed,
-		canonical: token == strconv.Itoa(parsed),
-	}, true
-}
-
-// isHigherOverridePrecedence reports whether candidate outranks existing by comparing
-// accumulated slice-index ranks from outermost to innermost: canonical "[N]" outranks
-// aliases, and lexicographically smaller alias tokens win.
+// isHigherOverridePrecedence defines a strict total order over override rank slices, making
+// precedence independent of registration order: closer-scoped overrides (fewer inherited outer
+// slice levels, i.e. shorter ranks) outrank inherited ancestor overrides; within the same scope
+// depth, ranks are compared outermost to innermost with canonical "[N]" outranking aliases and
+// lexicographically smaller alias tokens winning.
 func (this *Config) isHigherOverridePrecedence(candidate, existing []overrideRank) bool {
-	n := min(len(candidate), len(existing))
+	if len(candidate) != len(existing) {
+		return len(candidate) < len(existing)
+	}
 	better := false
-	for i := range n {
+	for i := range len(candidate) {
 		a, b := candidate[i], existing[i]
 		if a.canonical != b.canonical {
 			better = a.canonical
@@ -651,84 +703,113 @@ func (this *Config) isHigherOverridePrecedence(candidate, existing []overrideRan
 	return better
 }
 
-// matchOverrideSegments checks whether overrideKey starts with the given path segments (followed by "."),
-// comparing bracketed numeric index spellings numerically only at positions recorded in sliceIndices.
-// It returns the remaining suffix, the ordered ranks of matched slice segments, and whether it matched.
-func (this *Config) matchOverrideSegments(overrideKey string, segments []string, sliceIndices map[int]int) (string, []overrideRank, bool) {
-	rem := overrideKey
+// matchOverridePath checks whether entrySegments starts with querySegments, comparing
+// numeric index spellings only at positions recorded in sliceIndices and comparing all
+// other segments by exact lowercased identity.
+func (this *Config) matchOverridePath(entrySegments, querySegments []string, sliceIndices map[int]int) ([]string, []overrideRank, bool) {
+	if len(entrySegments) < len(querySegments) {
+		return nil, nil, false
+	}
 	var matchedRanks []overrideRank
-	for i, seg := range segments {
+	for i, seg := range querySegments {
+		entrySeg := entrySegments[i]
 		if idx, isSlice := sliceIndices[i]; isSlice {
-			parsed, matched := this.parseBracketedSliceIndex(rem)
-			if !matched || parsed.idx != idx {
-				return "", nil, false
-			}
-			rest, hasDot := strings.CutPrefix(parsed.rest, ".")
-			if !hasDot {
-				return "", nil, false
+			parsed, err := strconv.Atoi(entrySeg)
+			if err != nil || parsed != idx {
+				return nil, nil, false
 			}
 			matchedRanks = append(matchedRanks, overrideRank{
-				token:     parsed.token,
-				canonical: parsed.canonical,
+				token:     entrySeg,
+				canonical: entrySeg == strconv.Itoa(idx),
 			})
-			rem = rest
 			continue
 		}
-		prefix := this.normalizeOverrideSegment(seg) + "."
-		rest, hasPrefix := strings.CutPrefix(rem, prefix)
-		if !hasPrefix {
-			return "", nil, false
+		if entrySeg != String(seg).ToLowerCase().String() {
+			return nil, nil, false
 		}
-		rem = rest
 	}
-	return rem, matchedRanks, true
+	return entrySegments[len(querySegments):], matchedRanks, true
+}
+
+// findOverrideForSegments finds the highest-precedence exact override matching segments
+// with slice traversal positions recorded in sliceIndices.
+func (this *Config) findOverrideForSegments(segments []string, sliceIndices map[int]int) (string, bool) {
+	var best overrideEntry
+	found := false
+	for i := range this.overrides {
+		entry := this.overrides[i]
+		rem, matchedRanks, ok := this.matchOverridePath(entry.segments, segments, sliceIndices)
+		if !ok || len(rem) != 0 {
+			continue
+		}
+		candidate := overrideEntry{
+			value: entry.value,
+			ranks: slices.Concat(entry.ranks, matchedRanks),
+		}
+		if !found || this.isHigherOverridePrecedence(candidate.ranks, best.ranks) {
+			best = candidate
+			found = true
+		}
+	}
+	return best.value, found
 }
 
 // copyOverridesForSegments copies overrides matching segments into target, appending the
 // precedence ranks of stripped slice prefixes and resolving collisions deterministically so
-// complete and staged traversals always agree. When childPrefix is non-empty (e.g. for a
-// wrapped slice child retaining its field name), it is prepended to each copied override key.
-func (this *Config) copyOverridesForSegments(target *Config, segments []string, sliceIndices map[int]int, childPrefix string) {
-	for k, ov := range this.overrides.Iterator() {
-		rem, matchedRanks, ok := this.matchOverrideSegments(k, segments, sliceIndices)
+// complete and staged traversals always agree. When retainedSegment is non-empty (for a
+// wrapped slice child retaining its field name), exact matches are preserved under retainedSegment
+// as well as child overrides; otherwise exact matches with no remaining path are discarded.
+func (this *Config) copyOverridesForSegments(target *Config, segments []string, sliceIndices map[int]int, retainedSegment string) {
+	for i := range this.overrides {
+		entry := this.overrides[i]
+		rem, matchedRanks, ok := this.matchOverridePath(entry.segments, segments, sliceIndices)
 		if !ok {
 			continue
 		}
-		childKey := childPrefix + rem
-		candidate := overrideValue{
-			value: ov.value,
-			ranks: slices.Concat(ov.ranks, matchedRanks),
+		if len(rem) == 0 && retainedSegment == "" {
+			continue
 		}
-		if existing, exists := target.overrides.Get(childKey).Get(); !exists || this.isHigherOverridePrecedence(candidate.ranks, existing.ranks) {
-			target.overrides.Put(childKey, candidate)
+		childSegs := rem
+		if retainedSegment != "" {
+			childSegs = slices.Concat([]string{retainedSegment}, rem)
 		}
+		target.upsertOverride(overrideEntry{
+			value:    entry.value,
+			segments: childSegs,
+			ranks:    slices.Concat(entry.ranks, matchedRanks),
+		})
 	}
 }
 
-// recordSliceOverride stores a single parsed slice override into idx, preserving multi-level
-// precedence ranks and keeping the highest-precedence override for each element or child key.
-func (this *Config) recordSliceOverride(idx *sliceOverrideIndex, parsed parsedSliceIndex, ov overrideValue) {
-	candidate := overrideValue{
-		value: ov.value,
-		ranks: append(slices.Clone(ov.ranks), overrideRank{
-			token:     parsed.token,
-			canonical: parsed.canonical,
+// indexSliceOverrideEntry parses idxSeg as a non-negative slice index and stores the resulting
+// whole-element or field-scoped override in idx, keeping the highest-precedence entry per key.
+func (this *Config) indexSliceOverrideEntry(idx *sliceOverrideIndex, idxSeg string, restSegs []string, entry overrideEntry) {
+	parsed, err := strconv.Atoi(idxSeg)
+	if err != nil || parsed < 0 {
+		return
+	}
+	candidate := overrideEntry{
+		value:    entry.value,
+		segments: restSegs,
+		ranks: append(slices.Clone(entry.ranks), overrideRank{
+			token:     idxSeg,
+			canonical: idxSeg == strconv.Itoa(parsed),
 		}),
 	}
-	if parsed.rest == "" {
-		if existing, exists := idx.elements[parsed.idx]; !exists || this.isHigherOverridePrecedence(candidate.ranks, existing.ranks) {
-			idx.elements[parsed.idx] = candidate
+	if len(restSegs) == 0 {
+		if existing, exists := idx.elements[parsed]; !exists || this.isHigherOverridePrecedence(candidate.ranks, existing.ranks) {
+			idx.elements[parsed] = candidate
 		}
 		return
 	}
-	suffix := strings.TrimPrefix(parsed.rest, ".")
-	fieldMap := idx.fields[parsed.idx]
+	fieldMap := idx.fields[parsed]
 	if fieldMap == nil {
-		fieldMap = map[string]overrideValue{}
-		idx.fields[parsed.idx] = fieldMap
+		fieldMap = map[string]overrideEntry{}
+		idx.fields[parsed] = fieldMap
 	}
-	if existing, exists := fieldMap[suffix]; !exists || this.isHigherOverridePrecedence(candidate.ranks, existing.ranks) {
-		fieldMap[suffix] = candidate
+	encoded := this.encodeOverrideSegments(restSegs)
+	if existing, exists := fieldMap[encoded]; !exists || this.isHigherOverridePrecedence(candidate.ranks, existing.ranks) {
+		fieldMap[encoded] = candidate
 	}
 }
 
@@ -737,58 +818,43 @@ func (this *Config) recordSliceOverride(idx *sliceOverrideIndex, parsed parsedSl
 // unified multi-level precedence.
 func (this *Config) buildSliceOverrideIndex(key string) *sliceOverrideIndex {
 	idx := &sliceOverrideIndex{
-		elements: map[int]overrideValue{},
-		fields:   map[int]map[string]overrideValue{},
+		elements: map[int]overrideEntry{},
+		fields:   map[int]map[string]overrideEntry{},
 	}
-	if this.overrides.Size() == 0 {
+	if len(this.overrides) == 0 {
 		return idx
 	}
-	prefix := this.normalizeOverrideSegment(key) + "."
-	for k, ov := range this.overrides.Iterator() {
-		rem, ok := strings.CutPrefix(k, prefix)
-		if !ok {
+	lower := String(key).ToLowerCase().String()
+	for i := range this.overrides {
+		entry := this.overrides[i]
+		if len(entry.segments) < 2 || entry.segments[0] != lower {
 			continue
 		}
-		parsed, ok := this.parseBracketedSliceIndex(rem)
-		if !ok {
-			continue
-		}
-		this.recordSliceOverride(idx, parsed, ov)
+		this.indexSliceOverrideEntry(idx, entry.segments[1], entry.segments[2:], entry)
+	}
+	return idx
+}
+
+// buildDirectSliceOverrideIndex indexes overrides whose leading segment is a slice index
+// (used when decoding nested slice elements whose outer index prefix was already stripped).
+func (this *Config) buildDirectSliceOverrideIndex() *sliceOverrideIndex {
+	idx := &sliceOverrideIndex{
+		elements: map[int]overrideEntry{},
+		fields:   map[int]map[string]overrideEntry{},
+	}
+	for i := range this.overrides {
+		entry := this.overrides[i]
+		this.indexSliceOverrideEntry(idx, entry.segments[0], entry.segments[1:], entry)
 	}
 	return idx
 }
 
 // applySliceIndexOverrides copies the pre-indexed field-scoped overrides for elemIdx into target,
-// preserving their accumulated prefix precedence ranks for deeper nested traversals.
+// preserving their segment sequences and accumulated prefix precedence ranks.
 func (this *Config) applySliceIndexOverrides(target *Config, idx *sliceOverrideIndex, elemIdx int) {
-	for k, ov := range idx.fields[elemIdx] {
-		target.overrides.Put(k, ov)
+	for _, entry := range idx.fields[elemIdx] {
+		target.upsertOverride(entry)
 	}
-}
-
-// normalizeOverrideSegment formats a single decoded key or raw map key into the canonical
-// lowercase form used when registering and matching overrides. Literal brackets and signs in
-// keys are preserved so map keys such as "1", "+1", "01", "east", and "[east]" stay distinct.
-func (this *Config) normalizeOverrideSegment(segment string) string {
-	lower := String(segment).ToLowerCase().String()
-	if this.needsBracketedSegment(lower) {
-		return "[" + lower + "]"
-	}
-	return lower
-}
-
-// needsBracketedSegment reports whether a segment must be bracket-quoted in override keys
-// (numeric indices/keys or keys containing non-word characters such as hyphens, spaces, dots, or brackets).
-func (this *Config) needsBracketedSegment(segment string) bool {
-	if _, err := strconv.Atoi(segment); err == nil {
-		return true
-	}
-	for i := range len(segment) {
-		if !this.isWordByte(segment[i]) {
-			return true
-		}
-	}
-	return false
 }
 
 // newSubConfigFromMap creates an isolated child Config from a literal map entry,
@@ -797,28 +863,26 @@ func (this *Config) newSubConfigFromMap(key string, m map[string]any) *Config {
 	s := this.newChildConfig()
 	s.config = NewHashMapFor(this.deepCloneMap(m))
 	s.result = NewHashMapFor(this.deepCloneMap(m))
-	prefix := this.normalizeOverrideSegment(key) + "."
-	this.copyOverridesWithPrefix(s, prefix)
+	this.copyOverridesForKey(s, key)
 	return s
 }
 
-// getSubConfigBySegments extracts an isolated sub-configuration for already-parsed path segments,
-// also reporting whether the returned sub-configuration wraps a slice under its field name.
-func (this *Config) getSubConfigBySegments(segments []string, fullKey string) (*Config, bool, Error) {
+// getSubConfigBySegments extracts an isolated sub-configuration for already-parsed path segments.
+func (this *Config) getSubConfigBySegments(segments []string, fullKey string) (*Config, Error) {
 	sliceIndices := map[int]int{}
 	c, wrappedSlice, err := this.getMapValue(this.getActiveConfig().Map(), segments, fullKey, 0, sliceIndices)
 	if err != nil {
-		return this.newChildConfig(), false, err
+		return this.newChildConfig(), err
 	}
 	s := this.newChildConfig()
 	s.config = NewHashMapFor(this.deepCloneMap(c))
 	s.result = NewHashMapFor(this.deepCloneMap(c))
-	childPrefix := ""
+	retainedSegment := ""
 	if wrappedSlice {
-		childPrefix = this.normalizeOverrideSegment(segments[len(segments)-1]) + "."
+		retainedSegment = String(segments[len(segments)-1]).ToLowerCase().String()
 	}
-	this.copyOverridesForSegments(s, segments, sliceIndices, childPrefix)
-	return s, wrappedSlice, nil
+	this.copyOverridesForSegments(s, segments, sliceIndices, retainedSegment)
+	return s, nil
 }
 
 // GetSubConfig extracts and returns an isolated sub-configuration rooted at the specified
@@ -828,8 +892,7 @@ func (this *Config) GetSubConfig(key string) (*Config, Error) {
 	if err != nil {
 		return this.newChildConfig(), err
 	}
-	s, _, err := this.getSubConfigBySegments(segments, key)
-	return s, err
+	return this.getSubConfigBySegments(segments, key)
 }
 
 // InitConfig executes configuration initialization:

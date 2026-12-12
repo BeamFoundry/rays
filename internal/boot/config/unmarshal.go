@@ -59,7 +59,7 @@ func (this *Config) unmarshalField(field *reflect.StructField, target reflect.Va
 	case this.isNestedStructPointer(field.Type):
 		return this.unmarshalStructPointerField(field.Name, target)
 	case field.Type.Kind() == reflect.Slice:
-		if field.Type == reflect.TypeFor[[]byte]() && this.hasEffectiveStringValue(field.Name) {
+		if this.isTextDecodableSlice(field.Type) && this.hasEffectiveStringValue(field.Name) {
 			return this.unmarshalScalarField(field, target)
 		}
 		return this.unmarshalSliceField(field, target)
@@ -73,69 +73,84 @@ func (this *Config) unmarshalField(field *reflect.StructField, target reflect.Va
 	}
 }
 
-// hasEffectiveStringValue reports whether name exists in the active configuration and its
-// effective value (accounting for any registered override) is a string.
+// isTextDecodableSlice reports whether slice type t can decode from text via []byte or encoding.TextUnmarshaler.
+func (this *Config) isTextDecodableSlice(t reflect.Type) bool {
+	return t == reflect.TypeFor[[]byte]() || reflect.PointerTo(t).Implements(textUnmarshalerType)
+}
+
+// hasEffectiveStringValue reports whether name exists in the active configuration (including an explicit null)
+// and its effective value (accounting for any registered override) is a string.
 func (this *Config) hasEffectiveStringValue(name string) bool {
-	v, ok := this.getActiveConfig().Get(name).Get()
+	v, ok := this.getActiveValue(name)
 	if !ok {
 		return false
 	}
-	override := this.normalizeOverrideSegment(name)
-	if _, hasOverride := this.overrides.Get(override).Get(); hasOverride {
+	if _, hasOverride := this.getSegmentOverride(name); hasOverride {
 		return true
 	}
-	return reflect.TypeOf(v).Kind() == reflect.String
+	return v != nil && reflect.TypeOf(v).Kind() == reflect.String
 }
 
 // unmarshalStructField unmarshals a nested configuration subtree into a struct field.
 func (this *Config) unmarshalStructField(name string, target reflect.Value) Error {
-	if s, err := this.GetSubConfig("[" + name + "]"); err == nil {
-		return s.unmarshal(target.Addr().Interface())
+	v, ok := this.getActiveValue(name)
+	if !ok {
+		return nil
 	}
-	return nil
+	entryMap, ok := v.(map[string]any)
+	if !ok {
+		return nil
+	}
+	return this.newSubConfigFromMap(name, entryMap).unmarshal(target.Addr().Interface())
 }
 
 // unmarshalStructPointerField allocates and unmarshals a nested configuration subtree into a pointer-to-struct field.
 func (this *Config) unmarshalStructPointerField(name string, target reflect.Value) Error {
-	if _, ok := this.getActiveConfig().Get(name).Get(); !ok {
+	v, ok := this.getActiveValue(name)
+	if !ok || v == nil {
 		return nil
 	}
-	s, err := this.GetSubConfig("[" + name + "]")
-	if err != nil {
-		return err
+	entryMap, ok := v.(map[string]any)
+	if !ok {
+		return NewInvalidTypeKeyError(name, name)
 	}
 	ptr := reflect.New(target.Type().Elem())
-	if err := s.unmarshal(ptr.Interface()); err != nil {
+	if err := this.newSubConfigFromMap(name, entryMap).unmarshal(ptr.Interface()); err != nil {
 		return err
 	}
 	target.Set(ptr)
 	return nil
 }
 
-// unmarshalSliceField unmarshals a configuration sequence into a slice of structs, maps, or scalars.
+// unmarshalSliceField unmarshals a configuration sequence into a slice of structs, maps, nested slices, or scalars.
 func (this *Config) unmarshalSliceField(field *reflect.StructField, target reflect.Value) Error {
 	key := field.Name
-	subkey, err := this.GetSubConfig("[" + key + "]")
-	if err != nil {
-		// Missing or non-slice section leaves the slice field unset.
-		//nolint:nilerr // Intentionally ignore absent or mismatched slice sections.
+	raw, ok := this.getActiveValue(key)
+	if !ok {
 		return nil
 	}
-	// GetSubConfig will create the key, no need to check for it.
-	cfg, _ := subkey.config.Get(key).Get()
-
-	vals, ok := cfg.([]any)
+	vals, ok := raw.([]any)
 	if !ok {
 		return nil
 	}
 
-	elemType := field.Type.Elem()
-	slice := reflect.MakeSlice(field.Type, 0, len(vals))
 	sliceOverrides := this.buildSliceOverrideIndex(key)
+	slice, err := this.unmarshalSliceValues(field.Type, vals, sliceOverrides)
+	if err != nil {
+		return err
+	}
+	target.Set(slice)
+	return nil
+}
+
+// unmarshalSliceValues decodes a sequence of raw elements into sliceType using pre-indexed overrides.
+func (this *Config) unmarshalSliceValues(sliceType reflect.Type, vals []any, sliceOverrides *sliceOverrideIndex) (reflect.Value, Error) {
+	elemType := sliceType.Elem()
+	slice := reflect.MakeSlice(sliceType, 0, len(vals))
 	for i, v := range vals {
 		if o, ok := sliceOverrides.elements[i]; ok {
-			if this.isNestedMap(elemType) || this.isNestedStruct(elemType) {
-				return NewError(conversionErrorName, fmt.Sprintf("cannot convert value of type %T to %v", o.value, elemType))
+			if this.isNestedMap(elemType) || this.isNestedStruct(elemType) || (elemType.Kind() == reflect.Slice && !this.isTextDecodableSlice(elemType)) {
+				return reflect.Value{}, NewError(conversionErrorName, fmt.Sprintf("cannot convert value of type %T to %v", o.value, elemType))
 			}
 			v = o.value
 		}
@@ -143,7 +158,7 @@ func (this *Config) unmarshalSliceField(field *reflect.StructField, target refle
 		case elemType.Kind() == reflect.Struct && (this.isNestedStruct(elemType) || this.isMapValue(v)):
 			elem, ok, err := this.unmarshalSliceStructElement(sliceOverrides, i, v, elemType)
 			if err != nil {
-				return err
+				return reflect.Value{}, err
 			}
 			if ok {
 				slice = reflect.Append(slice, elem)
@@ -151,7 +166,15 @@ func (this *Config) unmarshalSliceField(field *reflect.StructField, target refle
 		case elemType.Kind() == reflect.Map && (this.isNestedMap(elemType) || this.isMapValue(v)):
 			elem, ok, err := this.unmarshalSliceMapElement(sliceOverrides, i, v, elemType)
 			if err != nil {
-				return err
+				return reflect.Value{}, err
+			}
+			if ok {
+				slice = reflect.Append(slice, elem)
+			}
+		case elemType.Kind() == reflect.Slice && (!this.isTextDecodableSlice(elemType) || this.isSliceValue(v)):
+			elem, ok, err := this.unmarshalNestedSliceElement(sliceOverrides, i, v, elemType)
+			if err != nil {
+				return reflect.Value{}, err
 			}
 			if ok {
 				slice = reflect.Append(slice, elem)
@@ -159,13 +182,29 @@ func (this *Config) unmarshalSliceField(field *reflect.StructField, target refle
 		default:
 			val, err := this.convertValue(v, elemType)
 			if err != nil {
-				return err
+				return reflect.Value{}, err
 			}
 			slice = reflect.Append(slice, val)
 		}
 	}
-	target.Set(slice)
-	return nil
+	return slice, nil
+}
+
+// unmarshalNestedSliceElement decodes a nested sequence element into elemType, applying
+// descendant overrides scoped to outer index idx.
+func (this *Config) unmarshalNestedSliceElement(sliceOverrides *sliceOverrideIndex, idx int, raw any, elemType reflect.Type) (reflect.Value, bool, Error) {
+	innerVals, ok := raw.([]any)
+	if !ok {
+		return reflect.Value{}, false, nil
+	}
+	s := this.newChildConfig()
+	this.applySliceIndexOverrides(s, sliceOverrides, idx)
+	innerOverrides := s.buildDirectSliceOverrideIndex()
+	innerSlice, err := s.unmarshalSliceValues(elemType, innerVals, innerOverrides)
+	if err != nil {
+		return reflect.Value{}, false, err
+	}
+	return innerSlice, true, nil
 }
 
 // unmarshalSliceStructElement unmarshals a single map entry from a configuration slice into a struct element,
@@ -215,15 +254,21 @@ func (this *Config) unmarshalSliceMapElement(sliceOverrides *sliceOverrideIndex,
 	return m, true, nil
 }
 
-// unmarshalMapField extracts the sub-configuration for a map field and populates the target map.
+// unmarshalMapField extracts an object-shaped sub-configuration for a map field and populates the target map.
 func (this *Config) unmarshalMapField(field *reflect.StructField, target reflect.Value) Error {
-	if s, err := this.GetSubConfig("[" + field.Name + "]"); err == nil {
-		m, err := s.unmarshalMap(field.Type)
-		if err != nil {
-			return err
-		}
-		target.Set(m)
+	v, ok := this.getActiveValue(field.Name)
+	if !ok {
+		return nil
 	}
+	entryMap, ok := v.(map[string]any)
+	if !ok {
+		return nil
+	}
+	m, err := this.newSubConfigFromMap(field.Name, entryMap).unmarshalMap(field.Type)
+	if err != nil {
+		return err
+	}
+	target.Set(m)
 	return nil
 }
 
@@ -243,9 +288,13 @@ func (this *Config) unmarshalMap(mapType reflect.Type) (reflect.Value, Error) {
 	}
 }
 
-// setMapEntry inserts val at kval into m after verifying that no earlier source key converted to the same map key.
+// setMapEntry inserts val at kval into m after rejecting non-reflexive keys (e.g. NaN)
+// and verifying that no earlier source key converted to the same map key.
 func (this *Config) setMapEntry(m reflect.Value, seen map[any]string, rawKey string, kval, val reflect.Value) Error {
 	keyIface := kval.Interface()
+	if !kval.Equal(reflect.ValueOf(keyIface)) {
+		return NewError(conversionErrorName, fmt.Sprintf("map key %q converts to non-reflexive value %v", rawKey, keyIface))
+	}
 	if prev, exists := seen[keyIface]; exists {
 		return NewError("configError", fmt.Sprintf("duplicate map key %v from source keys %q and %q", keyIface, prev, rawKey))
 	}
@@ -292,9 +341,8 @@ func (this *Config) unmarshalMapStructPointerValues(mapType reflect.Type) (refle
 			return reflect.Value{}, err
 		}
 		if textDecodable {
-			override := this.normalizeOverrideSegment(k)
-			if o, ok := this.overrides.Get(override).Get(); ok {
-				v = o.value
+			if o, ok := this.getSegmentOverride(k); ok {
+				v = o
 			}
 		}
 		if v == nil {
@@ -338,9 +386,8 @@ func (this *Config) unmarshalNestedMapValues(mapType reflect.Type) (reflect.Valu
 	textDecodable := !this.isNestedMap(elemType)
 	for k, v := range this.config.Iterator() {
 		if textDecodable {
-			override := this.normalizeOverrideSegment(k)
-			if o, ok := this.overrides.Get(override).Get(); ok {
-				v = o.value
+			if o, ok := this.getSegmentOverride(k); ok {
+				v = o
 			}
 		}
 		if entryMap, ok := v.(map[string]any); ok {
@@ -358,6 +405,9 @@ func (this *Config) unmarshalNestedMapValues(mapType reflect.Type) (reflect.Valu
 			continue
 		}
 		if textDecodable {
+			if v == nil {
+				continue
+			}
 			kval, err := this.convertValue(k, mapType.Key())
 			if err != nil {
 				return reflect.Value{}, err
@@ -384,9 +434,8 @@ func (this *Config) unmarshalMapScalarValues(mapType reflect.Type) (reflect.Valu
 		if err != nil {
 			return reflect.Value{}, err
 		}
-		override := this.normalizeOverrideSegment(k)
-		if o, ok := this.overrides.Get(override).Get(); ok {
-			v = o.value
+		if o, ok := this.getSegmentOverride(k); ok {
+			v = o
 		}
 		val, err := this.convertValue(v, mapType.Elem())
 		if err != nil {
@@ -401,13 +450,14 @@ func (this *Config) unmarshalMapScalarValues(mapType reflect.Type) (reflect.Valu
 
 // unmarshalScalarField resolves a direct configuration value (and any override) for field and converts it into target.
 func (this *Config) unmarshalScalarField(field *reflect.StructField, target reflect.Value) Error {
-	v, ok := this.getActiveConfig().Get(field.Name).Get()
+	v, ok := this.getActiveValue(field.Name)
 	if !ok {
 		return nil
 	}
-	override := this.normalizeOverrideSegment(field.Name)
-	if o, ok := this.overrides.Get(override).Get(); ok {
-		v = o.value
+	if o, ok := this.getSegmentOverride(field.Name); ok {
+		v = o
+	} else if v == nil && field.Type.Kind() != reflect.Pointer {
+		return nil
 	}
 	val, err := this.convertValue(v, field.Type)
 	if err != nil {
@@ -450,5 +500,11 @@ func (this *Config) isMapEntryStruct(t reflect.Type) bool {
 // isMapValue reports whether v is a string-keyed configuration object map.
 func (this *Config) isMapValue(v any) bool {
 	_, ok := v.(map[string]any)
+	return ok
+}
+
+// isSliceValue reports whether v is a configuration sequence slice.
+func (this *Config) isSliceValue(v any) bool {
+	_, ok := v.([]any)
 	return ok
 }

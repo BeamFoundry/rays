@@ -110,8 +110,18 @@ func (this *Config) proxyType(t reflect.Type) reflect.Type {
 	case reflect.Struct:
 		var fields []reflect.StructField
 		used := make(map[string]struct{}, t.NumField())
+		// Reserve all existing exported field names first so private fields can never
+		// hijack an exported field's name or redirect cross-field validation references.
 		for f := range t.Fields() {
-			exportName := this.uniqueExportFieldName(f.Name, used)
+			if f.IsExported() {
+				used[f.Name] = struct{}{}
+			}
+		}
+		for f := range t.Fields() {
+			exportName := f.Name
+			if !f.IsExported() {
+				exportName = this.uniqueExportFieldName(f.Name, used)
+			}
 			tag := string(f.Tag)
 			if tag != "" {
 				tag += " "
