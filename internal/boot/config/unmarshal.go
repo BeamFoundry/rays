@@ -134,7 +134,7 @@ func (this *Config) unmarshalSliceField(field *reflect.StructField, target refle
 	fieldPrefix := this.normalizeOverrideSegment(key)
 	for i, v := range vals {
 		if o, ok := this.sliceElementOverride(fieldPrefix, i); ok {
-			if elemType.Kind() == reflect.Map || this.isNestedStruct(elemType) {
+			if this.isNestedMap(elemType) || this.isNestedStruct(elemType) {
 				return NewError(conversionErrorName, fmt.Sprintf("cannot convert value of type %T to %v", o, elemType))
 			}
 			v = o
@@ -148,7 +148,7 @@ func (this *Config) unmarshalSliceField(field *reflect.StructField, target refle
 			if ok {
 				slice = reflect.Append(slice, elem)
 			}
-		case elemType.Kind() == reflect.Map:
+		case elemType.Kind() == reflect.Map && (this.isNestedMap(elemType) || this.isMapValue(v)):
 			elem, ok, err := this.unmarshalSliceMapElement(key, i, v, elemType)
 			if err != nil {
 				return err
@@ -401,6 +401,12 @@ func (this *Config) unmarshalScalarField(field *reflect.StructField, target refl
 // rather than via encoding.TextUnmarshaler.
 func (this *Config) isNestedStruct(t reflect.Type) bool {
 	return t.Kind() == reflect.Struct && !reflect.PointerTo(t).Implements(textUnmarshalerType)
+}
+
+// isNestedMap reports whether t is a map type that should be unmarshaled as a key-value mapping
+// rather than via encoding.TextUnmarshaler.
+func (this *Config) isNestedMap(t reflect.Type) bool {
+	return t.Kind() == reflect.Map && !reflect.PointerTo(t).Implements(textUnmarshalerType)
 }
 
 // isNestedStructPointer reports whether t is a pointer-to-struct type that should be unmarshaled recursively

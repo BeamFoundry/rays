@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"math"
+	"strings"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -122,6 +123,17 @@ func (f *FailingTextUnmarshaler) UnmarshalText(text []byte) error {
 		return errors.New("cannot unmarshal text")
 	}
 	f.val = string(text)
+	return nil
+}
+
+type TextMap map[string]string
+
+func (m *TextMap) UnmarshalText(text []byte) error {
+	k, v, ok := strings.Cut(string(text), "=")
+	if !ok {
+		return errors.New("invalid key=value pair")
+	}
+	*m = TextMap{k: v}
 	return nil
 }
 
@@ -2098,6 +2110,86 @@ var _ = Describe("config", func() {
 		subMap, err := cBadMap.GetSubConfig("favorites")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(subMap.Unmarshal(badMapSlice)).To(HaveOccurred())
+
+		type TextMapSliceTarget struct {
+			items []TextMap
+		}
+		textMapTarget := &TextMapSliceTarget{}
+		cTextMap := config.NewConfigFor(map[string]any{
+			"items": []any{
+				map[string]any{"k": "orig"},
+				"a=b",
+				map[string]any{"x": "y"},
+			},
+		})
+		Expect(cTextMap.AddOverride("items.[0]", "k=overridden")).NotTo(HaveOccurred())
+		Expect(cTextMap.AddOverride("items.[2].x", "z")).NotTo(HaveOccurred())
+		Expect(cTextMap.InitConfig()).NotTo(HaveOccurred())
+		Expect(cTextMap.Unmarshal(textMapTarget)).NotTo(HaveOccurred())
+		Expect(textMapTarget.items).To(Equal([]TextMap{
+			{"k": "overridden"},
+			{"a": "b"},
+			{"x": "z"},
+		}))
+	})
+
+	It("matches numeric slice index aliases like [01] and prioritizes canonical [1] deterministically", func() {
+		// Numeric alias [01] matches slice position 1 in both GetConfigValue and Unmarshal
+		elems := &BookElemsSlice{}
+		cAlias := config.NewConfigFor(favoritesList)
+		Expect(cAlias.AddOverride("favorites.books.[01].released", "false")).NotTo(HaveOccurred())
+		Expect(cAlias.AddOverride("favorites.books.foo.released", "false")).NotTo(HaveOccurred())
+		Expect(cAlias.AddOverride("favorites.books.[01]", "ignored-by-prefix")).NotTo(HaveOccurred())
+		Expect(cAlias.AddOverride("other.key", "val")).NotTo(HaveOccurred())
+		Expect(cAlias.InitConfig()).NotTo(HaveOccurred())
+
+		released, err := cAlias.GetConfigValue("favorites.books.1.released")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(released).To(Equal("false"))
+
+		// Unmarshal with only [01].released (without whole-element override)
+		cAliasUnmarshal := config.NewConfigFor(favoritesList)
+		Expect(cAliasUnmarshal.AddOverride("favorites.books.[01].released", "false")).NotTo(HaveOccurred())
+		Expect(cAliasUnmarshal.AddOverride("favorites.books.foo.released", "false")).NotTo(HaveOccurred())
+		Expect(cAliasUnmarshal.AddOverride("favorites.other.key", "val")).NotTo(HaveOccurred())
+		Expect(cAliasUnmarshal.InitConfig()).NotTo(HaveOccurred())
+		subAlias, err := cAliasUnmarshal.GetSubConfig("favorites")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(subAlias.Unmarshal(elems)).NotTo(HaveOccurred())
+		Expect(elems.books[1].released).To(BeFalse())
+
+		// Whole-element alias [01] matches slice position 1
+		type TokenSliceTarget struct {
+			tokens []FailingTextUnmarshaler
+		}
+		tokTarget := &TokenSliceTarget{}
+		cTok := config.NewConfigFor(map[string]any{
+			"tokens": []any{"blue", "red"},
+		})
+		Expect(cTok.AddOverride("other.key", "val")).NotTo(HaveOccurred())
+		Expect(cTok.AddOverride("tokens.[01]", "yellow")).NotTo(HaveOccurred())
+		Expect(cTok.InitConfig()).NotTo(HaveOccurred())
+		Expect(cTok.Unmarshal(tokTarget)).NotTo(HaveOccurred())
+		Expect(tokTarget.tokens).To(Equal([]FailingTextUnmarshaler{{val: "blue"}, {val: "yellow"}}))
+
+		// Canonical [1] deterministically wins over both [+1] and [01] aliases
+		for range 20 {
+			cPrec := config.NewConfigFor(favoritesList)
+			Expect(cPrec.AddOverride("favorites.books.[01].author", "Alias01")).NotTo(HaveOccurred())
+			Expect(cPrec.AddOverride("favorites.books.[+1].author", "AliasPlus1")).NotTo(HaveOccurred())
+			Expect(cPrec.AddOverride("favorites.books.[1].author", "Canonical")).NotTo(HaveOccurred())
+			Expect(cPrec.InitConfig()).NotTo(HaveOccurred())
+
+			author, err := cPrec.GetConfigValue("favorites.books.[+1].author")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(author).To(Equal("Canonical"))
+
+			precElems := &BookElemsSlice{}
+			subPrec, err := cPrec.GetSubConfig("favorites")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(subPrec.Unmarshal(precElems)).NotTo(HaveOccurred())
+			Expect(precElems.books[1].author).To(Equal("Canonical"))
+		}
 	})
 
 	It("validates safely on a zero-value Config without panicking", func() {

@@ -538,60 +538,114 @@ func (this *Config) copyOverridesWithPrefix(target *Config, prefix string) {
 	}
 }
 
+// matchBracketedSliceIndex checks whether rem starts with a bracketed numeric index equal to idx
+// (e.g. "[1]", "[+1]", "[01]"), returning the remainder after the closing "]", whether the matched
+// token used the exact canonical "[idx]" spelling, and whether a match occurred.
+func (this *Config) matchBracketedSliceIndex(rem string, idx int) (rest string, canonical, ok bool) {
+	afterOpen, hasOpen := strings.CutPrefix(rem, "[")
+	if !hasOpen {
+		return "", false, false
+	}
+	token, rest, hasClose := strings.Cut(afterOpen, "]")
+	parsed, err := strconv.Atoi(token)
+	if !hasClose || err != nil || parsed != idx {
+		return "", false, false
+	}
+	return rest, token == strconv.Itoa(idx), true
+}
+
 // matchOverrideSegments checks whether overrideKey starts with the given path segments (followed by "."),
-// matching both "[N]" and "[+N]" only at positions recorded in sliceIndices, and returns the remaining suffix.
-func (this *Config) matchOverrideSegments(overrideKey string, segments []string, sliceIndices map[int]int) (string, bool) {
-	rem := overrideKey
+// comparing bracketed numeric index spellings numerically only at positions recorded in sliceIndices.
+// It returns the remaining suffix, whether every slice position matched canonically, and whether it matched.
+func (this *Config) matchOverrideSegments(overrideKey string, segments []string, sliceIndices map[int]int) (rem string, canonical, ok bool) {
+	rem = overrideKey
+	allCanonical := true
 	for i, seg := range segments {
 		if idx, isSlice := sliceIndices[i]; isSlice {
-			idxStr := strconv.Itoa(idx)
-			if rest, ok := strings.CutPrefix(rem, "["+idxStr+"]."); ok {
-				rem = rest
-				continue
+			rest, isCanonical, matched := this.matchBracketedSliceIndex(rem, idx)
+			if !matched {
+				return "", false, false
 			}
-			if rest, ok := strings.CutPrefix(rem, "[+"+idxStr+"]."); ok {
-				rem = rest
-				continue
+			rest, hasDot := strings.CutPrefix(rest, ".")
+			if !hasDot {
+				return "", false, false
 			}
-			return "", false
+			if !isCanonical {
+				allCanonical = false
+			}
+			rem = rest
+			continue
 		}
 		prefix := this.normalizeOverrideSegment(seg) + "."
-		rest, ok := strings.CutPrefix(rem, prefix)
-		if !ok {
-			return "", false
+		rest, hasPrefix := strings.CutPrefix(rem, prefix)
+		if !hasPrefix {
+			return "", false, false
 		}
 		rem = rest
 	}
-	return rem, true
+	return rem, allCanonical, true
 }
 
-// copyOverridesForSegments copies overrides matching segments into target, accepting "[+N]" aliases
-// solely for positions that traversed a slice.
+// copyOverridesForSegments copies overrides matching segments into target, applying canonical
+// slice-index matches after alias matches so canonical overrides deterministically take precedence.
 func (this *Config) copyOverridesForSegments(target *Config, segments []string, sliceIndices map[int]int) {
+	canonical := map[string]string{}
 	for k, v := range this.overrides.Iterator() {
-		if rem, ok := this.matchOverrideSegments(k, segments, sliceIndices); ok {
-			target.overrides.Put(rem, v)
+		rem, isCanonical, ok := this.matchOverrideSegments(k, segments, sliceIndices)
+		if !ok {
+			continue
 		}
+		if isCanonical {
+			canonical[rem] = v
+			continue
+		}
+		target.overrides.Put(rem, v)
+	}
+	for rem, v := range canonical {
+		target.overrides.Put(rem, v)
 	}
 }
 
 // sliceElementOverride resolves an exact whole-element override for slice fieldPrefix at index idx,
-// checking canonical "[idx]" first and signed "[+idx]" as a slice-index alias.
+// checking canonical "[idx]" first before any numerically equivalent alias (e.g. "[+idx]", "[01]").
 func (this *Config) sliceElementOverride(fieldPrefix string, idx int) (string, bool) {
-	idxStr := strconv.Itoa(idx)
-	if o, ok := this.overrides.Get(fieldPrefix + ".[" + idxStr + "]").Get(); ok {
+	prefix := fieldPrefix + "."
+	if o, ok := this.overrides.Get(prefix + "[" + strconv.Itoa(idx) + "]").Get(); ok {
 		return o, true
 	}
-	return this.overrides.Get(fieldPrefix + ".[+" + idxStr + "]").Get()
+	for k, v := range this.overrides.Iterator() {
+		rem, ok := strings.CutPrefix(k, prefix)
+		if !ok {
+			continue
+		}
+		rest, _, matched := this.matchBracketedSliceIndex(rem, idx)
+		if matched && rest == "" {
+			return v, true
+		}
+	}
+	return "", false
 }
 
 // copySliceIndexOverrides copies field-scoped overrides for slice key at index idx into target,
-// accepting both "[+idx]." and canonical "[idx]." with canonical taking precedence.
+// copying numerically equivalent alias overrides first and canonical "[idx]." overrides last
+// so canonical values deterministically win.
 func (this *Config) copySliceIndexOverrides(target *Config, key string, idx int) {
-	fieldPrefix := this.normalizeOverrideSegment(key)
-	idxStr := strconv.Itoa(idx)
-	this.copyOverridesWithPrefix(target, fieldPrefix+".[+"+idxStr+"].")
-	this.copyOverridesWithPrefix(target, fieldPrefix+".["+idxStr+"].")
+	prefix := this.normalizeOverrideSegment(key) + "."
+	canonicalPrefix := prefix + "[" + strconv.Itoa(idx) + "]."
+	for k, v := range this.overrides.Iterator() {
+		rem, ok := strings.CutPrefix(k, prefix)
+		if !ok {
+			continue
+		}
+		rest, isCanonical, matched := this.matchBracketedSliceIndex(rem, idx)
+		if !matched || isCanonical {
+			continue
+		}
+		if suffix, ok := strings.CutPrefix(rest, "."); ok {
+			target.overrides.Put(suffix, v)
+		}
+	}
+	this.copyOverridesWithPrefix(target, canonicalPrefix)
 }
 
 // normalizeOverrideSegment formats a single decoded key or raw map key into the canonical
