@@ -76,15 +76,16 @@ func (this *Config) isStringBackedByteSlice(field *reflect.StructField) bool {
 	if field.Type != reflect.TypeFor[[]byte]() {
 		return false
 	}
-	v, ok := this.getActiveConfig().Get(field.Name).Get()
-	if !ok {
+	active := this.getActiveConfig()
+	if !active.ContainsKey(field.Name) {
 		return false
 	}
 	override := this.encodeOverrideSegment(field.Name)
-	if _, hasOverride := this.overrides.Get(override).Get(); hasOverride {
+	if _, hasOverride := this.overrides[override]; hasOverride {
 		return true
 	}
-	return reflect.TypeOf(v).Kind() == reflect.String
+	v, ok := active.Get(field.Name).Get()
+	return ok && reflect.TypeOf(v).Kind() == reflect.String
 }
 
 // unmarshalStructField unmarshals a nested configuration subtree into a struct field.
@@ -293,7 +294,7 @@ func (this *Config) unmarshalMapStructPointerValues(mapType reflect.Type) (refle
 		}
 		if textDecodable {
 			override := this.encodeOverrideSegment(k)
-			if o, ok := this.overrides.Get(override).Get(); ok {
+			if o, ok := this.overrides[override]; ok {
 				v = o.value
 			}
 		}
@@ -363,7 +364,7 @@ func (this *Config) unmarshalMapScalarValues(mapType reflect.Type) (reflect.Valu
 			return reflect.Value{}, err
 		}
 		override := this.encodeOverrideSegment(k)
-		if o, ok := this.overrides.Get(override).Get(); ok {
+		if o, ok := this.overrides[override]; ok {
 			v = o.value
 		}
 		val, err := this.convertValue(v, mapType.Elem())
@@ -379,13 +380,16 @@ func (this *Config) unmarshalMapScalarValues(mapType reflect.Type) (reflect.Valu
 
 // unmarshalScalarField resolves a direct configuration value (and any override) for field and converts it into target.
 func (this *Config) unmarshalScalarField(field *reflect.StructField, target reflect.Value) Error {
-	v, ok := this.getActiveConfig().Get(field.Name).Get()
-	if !ok {
+	active := this.getActiveConfig()
+	if !active.ContainsKey(field.Name) {
 		return nil
 	}
+	v, ok := active.Get(field.Name).Get()
 	override := this.encodeOverrideSegment(field.Name)
-	if o, ok := this.overrides.Get(override).Get(); ok {
+	if o, hasOverride := this.overrides[override]; hasOverride {
 		v = o.value
+	} else if !ok {
+		return nil
 	}
 	val, err := this.convertValue(v, field.Type)
 	if err != nil {

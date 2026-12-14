@@ -2529,6 +2529,14 @@ var _ = Describe("config", func() {
 			Expect(oobNeg).To(HaveOccurred())
 			Expect(oobNeg.Name()).To(Equal("KeyNotFoundError"))
 
+			_, oobOverflow := c.GetConfigValue("items.99999999999999999999999")
+			Expect(oobOverflow).To(HaveOccurred())
+			Expect(oobOverflow.Name()).To(Equal("KeyNotFoundError"))
+
+			_, subOverflow := c.GetSubConfig("items.99999999999999999999999")
+			Expect(subOverflow).To(HaveOccurred())
+			Expect(subOverflow.Name()).To(Equal("KeyNotFoundError"))
+
 			_, badIdx := c.GetConfigValue("items.notanint")
 			Expect(badIdx).To(HaveOccurred())
 			Expect(badIdx.Name()).To(Equal("InvalidTypeKeyError"))
@@ -2610,6 +2618,99 @@ var _ = Describe("config", func() {
 		Expect(c.Unmarshal(target)).NotTo(HaveOccurred())
 		Expect(target.région).To(Equal("eu"))
 		Expect(target.données).To(Equal([]byte("abc")))
+	})
+
+	It("preserves slice overrides when GetSubConfig extracts a wrapped slice", func() {
+		type ItemsTarget struct {
+			items []string
+		}
+
+		// Top-level wrapped slice
+		c := config.NewConfigFor(map[string]any{
+			"items": []any{"a", "b"},
+			"other": []any{"x"},
+		})
+		Expect(c.AddOverride("items.[0]", "overridden")).NotTo(HaveOccurred())
+		Expect(c.AddOverride("other.[0]", "ignored")).NotTo(HaveOccurred())
+		Expect(c.InitConfig()).NotTo(HaveOccurred())
+
+		sub, err := c.GetSubConfig("items")
+		Expect(err).NotTo(HaveOccurred())
+		val, err := sub.GetConfigValue("items.0")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(val).To(Equal("overridden"))
+
+		target := &ItemsTarget{}
+		Expect(sub.Unmarshal(target)).NotTo(HaveOccurred())
+		Expect(target.items).To(Equal([]string{"overridden", "b"}))
+
+		// Nested wrapped slice under map section
+		cNested := config.NewConfigFor(favoritesList)
+		Expect(cNested.AddOverride("favorites.books.[01].author", "NestedOverride")).NotTo(HaveOccurred())
+		Expect(cNested.InitConfig()).NotTo(HaveOccurred())
+
+		booksSub, err := cNested.GetSubConfig("favorites.books")
+		Expect(err).NotTo(HaveOccurred())
+		author, err := booksSub.GetConfigValue("books.1.author")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(author).To(Equal("NestedOverride"))
+
+		booksTarget := &BookElemsSlice{}
+		Expect(booksSub.Unmarshal(booksTarget)).NotTo(HaveOccurred())
+		Expect(booksTarget.books[1].author).To(Equal("NestedOverride"))
+
+		// Nested wrapped slice inside an outer slice preserves outer-to-inner precedence
+		cDeep := config.NewConfigFor(map[string]any{
+			"groups": []any{
+				map[string]any{"items": []any{"g0a", "g0b"}},
+				map[string]any{"items": []any{"g1a", "g1b"}},
+			},
+		})
+		Expect(cDeep.AddOverride("groups.[01].items.[1]", "InnerCanonical")).NotTo(HaveOccurred())
+		Expect(cDeep.AddOverride("groups.[1].items.[+1]", "OuterCanonical")).NotTo(HaveOccurred())
+		Expect(cDeep.InitConfig()).NotTo(HaveOccurred())
+
+		deepSub, err := cDeep.GetSubConfig("groups.1.items")
+		Expect(err).NotTo(HaveOccurred())
+		deepVal, err := deepSub.GetConfigValue("items.1")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(deepVal).To(Equal("OuterCanonical"))
+
+		deepTarget := &ItemsTarget{}
+		Expect(deepSub.Unmarshal(deepTarget)).NotTo(HaveOccurred())
+		Expect(deepTarget.items).To(Equal([]string{"g1a", "OuterCanonical"}))
+	})
+
+	It("applies overrides to explicitly null scalar and byte-slice fields while preserving null and absent semantics", func() {
+		type NullableFields struct {
+			host    string
+			absent  string
+			payload []byte
+			raw     []byte
+			port    int
+		}
+		target := &NullableFields{}
+		c := config.NewConfigFor(map[string]any{
+			"host":    nil,
+			"port":    nil,
+			"payload": nil,
+			"raw":     nil,
+		})
+		Expect(c.AddOverride("host", "localhost")).NotTo(HaveOccurred())
+		Expect(c.AddOverride("payload", "abc")).NotTo(HaveOccurred())
+		Expect(c.AddOverride("absent", "ignored")).NotTo(HaveOccurred())
+		Expect(c.InitConfig()).NotTo(HaveOccurred())
+
+		hostVal, err := c.GetConfigValue("host")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(hostVal).To(Equal("localhost"))
+
+		Expect(c.Unmarshal(target)).NotTo(HaveOccurred())
+		Expect(target.host).To(Equal("localhost"))
+		Expect(target.port).To(Equal(0))
+		Expect(target.payload).To(Equal([]byte("abc")))
+		Expect(target.raw).To(BeNil())
+		Expect(target.absent).To(Equal(""))
 	})
 
 	It("validates safely on a zero-value Config without panicking", func() {
