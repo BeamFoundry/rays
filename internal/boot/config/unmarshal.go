@@ -80,7 +80,7 @@ func (this *Config) isStringBackedByteSlice(field *reflect.StructField) bool {
 	if !ok {
 		return false
 	}
-	override := String(field.Name).ToLowerCase().String()
+	override := this.encodeOverrideSegment(field.Name)
 	if _, hasOverride := this.overrides.Get(override).Get(); hasOverride {
 		return true
 	}
@@ -292,7 +292,7 @@ func (this *Config) unmarshalMapStructPointerValues(mapType reflect.Type) (refle
 			return reflect.Value{}, err
 		}
 		if textDecodable {
-			override := this.normalizeOverrideSegment(k)
+			override := this.encodeOverrideSegment(k)
 			if o, ok := this.overrides.Get(override).Get(); ok {
 				v = o.value
 			}
@@ -362,7 +362,7 @@ func (this *Config) unmarshalMapScalarValues(mapType reflect.Type) (reflect.Valu
 		if err != nil {
 			return reflect.Value{}, err
 		}
-		override := this.normalizeOverrideSegment(k)
+		override := this.encodeOverrideSegment(k)
 		if o, ok := this.overrides.Get(override).Get(); ok {
 			v = o.value
 		}
@@ -383,7 +383,7 @@ func (this *Config) unmarshalScalarField(field *reflect.StructField, target refl
 	if !ok {
 		return nil
 	}
-	override := String(field.Name).ToLowerCase().String()
+	override := this.encodeOverrideSegment(field.Name)
 	if o, ok := this.overrides.Get(override).Get(); ok {
 		v = o.value
 	}

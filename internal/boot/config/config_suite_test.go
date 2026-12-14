@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"math"
+	"reflect"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/BeamFoundry/rays/internal/boot/config"
 	"github.com/BeamFoundry/rays/internal/boot/logger"
+	"github.com/BeamFoundry/rays/pkg/core"
 	_ "github.com/BeamFoundry/rays/pkg/testing"
 	. "github.com/BeamFoundry/rays/pkg/util"
 )
@@ -145,6 +147,17 @@ func (m ValueTextMap) UnmarshalText(text []byte) error {
 		return errors.New("invalid key=value pair")
 	}
 	m[k] = v
+	return nil
+}
+
+type InPlacePointerTextMap map[string]string
+
+func (m *InPlacePointerTextMap) UnmarshalText(text []byte) error {
+	k, v, ok := strings.Cut(string(text), "=")
+	if !ok {
+		return errors.New("invalid key=value pair")
+	}
+	(*m)[k] = v
 	return nil
 }
 
@@ -1981,12 +1994,28 @@ var _ = Describe("config", func() {
 		})
 
 		for _, invalid := range []string{"", ".", ".port", "port.", "a..b", "[]", "[port", "port]", "[a]b", "[a[b]]", "-port"} {
-			Expect(c.AddOverride(invalid, "x")).To(HaveOccurred(), invalid)
+			addErr := c.AddOverride(invalid, "x")
+			Expect(addErr).To(HaveOccurred(), invalid)
+			Expect(addErr.Name()).To(Equal("InvalidPathError"), invalid)
 			_, err := c.GetConfigValue(invalid)
 			Expect(err).To(HaveOccurred(), invalid)
+			Expect(err.Name()).To(Equal("InvalidPathError"), invalid)
 			_, err = c.GetSubConfig(invalid)
 			Expect(err).To(HaveOccurred(), invalid)
+			Expect(err.Name()).To(Equal("InvalidPathError"), invalid)
 		}
+
+		// Valid path pointing to absent key still returns KeyNotFoundError with consistent key/components fields
+		_, missingErr := c.GetConfigValue("[server.port].missing")
+		Expect(missingErr).To(HaveOccurred())
+		Expect(missingErr.Name()).To(Equal("KeyNotFoundError"))
+		_, missingSubErr := c.GetSubConfig("[server.port].missing")
+		Expect(missingSubErr).To(HaveOccurred())
+		Expect(missingSubErr.Name()).To(Equal("KeyNotFoundError"))
+		missingAttrs := core.UnprotectValue(reflect.ValueOf(missingErr).Elem().FieldByName("DefaultError").Elem().FieldByName("attributes")).Interface()
+		missingSubAttrs := core.UnprotectValue(reflect.ValueOf(missingSubErr).Elem().FieldByName("DefaultError").Elem().FieldByName("attributes")).Interface()
+		Expect(missingAttrs).To(Equal([]any{"key", "missing", "components", "[server.port].missing"}))
+		Expect(missingAttrs).To(Equal(missingSubAttrs))
 
 		Expect(c.AddOverride("[server.port].host", "127.0.0.1")).NotTo(HaveOccurred())
 		Expect(c.InitConfig()).NotTo(HaveOccurred())
@@ -2373,7 +2402,8 @@ var _ = Describe("config", func() {
 			Expect(root.groups[1].items[1].author).To(Equal("PlusOuter"))
 		}
 
-		// Case 3: Child-local overrides outrank inherited parent overrides regardless of alias spelling.
+		// Case 3: Child-local overrides outrank inherited parent overrides regardless of alias spelling,
+		// both across slice boundaries and across map boundaries where both have equal slice-rank length.
 		for range 20 {
 			c := newNestedConfig()
 			Expect(c.AddOverride("groups.[01].items.[1].author", "Inherited")).NotTo(HaveOccurred())
@@ -2390,7 +2420,196 @@ var _ = Describe("config", func() {
 			subGroup := &NestedGroup{}
 			Expect(sub.Unmarshal(subGroup)).NotTo(HaveOccurred())
 			Expect(subGroup.items[1].author).To(Equal("Local"))
+
+			// Map boundary: inherited override has 0 prior slice ranks (same length as local),
+			// yet child-local override must still beat ancestor override.
+			cMap := config.NewConfigFor(map[string]any{
+				"app": map[string]any{
+					"items": []any{
+						map[string]any{"author": "I0", "pages": 10},
+						map[string]any{"author": "I1", "pages": 20},
+					},
+				},
+			})
+			Expect(cMap.AddOverride("app.items.[1].author", "ParentCanonical")).NotTo(HaveOccurred())
+			Expect(cMap.InitConfig()).NotTo(HaveOccurred())
+
+			subMap, err := cMap.GetSubConfig("app")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(subMap.AddOverride("items.[+1].author", "ChildLocalAlias")).NotTo(HaveOccurred())
+
+			mapAuthor, err := subMap.GetConfigValue("items.1.author")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(mapAuthor).To(Equal("ChildLocalAlias"))
+
+			subMapItem, err := subMap.GetSubConfig("items.1")
+			Expect(err).NotTo(HaveOccurred())
+			itemAuthor, err := subMapItem.GetConfigValue("author")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(itemAuthor).To(Equal("ChildLocalAlias"))
+
+			mapGroup := &NestedGroup{}
+			Expect(subMap.Unmarshal(mapGroup)).NotTo(HaveOccurred())
+			Expect(mapGroup.items[1].author).To(Equal("ChildLocalAlias"))
 		}
+	})
+
+	It("validates source path syntax in CopyDefaultConfig and CopyDefaultConfigForProfile before InitConfig", func() {
+		c := config.NewConfig()
+		for _, invalid := range []string{"", "a..b", "[unclosed", "a."} {
+			err := c.CopyDefaultConfig(invalid, "dest")
+			Expect(err).To(HaveOccurred(), invalid)
+			Expect(err.Name()).To(Equal("InvalidPathError"), invalid)
+
+			profErr := c.CopyDefaultConfigForProfile(invalid, "dest", "dev")
+			Expect(profErr).To(HaveOccurred(), invalid)
+			Expect(profErr.Name()).To(Equal("InvalidPathError"), invalid)
+		}
+
+		// Valid paths can still be registered before defaults are loaded.
+		Expect(c.CopyDefaultConfig("favorites.books", "copied.books")).NotTo(HaveOccurred())
+		Expect(c.CopyDefaultConfigForProfile("favorites.books", "profile.books", "dev")).NotTo(HaveOccurred())
+		Expect(c.LoadDefaultConfig(favorites)).NotTo(HaveOccurred())
+		Expect(c.SetActiveProfiles([]string{"dev"})).NotTo(HaveOccurred())
+		Expect(c.InitConfig()).NotTo(HaveOccurred())
+
+		author, err := c.GetConfigValue("copied.books.[Les Miserables].author")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(author).To(Equal("Victor Hugo"))
+
+		profAuthor, err := c.GetConfigValue("profile.books.[Les Miserables].author")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(profAuthor).To(Equal("Victor Hugo"))
+	})
+
+	It("resolves final slice indices with bounds checks and alias precedence in GetConfigValue", func() {
+		for range 20 {
+			c := config.NewConfigFor(map[string]any{
+				"items": []any{"first", "second"},
+				"codes": map[string]any{
+					"01": "zero-one",
+					"1":  "one",
+					"+1": "plus-one",
+				},
+				"scalar": "hello",
+			})
+			Expect(c.AddOverride("items.[00]", "zero0")).NotTo(HaveOccurred())
+			Expect(c.AddOverride("items.[+0]", "plus0")).NotTo(HaveOccurred())
+			Expect(c.AddOverride("items.[01]", "zero1")).NotTo(HaveOccurred())
+			Expect(c.AddOverride("items.[+1]", "plus1")).NotTo(HaveOccurred())
+			Expect(c.AddOverride("items.[1]", "canon1")).NotTo(HaveOccurred())
+			Expect(c.AddOverride("codes.1", "override-one")).NotTo(HaveOccurred())
+			Expect(c.InitConfig()).NotTo(HaveOccurred())
+
+			v0, err := c.GetConfigValue("items.0")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(v0).To(Equal("plus0"))
+
+			v1, err := c.GetConfigValue("items.[01]")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(v1).To(Equal("canon1"))
+
+			// Numeric map keys stay literal and distinct
+			c01, err := c.GetConfigValue("codes.01")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(c01).To(Equal("zero-one"))
+			c1, err := c.GetConfigValue("codes.1")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(c1).To(Equal("override-one"))
+			cPlus1, err := c.GetConfigValue("codes.[+1]")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cPlus1).To(Equal("plus-one"))
+
+			// Bounds and type checks on final slice segment
+			_, oobHigh := c.GetConfigValue("items.2")
+			Expect(oobHigh).To(HaveOccurred())
+			Expect(oobHigh.Name()).To(Equal("KeyNotFoundError"))
+
+			_, oobNeg := c.GetConfigValue("items.[-1]")
+			Expect(oobNeg).To(HaveOccurred())
+			Expect(oobNeg.Name()).To(Equal("KeyNotFoundError"))
+
+			_, badIdx := c.GetConfigValue("items.notanint")
+			Expect(badIdx).To(HaveOccurred())
+			Expect(badIdx.Name()).To(Equal("InvalidTypeKeyError"))
+
+			_, scalarChild := c.GetConfigValue("scalar.child")
+			Expect(scalarChild).To(HaveOccurred())
+			Expect(scalarChild.Name()).To(Equal("InvalidTypeKeyError"))
+		}
+
+		// Plain final slice lookup without overrides
+		cPlain := config.NewConfigFor(map[string]any{
+			"items": []any{"alpha", "beta"},
+		})
+		Expect(cPlain.InitConfig()).NotTo(HaveOccurred())
+		v, err := cPlain.GetConfigValue("items.1")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(v).To(Equal("beta"))
+	})
+
+	It("prevents collisions between literal map keys and multi-segment override paths", func() {
+		type CollisionTarget struct {
+			entries map[string]string
+			nested  map[string]map[string]string
+		}
+		target := &CollisionTarget{}
+		c := config.NewConfigFor(map[string]any{
+			"entries": map[string]any{
+				"a-1].[b-1": "literal-entry",
+			},
+			"nested": map[string]any{
+				"a-1": map[string]any{
+					"b-1": "orig-nested",
+				},
+			},
+		})
+		Expect(c.AddOverride("entries.[a-1].[b-1]", "multi-segment-override")).NotTo(HaveOccurred())
+		Expect(c.AddOverride("nested.[a-1].[b-1]", "updated-nested")).NotTo(HaveOccurred())
+		Expect(c.InitConfig()).NotTo(HaveOccurred())
+		Expect(c.Unmarshal(target)).NotTo(HaveOccurred())
+
+		Expect(target.entries["a-1].[b-1"]).To(Equal("literal-entry"))
+		Expect(target.nested["a-1"]["b-1"]).To(Equal("updated-nested"))
+	})
+
+	It("initializes map targets for pointer-receiver TextUnmarshaler implementations", func() {
+		type InPlaceMapSliceTarget struct {
+			items []InPlacePointerTextMap
+		}
+		target := &InPlaceMapSliceTarget{}
+		c := config.NewConfigFor(map[string]any{
+			"items": []any{"k=v", "x=y"},
+		})
+		Expect(c.AddOverride("items.[1]", "a=b")).NotTo(HaveOccurred())
+		Expect(c.InitConfig()).NotTo(HaveOccurred())
+		Expect(c.Unmarshal(target)).NotTo(HaveOccurred())
+		Expect(target.items).To(Equal([]InPlacePointerTextMap{{"k": "v"}, {"a": "b"}}))
+
+		// Invalid text returns an error rather than panicking
+		cErr := config.NewConfigFor(map[string]any{
+			"items": []any{"missing-equals"},
+		})
+		Expect(cErr.InitConfig()).NotTo(HaveOccurred())
+		Expect(cErr.Unmarshal(&InPlaceMapSliceTarget{})).To(HaveOccurred())
+	})
+
+	It("applies quoted overrides to non-ASCII scalar and sequence-backed byte-slice struct fields", func() {
+		type UnicodeFields struct {
+			région  string //nolint:asciicheck // Intentionally testing non-ASCII Go field names.
+			données []byte //nolint:asciicheck // Intentionally testing non-ASCII Go field names.
+		}
+		target := &UnicodeFields{}
+		c := config.NewConfigFor(map[string]any{
+			"région":  "us",
+			"données": []any{byte('x'), byte('y')},
+		})
+		Expect(c.AddOverride("[région]", "eu")).NotTo(HaveOccurred())
+		Expect(c.AddOverride("[données]", "abc")).NotTo(HaveOccurred())
+		Expect(c.InitConfig()).NotTo(HaveOccurred())
+		Expect(c.Unmarshal(target)).NotTo(HaveOccurred())
+		Expect(target.région).To(Equal("eu"))
+		Expect(target.données).To(Equal([]byte("abc")))
 	})
 
 	It("validates safely on a zero-value Config without panicking", func() {

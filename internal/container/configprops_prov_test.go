@@ -14,6 +14,11 @@ type BeamWithConfigProperties struct {
 	fail bool
 }
 
+type BeamWithMalformedConfigProperties struct {
+	IgnoreScanning
+	ConfigurationProperties `Name:"server..props"`
+}
+
 type BeamWithConfig struct {
 	Component
 	config *BeamWithConfigProperties `@:"Inject"`
@@ -126,6 +131,16 @@ var _ = Describe("Config", func() {
 
 		err := GetContainer().Initialize()
 		Expect(err).NotTo(HaveOccurred())
+	})
+	It("will fail if configuration properties path is malformed", func() {
+		AddBeamFor(&BeamWithMalformedConfigProperties{})
+
+		err := GetContainer().Initialize()
+		Expect(err).To(HaveOccurred())
+
+		unmarshalErr := GetContainer().ConfigUnmarshall("server..props", &BeamWithMalformedConfigProperties{})
+		Expect(unmarshalErr).To(HaveOccurred())
+		Expect(unmarshalErr.Name()).To(Equal("InvalidPathError"))
 	})
 	It("will fail if unmarshall fails", func() {
 		cfg := map[string]any{

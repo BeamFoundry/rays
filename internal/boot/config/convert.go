@@ -59,7 +59,7 @@ func (this *Config) convertFromString(val string, t reflect.Type) (reflect.Value
 	elemType := this.pointerTo(t).Elem()
 	target := reflect.New(elemType)
 	if unmarshaler, ok := target.Interface().(encoding.TextUnmarshaler); ok {
-		if elemType.Kind() == reflect.Map && elemType.Implements(textUnmarshalerType) {
+		if elemType.Kind() == reflect.Map {
 			target.Elem().Set(reflect.MakeMap(elemType))
 		}
 		if err := unmarshaler.UnmarshalText([]byte(val)); err != nil {
