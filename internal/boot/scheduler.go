@@ -115,12 +115,10 @@ func (this *TaskScheduler) RunBootTasks(cancelChs ...<-chan struct{}) Error {
 	if err == nil {
 		return nil
 	}
-	var panicErr *scheduler.BootPanicError
-	if errors.As(err, &panicErr) {
+	if _, ok := errors.AsType[*scheduler.BootPanicError](err); ok {
 		return NewWrappedError("PanicError", err)
 	}
-	var raysErr Error
-	if errors.As(err, &raysErr) {
+	if raysErr, ok := errors.AsType[Error](err); ok {
 		return raysErr
 	}
 	return NewErrorFrom(err)

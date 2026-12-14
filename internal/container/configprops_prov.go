@@ -28,6 +28,7 @@ func (this *ConfigurationPropertiesBeamProvider) ProvideBeam(reflectType reflect
 					if err.Name() == "KeyNotFoundError" {
 						return ptr, nil
 					}
+					return nil, err
 				}
 			}
 		}
