@@ -135,9 +135,9 @@ func (this *Config) unmarshalSliceField(field *reflect.StructField, target refle
 	for i, v := range vals {
 		if o, ok := sliceOverrides.elements[i]; ok {
 			if this.isNestedMap(elemType) || this.isNestedStruct(elemType) {
-				return NewError(conversionErrorName, fmt.Sprintf("cannot convert value of type %T to %v", o, elemType))
+				return NewError(conversionErrorName, fmt.Sprintf("cannot convert value of type %T to %v", o.value, elemType))
 			}
-			v = o
+			v = o.value
 		}
 		switch {
 		case elemType.Kind() == reflect.Struct && (this.isNestedStruct(elemType) || this.isMapValue(v)):
@@ -294,7 +294,7 @@ func (this *Config) unmarshalMapStructPointerValues(mapType reflect.Type) (refle
 		if textDecodable {
 			override := this.normalizeOverrideSegment(k)
 			if o, ok := this.overrides.Get(override).Get(); ok {
-				v = o
+				v = o.value
 			}
 		}
 		if v == nil {
@@ -364,7 +364,7 @@ func (this *Config) unmarshalMapScalarValues(mapType reflect.Type) (reflect.Valu
 		}
 		override := this.normalizeOverrideSegment(k)
 		if o, ok := this.overrides.Get(override).Get(); ok {
-			v = o
+			v = o.value
 		}
 		val, err := this.convertValue(v, mapType.Elem())
 		if err != nil {
@@ -385,7 +385,7 @@ func (this *Config) unmarshalScalarField(field *reflect.StructField, target refl
 	}
 	override := String(field.Name).ToLowerCase().String()
 	if o, ok := this.overrides.Get(override).Get(); ok {
-		v = o
+		v = o.value
 	}
 	val, err := this.convertValue(v, field.Type)
 	if err != nil {

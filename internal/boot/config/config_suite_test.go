@@ -2255,6 +2255,144 @@ var _ = Describe("config", func() {
 		}
 	})
 
+	It("unifies nested slice override precedence across GetConfigValue, GetSubConfig, and recursive Unmarshal", func() {
+		type NestedGroup struct {
+			items []Book
+			shelf map[string]Book
+			tags  []string
+		}
+		type NestedRoot struct {
+			groups []NestedGroup
+		}
+		newNestedConfig := func() *config.Config {
+			return config.NewConfigFor(map[string]any{
+				"groups": []any{
+					map[string]any{
+						"items": []any{
+							map[string]any{"author": "G0I0", "pages": 10},
+							map[string]any{"author": "G0I1", "pages": 20},
+						},
+						"shelf": map[string]any{
+							"featured": map[string]any{"author": "G0F", "pages": 15},
+						},
+						"tags": []any{"g0t0", "g0t1"},
+					},
+					map[string]any{
+						"items": []any{
+							map[string]any{"author": "G1I0", "pages": 30},
+							map[string]any{"author": "G1I1", "pages": 40},
+						},
+						"shelf": map[string]any{
+							"featured": map[string]any{"author": "G1F", "pages": 35},
+						},
+						"tags": []any{"g1t0", "g1t1"},
+					},
+				},
+			})
+		}
+
+		// Case 1: Outer canonical + inner alias beats outer alias + inner canonical,
+		// and outer canonical + inner alias beats both-alias, across all traversal modes.
+		for range 20 {
+			c := newNestedConfig()
+			Expect(c.AddOverride("groups.[01].items.[1].author", "InnerCanonical")).NotTo(HaveOccurred())
+			Expect(c.AddOverride("groups.[01].items.[+1].author", "BothAlias")).NotTo(HaveOccurred())
+			Expect(c.AddOverride("groups.[1].items.[+1].author", "OuterCanonical")).NotTo(HaveOccurred())
+			Expect(c.AddOverride("groups.[01].tags.[1]", "TagInnerCanonical")).NotTo(HaveOccurred())
+			Expect(c.AddOverride("groups.[1].tags.[+1]", "TagOuterCanonical")).NotTo(HaveOccurred())
+			Expect(c.AddOverride("groups.[01].shelf.featured.author", "ShelfAlias")).NotTo(HaveOccurred())
+			Expect(c.AddOverride("groups.[1].shelf.featured.author", "ShelfCanonical")).NotTo(HaveOccurred())
+			Expect(c.InitConfig()).NotTo(HaveOccurred())
+
+			// Complete GetConfigValue
+			author, err := c.GetConfigValue("groups.1.items.1.author")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(author).To(Equal("OuterCanonical"))
+
+			// Complete GetSubConfig -> GetConfigValue & Unmarshal
+			fullSub, err := c.GetSubConfig("groups.1.items.1")
+			Expect(err).NotTo(HaveOccurred())
+			fullSubAuthor, err := fullSub.GetConfigValue("author")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(fullSubAuthor).To(Equal("OuterCanonical"))
+			fullSubBook := &Book{}
+			Expect(fullSub.Unmarshal(fullSubBook)).NotTo(HaveOccurred())
+			Expect(fullSubBook.author).To(Equal("OuterCanonical"))
+
+			// Staged GetSubConfig -> GetConfigValue
+			stage1, err := c.GetSubConfig("groups.1")
+			Expect(err).NotTo(HaveOccurred())
+			stagedAuthor, err := stage1.GetConfigValue("items.1.author")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(stagedAuthor).To(Equal("OuterCanonical"))
+
+			// Staged GetSubConfig -> GetSubConfig -> GetConfigValue & Unmarshal
+			stage2, err := stage1.GetSubConfig("items.1")
+			Expect(err).NotTo(HaveOccurred())
+			stage2Author, err := stage2.GetConfigValue("author")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(stage2Author).To(Equal("OuterCanonical"))
+			stage2Book := &Book{}
+			Expect(stage2.Unmarshal(stage2Book)).NotTo(HaveOccurred())
+			Expect(stage2Book.author).To(Equal("OuterCanonical"))
+
+			// Recursive Unmarshal from root (covers struct slices, whole-element slices, and map prefix propagation)
+			root := &NestedRoot{}
+			Expect(c.Unmarshal(root)).NotTo(HaveOccurred())
+			Expect(root.groups[1].items[1].author).To(Equal("OuterCanonical"))
+			Expect(root.groups[1].tags[1]).To(Equal("TagOuterCanonical"))
+			Expect(root.groups[1].shelf["featured"].author).To(Equal("ShelfCanonical"))
+
+			// Also verify Unmarshal from staged GetSubConfig
+			stage1Group := &NestedGroup{}
+			Expect(stage1.Unmarshal(stage1Group)).NotTo(HaveOccurred())
+			Expect(stage1Group.items[1].author).To(Equal("OuterCanonical"))
+			Expect(stage1Group.tags[1]).To(Equal("TagOuterCanonical"))
+			Expect(stage1Group.shelf["featured"].author).To(Equal("ShelfCanonical"))
+		}
+
+		// Case 2: Outer alias tie-breaking ("[+1]" < "[01]") takes precedence over inner alias ordering.
+		for range 20 {
+			c := newNestedConfig()
+			Expect(c.AddOverride("groups.[01].items.[+1].author", "ZeroOuter")).NotTo(HaveOccurred())
+			Expect(c.AddOverride("groups.[+1].items.[01].author", "PlusOuter")).NotTo(HaveOccurred())
+			Expect(c.InitConfig()).NotTo(HaveOccurred())
+
+			author, err := c.GetConfigValue("groups.1.items.1.author")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(author).To(Equal("PlusOuter"))
+
+			stage1, err := c.GetSubConfig("groups.1")
+			Expect(err).NotTo(HaveOccurred())
+			stagedAuthor, err := stage1.GetConfigValue("items.1.author")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(stagedAuthor).To(Equal("PlusOuter"))
+
+			root := &NestedRoot{}
+			Expect(c.Unmarshal(root)).NotTo(HaveOccurred())
+			Expect(root.groups[1].items[1].author).To(Equal("PlusOuter"))
+		}
+
+		// Case 3: Child-local overrides outrank inherited parent overrides regardless of alias spelling.
+		for range 20 {
+			c := newNestedConfig()
+			Expect(c.AddOverride("groups.[01].items.[1].author", "Inherited")).NotTo(HaveOccurred())
+			Expect(c.InitConfig()).NotTo(HaveOccurred())
+
+			sub, err := c.GetSubConfig("groups.1")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(sub.AddOverride("items.[+1].author", "Local")).NotTo(HaveOccurred())
+
+			author, err := sub.GetConfigValue("items.1.author")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(author).To(Equal("Local"))
+
+			subGroup := &NestedGroup{}
+			Expect(sub.Unmarshal(subGroup)).NotTo(HaveOccurred())
+			Expect(subGroup.items[1].author).To(Equal("Local"))
+		}
+	})
+
 	It("validates safely on a zero-value Config without panicking", func() {
 		zero := &config.Config{}
 		Expect(config.Validate(zero, &Book{pages: 0})).To(HaveOccurred())
