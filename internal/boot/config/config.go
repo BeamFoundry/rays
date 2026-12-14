@@ -738,6 +738,9 @@ func (this *Config) copyOverridesForSegments(target *Config, segments []string, 
 			continue
 		}
 		remSegs := ov.segments[stripCount:]
+		if stripCount < len(lowerSegments) {
+			remSegs = slices.Concat([]string{lowerSegments[stripCount]}, ov.segments[len(lowerSegments):])
+		}
 		remKey := this.encodeOverrideKey(remSegs)
 		candidate := overrideValue{
 			value:    ov.value,

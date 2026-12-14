@@ -2679,6 +2679,22 @@ var _ = Describe("config", func() {
 		deepTarget := &ItemsTarget{}
 		Expect(deepSub.Unmarshal(deepTarget)).NotTo(HaveOccurred())
 		Expect(deepTarget.items).To(Equal([]string{"g1a", "OuterCanonical"}))
+
+		// 2D slice extracted via non-canonical alias retains wrapper key while preserving canonical precedence
+		for range 20 {
+			cMatrix := config.NewConfigFor(map[string]any{
+				"matrix": []any{[]any{"base"}},
+			})
+			Expect(cMatrix.AddOverride("matrix.[00].0", "alias-override")).NotTo(HaveOccurred())
+			Expect(cMatrix.AddOverride("matrix.0.0", "canonical-override")).NotTo(HaveOccurred())
+			Expect(cMatrix.InitConfig()).NotTo(HaveOccurred())
+
+			matrixSub, err := cMatrix.GetSubConfig("matrix.[00]")
+			Expect(err).NotTo(HaveOccurred())
+			matrixVal, err := matrixSub.GetConfigValue("[00].0")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(matrixVal).To(Equal("canonical-override"))
+		}
 	})
 
 	It("applies overrides to explicitly null scalar and byte-slice fields while preserving null and absent semantics", func() {
