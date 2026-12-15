@@ -1,7 +1,10 @@
-//nolint:errcheck,wrapcheck //Removing error checking and wrapcheck
+//nolint:wrapcheck // Thin delegation wrapper over universal-translator
 package i18n
 
 import (
+	"maps"
+	"slices"
+
 	"github.com/go-playground/locales"
 )
 
@@ -11,59 +14,61 @@ import (
 //
 // Each locale messages can be loaded using its methods or through the [LocalizedMessages.Load] method.
 type LocaleMessageBundle interface {
-	LoadLocalizedMessages(messages LocalizedMessages)
+	// LoadLocalizedMessages loads all translation, cardinal, ordinal, and range entries
+	// from messages into this bundle, returning the first registration error encountered.
+	LoadLocalizedMessages(messages LocalizedMessages) error
 
-	// AddValidationTranslation() let's you register a validation function.
+	// LoadValidationTranslation lets you register a validation function.
 	//
 	// To be used with [github.com/go-playground/validator/v10/translations] modules.
 	//
 	// Example :
 	//
-	//  import "github.com/go-playground/validator/v10/translations/en
+	//  import "github.com/go-playground/validator/v10/translations/en"
 	//
 	//  ...
 	//
-	//  bundle.AddValidationTranslation(en.RegisterDefaultTranslations)
+	//  if err := bundle.LoadValidationTranslation(en.RegisterDefaultTranslations); err != nil { ... }
 	LoadValidationTranslation(translation ValidationTranslationFunction) error
 
-	// AddTranslation() adds a normal translation for this LocaleMessageBundle language/locale
-	// Multiple string parameters may be references (like "{0}", "{1}", ...)
+	// AddTranslation adds a normal translation for this LocaleMessageBundle language/locale.
+	// Multiple string parameters may be referenced (like "{0}", "{1}", ...).
 	//
 	// Example :
 	//
-	//  bundle.AddTranslation("welcome": "Welcome back, {0}")
-	AddTranslation(key, text string)
+	//  err := bundle.AddTranslation("welcome", "Welcome back, {0}")
+	AddTranslation(key, text string) error
 
-	// AddCardinal() adds a cardinal translation for this LocaleMessageBundle language/locale.
+	// AddCardinal adds a cardinal translation for this LocaleMessageBundle language/locale.
 	// {0} is the only replacement type accepted and only one variable is accepted as
 	// multiple cannot be used for a plural rule determination.
 	//
 	// Example :
 	//
-	//  bundle.AddCardinal("days.left", "{0} day left", PluralRules.ONE)
-	//  bundle.AddCardinal("days.left", "{0} days left", PluralRules.OTHER)
-	AddCardinal(key, text string, rule PluralRule)
+	//  err := bundle.AddCardinal("days.left", "{0} day left", PluralRules.ONE)
+	//  err = bundle.AddCardinal("days.left", "{0} days left", PluralRules.OTHER)
+	AddCardinal(key, text string, rule PluralRule) error
 
-	// AddOrdinal() adds an ordinal translation for this LocaleMessageBundle language/locale.
+	// AddOrdinal adds an ordinal translation for this LocaleMessageBundle language/locale.
 	// {0} is the only replacement type accepted and only one variable is accepted as
 	// multiple cannot be used for a plural rule determination.
 	//
 	// Example :
 	//
-	// bundle.AddOrdinal("spring_days", "{0}st day of spring", PluralRules.ONE)
-	// bundle.AddOrdinal("spring_days", "{0}nd day of spring", PluralRules.TWO)
-	// bundle.AddOrdinal("spring_days", "{0}rd day of spring", PluralRules.FEW)
-	// bundle.AddOrdinal("spring_days", "{0}th day of spring", PluralRules.OTHER)
-	AddOrdinal(key, text string, rule PluralRule)
+	//  err := bundle.AddOrdinal("spring_days", "{0}st day of spring", PluralRules.ONE)
+	//  err = bundle.AddOrdinal("spring_days", "{0}nd day of spring", PluralRules.TWO)
+	//  err = bundle.AddOrdinal("spring_days", "{0}rd day of spring", PluralRules.FEW)
+	//  err = bundle.AddOrdinal("spring_days", "{0}th day of spring", PluralRules.OTHER)
+	AddOrdinal(key, text string, rule PluralRule) error
 
-	// AddRange() adds a range translation for this LocaleMessageBundle language/locale.
+	// AddRange adds a range translation for this LocaleMessageBundle language/locale.
 	// {0} and {1} are the only replacement types accepted and only these are accepted.
 	//
 	// Example :
 	//
-	// bundle.AddRange('days_left', "{0}-{1} day left", PluralRules.ONE)
-	// bundle.AddRange('days_left', "{0}-{1} days left", PluralRules.OTHER)
-	AddRange(key, text string, rule PluralRule)
+	//  err := bundle.AddRange("days_left", "{0}-{1} day left", PluralRules.ONE)
+	//  err = bundle.AddRange("days_left", "{0}-{1} days left", PluralRules.OTHER)
+	AddRange(key, text string, rule PluralRule) error
 
 	// Translate() creates the translation for the locale given the 'key' and params passed in
 	Translate(key string, params ...string) (string, error)
@@ -108,54 +113,64 @@ func (this DefaultLocaleMessageBundle) New(locale Locale, messageSource MessageS
 	return &this
 }
 
-// LoadLocalizedMessages() implements [LocaleMessageBundle.LoadLocalizedMessages]
-func (this *DefaultLocaleMessageBundle) LoadLocalizedMessages(messages LocalizedMessages) {
-	for k, v := range messages.translation {
-		this.AddTranslation(k, v)
-	}
-
-	for k, v := range messages.cardinal {
-		for p, m := range v {
-			this.AddCardinal(k, m, p)
+// LoadLocalizedMessages implements [LocaleMessageBundle.LoadLocalizedMessages].
+func (this *DefaultLocaleMessageBundle) LoadLocalizedMessages(messages LocalizedMessages) error {
+	for _, k := range slices.Sorted(maps.Keys(messages.translation)) {
+		if err := this.AddTranslation(k, messages.translation[k]); err != nil {
+			return err
 		}
 	}
 
-	for k, v := range messages.ordinal {
-		for p, m := range v {
-			this.AddOrdinal(k, m, p)
+	for _, k := range slices.Sorted(maps.Keys(messages.cardinal)) {
+		for p, m := range messages.cardinal[k] {
+			if err := this.AddCardinal(k, m, p); err != nil {
+				return err
+			}
 		}
 	}
 
-	for k, v := range messages.ranges {
-		for p, m := range v {
-			this.AddRange(k, m, p)
+	for _, k := range slices.Sorted(maps.Keys(messages.ordinal)) {
+		for p, m := range messages.ordinal[k] {
+			if err := this.AddOrdinal(k, m, p); err != nil {
+				return err
+			}
 		}
 	}
+
+	for _, k := range slices.Sorted(maps.Keys(messages.ranges)) {
+		for p, m := range messages.ranges[k] {
+			if err := this.AddRange(k, m, p); err != nil {
+				return err
+			}
+		}
+	}
+
+	return nil
 }
 
-// LoadValidationTranslation() implements [LocaleMessageBundle.LoadValidationTranslation]
+// LoadValidationTranslation implements [LocaleMessageBundle.LoadValidationTranslation].
 func (this *DefaultLocaleMessageBundle) LoadValidationTranslation(translation ValidationTranslationFunction) error {
 	return translation(this.messageSource.Validator(), this.translator())
 }
 
-// AddTranslation() implements [LocaleMessageBundle.AddTranslation]
-func (this *DefaultLocaleMessageBundle) AddTranslation(key, text string) {
-	this.translator().Add(key, text, true)
+// AddTranslation implements [LocaleMessageBundle.AddTranslation].
+func (this *DefaultLocaleMessageBundle) AddTranslation(key, text string) error {
+	return this.translator().Add(key, text, true)
 }
 
-// AddCardinal() implements [LocaleMessageBundle.AddCardinal]
-func (this *DefaultLocaleMessageBundle) AddCardinal(key, text string, rule PluralRule) {
-	this.translator().AddCardinal(key, text, locales.PluralRule(rule.Ordinal()+1), true)
+// AddCardinal implements [LocaleMessageBundle.AddCardinal].
+func (this *DefaultLocaleMessageBundle) AddCardinal(key, text string, rule PluralRule) error {
+	return this.translator().AddCardinal(key, text, locales.PluralRule(rule.Ordinal()+1), true)
 }
 
-// AddOrdinal() implements [LocaleMessageBundle.AddOrdinal]
-func (this *DefaultLocaleMessageBundle) AddOrdinal(key, text string, rule PluralRule) {
-	this.translator().AddOrdinal(key, text, locales.PluralRule(rule.Ordinal()+1), true)
+// AddOrdinal implements [LocaleMessageBundle.AddOrdinal].
+func (this *DefaultLocaleMessageBundle) AddOrdinal(key, text string, rule PluralRule) error {
+	return this.translator().AddOrdinal(key, text, locales.PluralRule(rule.Ordinal()+1), true)
 }
 
-// AddRange() implements [LocaleMessageBundle.AddRange]
-func (this *DefaultLocaleMessageBundle) AddRange(key, text string, rule PluralRule) {
-	this.translator().AddRange(key, text, locales.PluralRule(rule.Ordinal()+1), true)
+// AddRange implements [LocaleMessageBundle.AddRange].
+func (this *DefaultLocaleMessageBundle) AddRange(key, text string, rule PluralRule) error {
+	return this.translator().AddRange(key, text, locales.PluralRule(rule.Ordinal()+1), true)
 }
 
 // Translate() implements [LocaleMessageBundle.Translate]
