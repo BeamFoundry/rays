@@ -7,8 +7,10 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	autoconfigcfg "github.com/BeamFoundry/rays/internal/autoconfig/config"
 	"github.com/BeamFoundry/rays/internal/boot"
 	"github.com/BeamFoundry/rays/internal/boot/config"
+	"github.com/BeamFoundry/rays/internal/boot/logger"
 	"github.com/BeamFoundry/rays/internal/container"
 	. "github.com/BeamFoundry/rays/pkg/core"
 	. "github.com/BeamFoundry/rays/pkg/lang"
@@ -59,20 +61,30 @@ var _ = Describe("DefaultConfiguration", func() {
 		Expect(mgr).NotTo(BeNil())
 	})
 
-	It("parses embedded internal/autoconfig/config/scheduler.yaml into SchedulerProperties with default values", func() {
-		// Verify embedded YAML directly on an empty Config without BootLoader map defaults
+	It("parses embedded internal/autoconfig/config YAML files into LoggingProperties and SchedulerProperties with default values", func() {
+		// Verify embedded YAML directly on an empty Config
 		cfg := config.NewConfig()
-		Expect(cfg.AddDefaultConfigFS(configFS)).To(Succeed())
+		Expect(cfg.AddDefaultConfigFS(autoconfigcfg.FS)).To(Succeed())
 		Expect(cfg.InitConfig()).To(Succeed())
-		sub, err := cfg.GetSubConfig("rays.scheduler")
-		Expect(err).NotTo(HaveOccurred())
 
+		schedSub, err := cfg.GetSubConfig("rays.scheduler")
+		Expect(err).NotTo(HaveOccurred())
 		directProps := &boot.SchedulerProperties{}
-		Expect(sub.Unmarshal(directProps)).To(Succeed())
+		Expect(schedSub.Unmarshal(directProps)).To(Succeed())
 		Expect(directProps.Enabled()).To(BeTrue())
 		Expect(directProps.Pool()).To(Equal(10))
 		Expect(directProps.Init().Enabled()).To(BeTrue())
 		Expect(directProps.Init().ExitAfter()).To(BeFalse())
+
+		logSub, err := cfg.GetSubConfig("rays.logging")
+		Expect(err).NotTo(HaveOccurred())
+		directLogProps := &boot.LoggingProperties{}
+		Expect(logSub.Unmarshal(directLogProps)).To(Succeed())
+		Expect(directLogProps.LogHandler().Enum).To(Equal(boot.LogHandler{}.New().DEFAULT))
+		Expect(directLogProps.LogLevel().Enum).To(Equal(boot.LogLevel{}.New().INFO))
+		Expect(directLogProps.AddSource()).To(BeTrue())
+		Expect(directLogProps.Format()).To(Equal(logger.DefaultFormat))
+		Expect(directLogProps.LogColor().Enum).To(Equal(boot.LogColor{}.New().AUTO))
 
 		// Verify scanned ConfigurationProperties Beam inside Container
 		GetContainer().EnableScanning()

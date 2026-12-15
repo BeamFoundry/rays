@@ -4,12 +4,14 @@ package core
 //
 // This marker interface indicates if a [Beam] should be eligible for registration based on [InitializingContext] ActiveProfiles().
 //
-// Profile(s) should be specified as a comma-separated StructTag using either the tag "Name", "Profile" or "Profile".
+// Profile(s) should be specified as a comma-separated StructTag using either the tag "Name", "Profile" or "Profiles".
+// Prefix a profile name with "!" to negate it (matches when that profile is NOT active). Multiple entries are
+// evaluated with OR semantics: e.g. `Name:"p1,!p2"` matches if "p1" is active OR "p2" is not active.
 //
-//	// ConditionService will be instantiated if either "profile1" or "profile2" profiles are activated
+//	// ConditionService will be instantiated if "profile1" is active or "profile2" is not active
 //	type ConditionService struct {
 //	  Component
-//	  ConditionalOnProfile `Name:"profile1,profile2"`
+//	  ConditionalOnProfile `Name:"profile1,!profile2"`
 //	}
 type ConditionalOnProfile interface {
 	BeamConditional

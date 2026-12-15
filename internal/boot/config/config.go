@@ -19,6 +19,13 @@ import (
 	"github.com/go-playground/validator/v10"
 )
 
+const (
+	activeProfilesRootKey    = "rays"
+	activeProfilesSectionKey = "profiles"
+	activeProfilesLeafKey    = "active"
+	activeProfilesConfigPath = "rays.profiles.active"
+)
+
 // KeyNotFoundError represents an error when a requested configuration key path does not exist.
 type KeyNotFoundError struct {
 	*DefaultError
@@ -83,20 +90,21 @@ type sliceOverrideIndex struct {
 // Config manages hierarchical configuration data, profiles, defaults, overrides,
 // and unmarshaling into strongly-typed structures.
 type Config struct {
-	logger          *logger.Logger
-	validator       *validator.Validate
-	config          HashMap[string, any]
-	profileConfig   HashMap[string, HashMap[string, any]]
-	overrides       map[string]overrideValue
-	result          HashMap[string, any]
-	defaultConfig   HashMap[string, any]
-	profiles        []string
-	defaultConfigFS []fs.FS
-	duplicators     []configDuplicator
-	configFS        []fs.FS
-	lock            sync.Mutex
-	initLock        sync.Mutex
-	initialized     int32
+	logger             *logger.Logger
+	validator          *validator.Validate
+	config             HashMap[string, any]
+	profileConfig      HashMap[string, HashMap[string, any]]
+	overrides          map[string]overrideValue
+	result             HashMap[string, any]
+	defaultConfig      HashMap[string, any]
+	profiles           []string
+	defaultConfigFS    []fs.FS
+	duplicators        []configDuplicator
+	configFS           []fs.FS
+	lock               sync.Mutex
+	initLock           sync.Mutex
+	initialized        int32
+	profilesFromConfig bool
 }
 
 // NewConfig initializes and returns an empty Config container with a default logger and validator.
@@ -150,11 +158,17 @@ func (this *Config) SetLogger(l *logger.Logger) {
 }
 
 // Clear clears the cached merged configuration results and resets the initialization state,
-// allowing the configuration container to be re-initialized.
+// allowing the configuration container to be re-initialized. Profiles resolved from
+// "rays.profiles.active" are cleared so they are re-evaluated on the next InitConfig,
+// while profiles set explicitly via SetActiveProfiles are preserved.
 func (this *Config) Clear() {
 	this.lock.Lock()
 	defer this.lock.Unlock()
 	this.result.Clear()
+	if this.profilesFromConfig {
+		this.profiles = []string{}
+		this.profilesFromConfig = false
+	}
 	atomic.StoreInt32(&this.initialized, 0)
 }
 
@@ -172,7 +186,9 @@ func (this *Config) Reset() {
 	this.lock.Lock()
 	defer this.lock.Unlock()
 	this.profiles = []string{}
+	this.profilesFromConfig = false
 	this.config.Clear()
+	this.profileConfig.Clear()
 	this.result.Clear()
 	clear(this.overrides)
 	this.configFS = []fs.FS{}
@@ -230,9 +246,66 @@ func (this *Config) AddDefaultConfigFS(fsys fs.FS) Error {
 	return nil
 }
 
-// loadDefaultConfig merges raw default configuration values into the default configuration map.
+// stripActiveProfiles returns a copy of config with "rays.profiles.active" removed
+// (pruning any parent "profiles" or "rays" maps that become empty), or returns config
+// unchanged when that path is not present.
+func (this *Config) stripActiveProfiles(config map[string]any) map[string]any {
+	raysMap, ok := config[activeProfilesRootKey].(map[string]any)
+	if !ok {
+		return config
+	}
+	profilesMap, ok := raysMap[activeProfilesSectionKey].(map[string]any)
+	if !ok {
+		return config
+	}
+	if _, ok := profilesMap[activeProfilesLeafKey]; !ok {
+		return config
+	}
+	cleaned := this.deepCloneMap(config)
+	cleanedRays := cleaned[activeProfilesRootKey].(map[string]any)
+	cleanedProfiles := cleanedRays[activeProfilesSectionKey].(map[string]any)
+	delete(cleanedProfiles, activeProfilesLeafKey)
+	if len(cleanedProfiles) == 0 {
+		delete(cleanedRays, activeProfilesSectionKey)
+	}
+	if len(cleanedRays) == 0 {
+		delete(cleaned, activeProfilesRootKey)
+	}
+	return cleaned
+}
+
+// parseActiveProfiles splits a comma-separated active profile string into a deduplicated,
+// trimmed list of non-empty profile names while preserving declaration order.
+func (this *Config) parseActiveProfiles(raw string) []string {
+	var profiles []string
+	for p := range strings.SplitSeq(raw, ",") {
+		p = strings.TrimSpace(p)
+		if p != "" && !slices.Contains(profiles, p) {
+			profiles = append(profiles, p)
+		}
+	}
+	return profiles
+}
+
+// resolveActiveProfilesFromConfig resolves active profiles from an override for
+// "rays.profiles.active" or, if no override is registered, from the base configuration map.
+func (this *Config) resolveActiveProfilesFromConfig() []string {
+	segments := []string{activeProfilesRootKey, activeProfilesSectionKey, activeProfilesLeafKey}
+	var raw string
+	if o, ok := this.resolveOverrideForSegments(segments, nil); ok {
+		raw = o
+	} else if v, _, err := this.resolveValueBySegments(segments, activeProfilesConfigPath); err == nil {
+		if converted, convErr := this.convert(v, reflect.TypeFor[string]()); convErr == nil {
+			raw = converted.String()
+		}
+	}
+	return this.parseActiveProfiles(raw)
+}
+
+// loadDefaultConfig merges raw default configuration values into the default configuration map,
+// stripping any "rays.profiles.active" entry.
 func (this *Config) loadDefaultConfig(config map[string]any) {
-	this.defaultConfig.Merge(NewHashMapFor(config))
+	this.defaultConfig.Merge(NewHashMapFor(this.stripActiveProfiles(config)))
 }
 
 // LoadDefaultConfig merges default fallback configuration values into the container.
@@ -346,8 +419,10 @@ func (this *Config) LoadConfigAt(config map[string]any, root string) Error {
 	return nil
 }
 
-// loadConfigForProfile merges configuration values under the specified profile name.
+// loadConfigForProfile merges configuration values under the specified profile name,
+// stripping any "rays.profiles.active" entry.
 func (this *Config) loadConfigForProfile(config map[string]any, profile string) {
+	config = this.stripActiveProfiles(config)
 	if p, ok := this.profileConfig.Get(profile).Get(); !ok {
 		this.profileConfig.Put(profile, NewHashMapFor(config))
 	} else {
@@ -397,6 +472,7 @@ func (this *Config) SetActiveProfiles(profiles []string) Error {
 		return NewError("InitializationError", "Container is already initialized")
 	}
 	this.profiles = profiles
+	this.profilesFromConfig = false
 	return nil
 }
 
@@ -435,6 +511,7 @@ func (this *Config) GetConfigValue(key string) (string, Error) {
 func (this *Config) resolveValueBySegments(segments []string, fullKey string) (val any, sliceIndices map[int]int, err Error) {
 	cur := any(this.getActiveConfig().Map())
 	sliceIndices = map[int]int{}
+	prevSeg := ""
 	for i, seg := range segments {
 		switch container := cur.(type) {
 		case map[string]any:
@@ -457,8 +534,9 @@ func (this *Config) resolveValueBySegments(segments []string, fullKey string) (v
 			sliceIndices[i] = idx
 			cur = container[idx]
 		default:
-			return nil, nil, NewInvalidTypeKeyError(segments[i-1], fullKey)
+			return nil, nil, NewInvalidTypeKeyError(prevSeg, fullKey)
 		}
+		prevSeg = seg
 	}
 	return cur, sliceIndices, nil
 }
@@ -870,11 +948,14 @@ func (this *Config) InitConfig() Error {
 	// 1. Loading default [core.ConfigurationParser]
 	// configLoaders := []reflect.Type{reflect.TypeFor[*YamlConfigFSLoader]()}
 	configLoaders := FindTypesImplementingInterface(reflect.TypeFor[ConfigurationParser]())
+	defaultFSConfig := NewHashMap[string, any]()
 	for _, l := range configLoaders {
 		if loader, ok := reflect.New(l.Elem()).Interface().(ConfigurationParser); ok {
 			for _, f := range this.defaultConfigFS {
-				if err := loader.ParseConfigurationFilesystem(f, func(m map[string]any, _ string) {
-					this.loadDefaultConfig(m)
+				if err := loader.ParseConfigurationFilesystem(f, func(m map[string]any, profile string) {
+					if profile == "" {
+						defaultFSConfig.Merge(NewHashMapFor(this.stripActiveProfiles(m)))
+					}
 				}); err != nil {
 					return err
 				}
@@ -897,7 +978,8 @@ func (this *Config) InitConfig() Error {
 		}
 	}
 	config := NewHashMap[string, any]()
-	config.Merge(this.defaultConfig)
+	config.Merge(defaultFSConfig)
+	config.Merge(NewHashMapFor(this.deepCloneMap(this.defaultConfig.Map())))
 	for _, duplicate := range this.duplicators {
 		err := Try(func() {
 			tmp := this.newChildConfig()
@@ -917,6 +999,13 @@ func (this *Config) InitConfig() Error {
 	baseConfig := NewHashMapFor(this.deepCloneMap(this.config.Map()))
 	config.Merge(baseConfig)
 	this.result = config
+	if len(this.profiles) == 0 {
+		if activeProfiles := this.resolveActiveProfilesFromConfig(); len(activeProfiles) > 0 {
+			this.profiles = activeProfiles
+			this.profilesFromConfig = true
+			this.logger.Debug("Config::Activating profiles from rays.profiles.active", "profiles", activeProfiles)
+		}
+	}
 	for _, profile := range this.profiles {
 		if profileConfig, ok := this.profileConfig.Get(profile).Get(); ok {
 			this.result.Merge(NewHashMapFor(this.deepCloneMap(profileConfig.Map())))

@@ -471,4 +471,51 @@ var _ = Describe("BootLoader", func() {
 		ts.Stop()
 		Expect(ts.IsStopped()).To(BeTrue())
 	})
+
+	It("activates profiles from rays.profiles.active before initializing logging and scheduler", func() {
+		fsys := fstest.MapFS{
+			"application.yaml": &fstest.MapFile{
+				Data: []byte("rays:\n  profiles:\n    active: dev,local\n  logging:\n    level: INFO\n  scheduler:\n    pool: 8\n"),
+			},
+			"application-dev.yaml": &fstest.MapFile{
+				Data: []byte("rays:\n  logging:\n    level: DEBUG\n"),
+			},
+			"application-local.yaml": &fstest.MapFile{
+				Data: []byte("rays:\n  scheduler:\n    pool: 3\n"),
+			},
+		}
+		Expect(bl.AddConfigFS(fsys)).NotTo(HaveOccurred())
+		Expect(bl.Boot()).NotTo(HaveOccurred())
+
+		Expect(bl.ActiveProfiles()).To(Equal([]string{"dev", "local"}))
+		Expect(bl.LoggingProperties().LogLevel().Enum).To(Equal(boot.LogLevel{}.New().DEBUG))
+		Expect(bl.SchedulerProperties().Pool()).To(Equal(3))
+		Expect(bl.Scheduler().PoolSize()).To(Equal(3))
+	})
+
+	It("prioritizes SetActiveProfiles and AddOverride over rays.profiles.active during Boot", func() {
+		fsys := fstest.MapFS{
+			"application.yaml": &fstest.MapFile{
+				Data: []byte("rays:\n  profiles:\n    active: dev\n  scheduler:\n    pool: 8\n"),
+			},
+			"application-dev.yaml": &fstest.MapFile{
+				Data: []byte("rays:\n  scheduler:\n    pool: 2\n"),
+			},
+			"application-prod.yaml": &fstest.MapFile{
+				Data: []byte("rays:\n  scheduler:\n    pool: 6\n"),
+			},
+		}
+		Expect(bl.AddConfigFS(fsys)).NotTo(HaveOccurred())
+		Expect(bl.SetActiveProfiles([]string{"prod"})).NotTo(HaveOccurred())
+		Expect(bl.Boot()).NotTo(HaveOccurred())
+		Expect(bl.ActiveProfiles()).To(Equal([]string{"prod"}))
+		Expect(bl.SchedulerProperties().Pool()).To(Equal(6))
+
+		bl.Reset()
+		Expect(bl.AddConfigFS(fsys)).NotTo(HaveOccurred())
+		Expect(bl.AddOverride("rays.profiles.active", "prod")).NotTo(HaveOccurred())
+		Expect(bl.Boot()).NotTo(HaveOccurred())
+		Expect(bl.ActiveProfiles()).To(Equal([]string{"prod"}))
+		Expect(bl.SchedulerProperties().Pool()).To(Equal(6))
+	})
 })

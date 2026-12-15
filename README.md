@@ -644,6 +644,11 @@ Place your configuration files in a directory (e.g., `config/`).
 
 ```yaml
 ## config/application.yaml (Loaded for everyone)
+rays:
+  profiles:
+    ## Optional comma-separated list of active profiles (used when SetActiveProfiles is empty)
+    active: "dev,local"
+
 app:
   kafka:
     brokers: ["localhost:9092"]
@@ -659,12 +664,21 @@ app:
     timeout: "2000ms"
 ```
 
+#### Activating Profiles (`rays.profiles.active`)
+
+Profiles can be activated in precedence order (highest to lowest):
+1. Non-empty `ctx.SetActiveProfiles(...)` (an empty slice falls back to `rays.profiles.active`).
+2. `ctx.AddOverride("rays.profiles.active", "prod,eu")` (works with or without a base YAML key; `""` clears active profiles).
+3. `rays.profiles.active` as a comma-separated string in base application configuration (`application.yaml` / `LoadConfig`).
+
+`rays.profiles.active` is ignored in default configs (`AddDefaultConfigFS` / `LoadDefaultConfig*`) and profile-specific configs (`application-<profile>.yaml` / `LoadConfigForProfile*`), and `AddDefaultConfigFS` only loads base (non-profile) files.
+
 
 ### 3. Conditional Registration
 
 Beyond just overriding values, profiles can completely alter the architecture of your application.
 
-You can use anonymous struct parameters in your `Configuration` factories to conditionally load different Beams based on active profiles or YAML properties.
+You can use anonymous struct parameters in your `Configuration` factories to conditionally load different Beams based on active profiles or YAML properties. `ConditionalOnProfile` supports comma-separated profiles with OR semantics and `!profile` negation (e.g., ``Name:"local,!prod"`` matches if `local` is active or `prod` is not active).
 
 ```go
 // myrepo/myapp/services/cache.go
@@ -683,11 +697,11 @@ type CacheConfig struct {
     Configuration
 }
 
-// Only loads if the "local" profile is explicitly active
+// Only loads if the "local" profile is active OR "prod" is not active
 // and Redis is not enabled
 func (c *CacheConfig) LocalMemoryCache(
     _ struct {
-        ConditionalOnProfile  `Name:"local"`
+        ConditionalOnProfile  `Name:"local,!prod"`
         ConditionalOnProperty `Name:"redis.enabled" HavingValue:"false" MatchIfMissing:"true"`
     },
 ) *cache.Cache {
