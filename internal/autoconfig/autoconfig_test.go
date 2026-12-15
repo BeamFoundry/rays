@@ -86,6 +86,21 @@ var _ = Describe("DefaultConfiguration", func() {
 		Expect(directLogProps.Format()).To(Equal(logger.DefaultFormat))
 		Expect(directLogProps.LogColor().Enum).To(Equal(boot.LogColor{}.New().AUTO))
 
+		localeVal, err := cfg.GetConfigValue("rays.locale")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(localeVal).To(Equal("en"))
+
+		locSub, err := cfg.GetSubConfig("rays.localization")
+		Expect(err).NotTo(HaveOccurred())
+		directLocProps := &boot.LocalizationProperties{}
+		Expect(locSub.Unmarshal(directLocProps)).To(Succeed())
+		Expect(directLocProps.Bundles()).To(HaveLen(23))
+		Expect(directLocProps.Bundles()).To(HaveKeyWithValue(boot.Locale("en"), boot.ValidationTranslationFunction("en")))
+		Expect(directLocProps.Bundles()).To(HaveKeyWithValue(boot.Locale("fr"), boot.ValidationTranslationFunction("fr")))
+		Expect(directLocProps.Bundles()).To(HaveKeyWithValue(boot.Locale("hy"), boot.ValidationTranslationFunction("hy")))
+		Expect(directLocProps.Bundles()).To(HaveKeyWithValue(boot.Locale("pt_BR"), boot.ValidationTranslationFunction("pt_BR")))
+		Expect(directLocProps.Bundles()).To(HaveKeyWithValue(boot.Locale("zh_Hant_TW"), boot.ValidationTranslationFunction("zh_tw")))
+
 		// Verify scanned ConfigurationProperties Beam inside Container
 		GetContainer().EnableScanning()
 		Expect(GetContainer().Initialize()).To(Succeed())
@@ -96,6 +111,17 @@ var _ = Describe("DefaultConfiguration", func() {
 		Expect(props.Pool()).To(Equal(10))
 		Expect(props.Init().Enabled()).To(BeTrue())
 		Expect(props.Init().ExitAfter()).To(BeFalse())
+
+		locProps := GetBeamDefaultInstance[*container.LocalizationProperties]()
+		Expect(locProps).NotTo(BeNil())
+		Expect(locProps.Bundles()).To(HaveLen(23))
+	})
+
+	It("allows overriding rays.locale via AddOverride", func() {
+		Expect(GetContainer().AddOverride("rays.locale", "fr")).To(Succeed())
+		GetContainer().EnableScanning()
+		Expect(GetContainer().Initialize()).To(Succeed())
+		Expect(container.GetContainer().LocaleContextHolder().Get().Locale()).To(Equal("fr"))
 	})
 
 	It("allows overriding scheduler and init properties via AddOverride (including lowercase env-style keys)", func() {

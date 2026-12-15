@@ -37,7 +37,9 @@ Finally map of `string` and of `encoding.TextUnmarshaler` to all the above types
 
 ### Validation
 
-Validation is done using the [Validation](github.com/go-playground/validator) project, given you provides the corresponding tags.
+Validation is done using Rays' built-in `MessageSourceValidator` backed by [Go-Playground Validator](https://github.com/go-playground/validator) and the `rays.locale` / `rays.localization` bootstrap configuration, given you provide the corresponding `validate:"..."` tags.
+
+Validation failures return a `ValidationError` whose message is localized according to `rays.locale` (defaulting to `en`), using the validator translation bundles configured under `rays.localization.bundles` and any optional field labels under `rays.localization.messages`. See [Internationalization Container Configuration](../../7-i18n/2-configuration/) and [Localized Struct Validation](../../7-i18n/4-validation/) for details.
 
 NOTE: To validate private fields on a struct, reflection structs will be constructed internally with public fields instead.
 If using Cross-Field validation, fields should be indicated in their public form. Errors will be formatted using the original private field instead.

@@ -8,6 +8,7 @@ import (
 	"github.com/go-playground/validator/v10/translations/es"
 	"github.com/go-playground/validator/v10/translations/fa"
 	"github.com/go-playground/validator/v10/translations/fr"
+	"github.com/go-playground/validator/v10/translations/hy"
 	"github.com/go-playground/validator/v10/translations/id"
 	"github.com/go-playground/validator/v10/translations/it"
 	"github.com/go-playground/validator/v10/translations/ja"
@@ -26,6 +27,8 @@ import (
 	"github.com/go-playground/validator/v10/translations/zh_tw"
 )
 
+// ValidationTranslations holds pre-registered go-playground/validator translation functions
+// keyed by uppercase language/region identifiers.
 var ValidationTranslations = struct {
 	AR,
 	DE,
@@ -33,6 +36,7 @@ var ValidationTranslations = struct {
 	ES,
 	FA,
 	FR,
+	HY,
 	ID,
 	IT,
 	JA,
@@ -56,6 +60,7 @@ var ValidationTranslations = struct {
 	ES:    es.RegisterDefaultTranslations,
 	FA:    fa.RegisterDefaultTranslations,
 	FR:    fr.RegisterDefaultTranslations,
+	HY:    hy.RegisterDefaultTranslations,
 	ID:    id.RegisterDefaultTranslations,
 	IT:    it.RegisterDefaultTranslations,
 	JA:    ja.RegisterDefaultTranslations,

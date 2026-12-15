@@ -14,9 +14,9 @@ import (
 
 	"github.com/BeamFoundry/rays/internal/boot/logger"
 	. "github.com/BeamFoundry/rays/pkg/core"
+	"github.com/BeamFoundry/rays/pkg/i18n"
 	. "github.com/BeamFoundry/rays/pkg/lang"
 	. "github.com/BeamFoundry/rays/pkg/util"
-	"github.com/go-playground/validator/v10"
 )
 
 const (
@@ -90,8 +90,8 @@ type sliceOverrideIndex struct {
 // Config manages hierarchical configuration data, profiles, defaults, overrides,
 // and unmarshaling into strongly-typed structures.
 type Config struct {
+	validator          i18n.MessageSourceValidator
 	logger             *logger.Logger
-	validator          *validator.Validate
 	config             HashMap[string, any]
 	profileConfig      HashMap[string, HashMap[string, any]]
 	overrides          map[string]overrideValue
@@ -103,6 +103,7 @@ type Config struct {
 	configFS           []fs.FS
 	lock               sync.Mutex
 	initLock           sync.Mutex
+	validatorLock      sync.Mutex
 	initialized        int32
 	profilesFromConfig bool
 }
@@ -146,7 +147,7 @@ func (this *Config) newChildConfig() *Config {
 		profiles:        []string{},
 		result:          NewHashMap[string, any](),
 		logger:          this.logger,
-		validator:       this.validator,
+		validator:       this.getValidator(),
 	}
 }
 
@@ -154,6 +155,15 @@ func (this *Config) newChildConfig() *Config {
 func (this *Config) SetLogger(l *logger.Logger) {
 	if l != nil {
 		this.logger = l
+	}
+}
+
+// SetValidator replaces the MessageSourceValidator instance used by the configuration container if non-nil.
+func (this *Config) SetValidator(v i18n.MessageSourceValidator) {
+	if v != nil {
+		this.validatorLock.Lock()
+		defer this.validatorLock.Unlock()
+		this.validator = v
 	}
 }
 

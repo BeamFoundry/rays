@@ -5,11 +5,81 @@ weight: 2
 
 # Container Configuration
 
-Rays integrates internationalization cleanly into its Inversion of Control (IoC) container. By declaring an i18n `Configuration` Beam, you can bind YAML configuration properties, configure default and auxiliary locales, load validator translation packs, and publish i18n services for injection throughout your application.
+Rays provides two complementary layers of internationalization:
+
+1. **Built-In Rays Bootstrap Localization (`rays.locale` & `rays.localization`)**: Initialized automatically during bootstrap with a `DefaultLocaleContextHolder`, `MessageSource`, and `MessageSourceValidator` used to validate `ConfigurationProperties` and supply framework translations. It is kept isolated from your container Beams so it never conflicts with your application's own i18n setup.
+2. **Application-Level IoC Configuration**: Your own `Configuration` Beam publishing request-scoped (`ThreadLocaleContextHolder`) or custom `MessageSource` / `MessageSourceValidator` Beams for HTTP handlers and business logic.
 
 ---
 
-## 1. Defining Configuration Properties
+## Built-In Rays Bootstrap Localization
+
+During bootstrap, Rays loads an embedded default `localization.yaml` configuration that sets `rays.locale` to `en` and registers all 23 built-in locale/validator translation pairs under `rays.localization.bundles`:
+
+```yaml
+rays:
+  locale: en
+  localization:
+    bundles:
+      ar: ar
+      de: de
+      en: en
+      es: es
+      fa: fa
+      fr: fr
+      hy: hy
+      id: id
+      it: it
+      ja: ja
+      ko: ko
+      lv: lv
+      nl: nl
+      pl: pl
+      pt: pt
+      pt_BR: pt_BR
+      ru: ru
+      th: th
+      tr: tr
+      uk: uk
+      vi: vi
+      zh: zh
+      zh_Hant_TW: zh_tw
+```
+
+### Native-Case Identifiers
+
+Both locale identifiers (`rays.locale`, keys of `rays.localization.bundles`, and keys of `rays.localization.messages`) and validator translation identifiers (values of `rays.localization.bundles`) use their **native case** rather than the uppercase Go struct field names in `pkg/i18n/locales`:
+
+- Locales: `en`, `fr`, `fr_FR`, `en_US`, `pt_BR`, `zh_Hant_TW`, `az_Cyrl_AZ`, ...
+- Validator translations: `ar`, `de`, `en`, `es`, `fa`, `fr`, `hy`, `id`, `it`, `ja`, `ko`, `lv`, `nl`, `pl`, `pt`, `pt_BR`, `ru`, `th`, `tr`, `uk`, `vi`, `zh`, `zh_tw`
+
+Non-native casing (such as `FR_FR` or `ZH_TW`) or unknown identifiers are rejected during configuration unmarshaling.
+
+### Customizing Rays Localization in `application.yaml`
+
+You can change the active Rays locale, add regional bundles mapped to a built-in validator translation pack, and optionally define framework message catalogs under `rays.localization.messages` (using the same `LocalizedMessages` structure as application catalogs):
+
+```yaml
+rays:
+  locale: fr_FR
+  localization:
+    bundles:
+      fr_FR: fr
+    messages:
+      fr_FR:
+        translation:
+          fields.kafkaconfig.brokers: "Serveurs Kafka"
+```
+
+You can also override the active locale at launch time via CLI flags or environment variables (for example, `--override rays.locale=fr` or `RAYS_LOCALE=fr`).
+
+---
+
+## Application-Level IoC Configuration
+
+To expose internationalization to your own web handlers, templates, and services, declare an application `Configuration` Beam.
+
+### 1. Defining Configuration Properties
 
 First, define a struct embedding `ConfigurationProperties` to bind the `localization` section from your `application.yaml` file:
 
@@ -32,7 +102,7 @@ Rays automatically maps the YAML properties to the internal `LocalizedMessages` 
 
 ---
 
-## 2. The Localization Configuration Beam
+### 2. The Localization Configuration Beam
 
 Next, define your `LocalizationConfig` struct embedding `Configuration`. During the container's `PostConstruct()` lifecycle hook, it initializes the `ThreadLocaleContextHolder`, creates the central `DefaultMessageSource`, and registers each supported locale:
 
@@ -110,7 +180,7 @@ func (this *LocalizationConfig) LocaleFuncMap() *LocaleFuncMap {
 
 ---
 
-## 3. Published Beams & Their Purposes
+### 3. Published Beams & Their Purposes
 
 By exposing factory methods on `LocalizationConfig`, the container makes the following Beams available for injection:
 
@@ -123,7 +193,7 @@ By exposing factory methods on `LocalizationConfig`, the container makes the fol
 
 ---
 
-## 4. Injecting into Application Services
+### 4. Injecting into Application Services
 
 Once configured, any application service can inject the i18n Beams using standard Rays `@:"Inject"` tags:
 

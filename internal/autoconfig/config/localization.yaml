@@ -1,0 +1,27 @@
+rays:
+  locale: en
+  localization:
+    bundles:
+      ar: ar
+      de: de
+      en: en
+      es: es
+      fa: fa
+      fr: fr
+      hy: hy
+      id: id
+      it: it
+      ja: ja
+      ko: ko
+      lv: lv
+      nl: nl
+      pl: pl
+      pt: pt
+      pt_BR: pt_BR
+      ru: ru
+      th: th
+      tr: tr
+      uk: uk
+      vi: vi
+      zh: zh
+      zh_Hant_TW: zh_tw

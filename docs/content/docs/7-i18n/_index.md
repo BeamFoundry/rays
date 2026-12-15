@@ -10,10 +10,11 @@ Rays provides an enterprise-ready internationalization (i18n) and localization (
 
 ## Key Features
 
+- **Built-In Bootstrap Localization**: Rays ships a dedicated framework-scoped `DefaultLocaleContextHolder`, `MessageSource`, and `MessageSourceValidator` configured under `rays.locale` and `rays.localization`, automatically localizing `ConfigurationProperties` validation errors without colliding with application-level i18n Beams.
 - **Declarative Message Loading**: Bind multilingual message catalogs directly from YAML configuration files using `ConfigurationProperties`.
 - **Request-Scoped Context**: Manage active locales per HTTP request or goroutine using `ThreadLocaleContextHolder` without threading context parameters manually through every function.
 - **Pluralization & Ranges**: Full support for CLDR cardinal plurals, ordinal plurals, and numeric ranges with localized number formatting and precision control.
-- **Predefined Catalogs**: Immediate access to over 200 standard locales and 22+ built-in validator translation sets via `pkg/i18n/locales`.
+- **Predefined Catalogs**: Immediate access to 760+ standard locales and 23 built-in validator translation sets via `pkg/i18n/locales`, including native-case lookup helpers (`FindLocale` and `FindValidationTranslation`).
 - **Localized Struct Validation**: Automatically validate structs and translate field-level validation errors into user-friendly localized messages with namespace and cross-field support.
 - **HTML Template Integration**: Seamlessly expose `translate`, `cardinal`, `ordinal`, and `ranges` functions to Go's standard `html/template` engine.
 
@@ -71,10 +72,10 @@ The Rays i18n subsystem is composed of five core components working together:
 Explore the sections below to learn how to configure and use Rays internationalization:
 
 - **[1. Message Catalogs & Pluralization](1-message-catalogs/)**: Learn how to define messages in YAML, understand the 4 message types (`translation`, `cardinal`, `ordinal`, `ranges`), use `PluralRules`, and translate strings programmatically.
-- **[2. Container Configuration](2-configuration/)**: Wire the i18n infrastructure into the Rays container as a `Configuration` Beam with `PostConstruct()`.
+- **[2. Container Configuration](2-configuration/)**: Configure Rays' built-in bootstrap localization (`rays.locale` and `rays.localization`) and wire application-level i18n infrastructure into the Rays container as a `Configuration` Beam.
 - **[3. Web & Template Integration](3-web-and-templates/)**: Set request-scoped locales in HTTP middleware and integrate localization helpers into standard Go `html/template` templates.
-- **[4. Localized Struct Validation](4-validation/)**: Validate struct inputs and translate error messages into user-friendly localized text with namespaces and cross-field rules.
-- **[5. Predefined Catalogs Reference](5-catalogs-reference/)**: Access pre-built singletons for 200+ locales and 22+ built-in validator translation sets from `pkg/i18n/locales`.
+- **[4. Localized Struct Validation](4-validation/)**: Validate structs (including `ConfigurationProperties`) and translate error messages into user-friendly localized text with namespaces and cross-field rules.
+- **[5. Predefined Catalogs Reference](5-catalogs-reference/)**: Access pre-built singletons and native-case lookup helpers for 760+ locales and 23 built-in validator translation sets from `pkg/i18n/locales`.
 
 ---
 
