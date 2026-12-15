@@ -194,16 +194,20 @@ func (this *BootLoader) Boot() Error {
 	var defaultLocale Locale
 	if cfg, err := this.GetSubConfig("rays"); err == nil {
 		localeProps := &raysLocaleProperties{}
-		if err := cfg.Unmarshal(localeProps); err != nil {
-			return err
+		if unmarshalErr := cfg.Unmarshal(localeProps); unmarshalErr != nil {
+			return unmarshalErr
 		}
 		defaultLocale = localeProps.locale
+	} else if err.Name() != "KeyNotFoundError" {
+		return err
 	}
 	if cfg, err := this.GetSubConfig("rays.localization"); err == nil {
 		this.localizationProperties = &LocalizationProperties{}
-		if err := cfg.Unmarshal(this.localizationProperties); err != nil {
-			return err
+		if unmarshalErr := cfg.Unmarshal(this.localizationProperties); unmarshalErr != nil {
+			return unmarshalErr
 		}
+	} else if err.Name() != "KeyNotFoundError" {
+		return err
 	}
 	locBundle, err := buildLocalization(defaultLocale, this.localizationProperties)
 	if err != nil {

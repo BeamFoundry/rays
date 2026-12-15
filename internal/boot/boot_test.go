@@ -742,7 +742,20 @@ var _ = Describe("BootLoader", func() {
 		})
 
 		It("returns errors for invalid rays.locale, invalid bundle entries, invalid message locales, and translation registration failures", func() {
+			// Invalid rays and rays.localization section types (non-map values)
+			Expect(bl.LoadConfig(map[string]any{"rays": "not-a-map"})).NotTo(HaveOccurred())
+			err := bl.Boot()
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal("InvalidTypeKeyError"))
+
+			bl.Reset()
+			Expect(bl.LoadConfigAt(map[string]any{"localization": "not-a-map"}, "rays")).NotTo(HaveOccurred())
+			err = bl.Boot()
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal("InvalidTypeKeyError"))
+
 			// Invalid rays.locale (string and non-string scalar)
+			bl.Reset()
 			Expect(bl.LoadConfigAt(map[string]any{"locale": "FR_FR"}, "rays")).NotTo(HaveOccurred())
 			Expect(bl.Boot()).To(HaveOccurred())
 
@@ -766,7 +779,7 @@ var _ = Describe("BootLoader", func() {
 					"translation": map[string]any{"k": "v"},
 				},
 			}, "rays.localization.messages")).NotTo(HaveOccurred())
-			err := bl.Boot()
+			err = bl.Boot()
 			Expect(err).To(HaveOccurred())
 			Expect(err.Name()).To(Equal("IllegalArgumentError"))
 

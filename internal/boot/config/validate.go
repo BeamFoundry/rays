@@ -95,7 +95,12 @@ func translateValidationErrors(v i18n.MessageSourceValidator, valErrs validator.
 			}
 		}
 		single := v.TranslateValidationErrors(validator.ValidationErrors{fe})
-		translations[key] = single[field]
+		msg := single[field]
+		if existing, exists := translations[key]; exists {
+			translations[key] = existing + "; " + msg
+		} else {
+			translations[key] = msg
+		}
 	}
 	return translations
 }

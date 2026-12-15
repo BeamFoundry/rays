@@ -3161,6 +3161,30 @@ var _ = Describe("config", func() {
 			Expect(err.Message()).To(Equal("port must be greater than 0; port must be greater than 0"))
 		})
 
+		It("accumulates colliding diagnostics that share the same field and namespace", func() {
+			type TaggedConfig struct {
+				tags map[string]string `validate:"dive,keys,min=2,endkeys,email"`
+			}
+
+			c := config.NewConfigFor(map[string]any{
+				"tags": map[string]any{"a": "not-an-email"},
+			})
+			Expect(c.InitConfig()).NotTo(HaveOccurred())
+
+			target := &TaggedConfig{}
+			err := c.Unmarshal(target)
+			Expect(err).To(HaveOccurred())
+			Expect(target.tags).To(HaveKeyWithValue("a", "not-an-email"))
+
+			valErr, ok := errors.AsType[*config.ValidationError](err)
+			Expect(ok).To(BeTrue())
+			Expect(valErr.Translations()).To(HaveLen(1))
+			Expect(valErr.Translations()["tags[a]"]).To(ContainSubstring("at least 2 characters"))
+			Expect(valErr.Translations()["tags[a]"]).To(ContainSubstring("valid email address"))
+			Expect(err.Message()).To(ContainSubstring("at least 2 characters"))
+			Expect(err.Message()).To(ContainSubstring("valid email address"))
+		})
+
 		It("preserves DefaultMessageSource tag and lowercase field-name resolution when private tag is absent", func() {
 			type UserPayload struct {
 				Email string `json:"email" validate:"required"`
