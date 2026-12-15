@@ -106,6 +106,7 @@ type Config struct {
 	validatorLock      sync.Mutex
 	initialized        int32
 	profilesFromConfig bool
+	wrappedSlice       bool
 }
 
 // NewConfig initializes and returns an empty Config container with a default logger and validator.
@@ -923,12 +924,19 @@ func (this *Config) getSubConfigBySegments(segments []string, fullKey string) (*
 	s := this.newChildConfig()
 	s.config = NewHashMapFor(this.deepCloneMap(c))
 	s.result = NewHashMapFor(this.deepCloneMap(c))
+	s.wrappedSlice = wrappedSlice
 	stripCount := len(segments)
 	if wrappedSlice {
 		stripCount--
 	}
 	this.copyOverridesForSegments(s, segments, sliceIndices, stripCount)
 	return s, nil
+}
+
+// IsWrappedSlice reports whether this Config was constructed by GetSubConfig wrapping
+// a terminal sequence value rather than a map section.
+func (this *Config) IsWrappedSlice() bool {
+	return this.wrappedSlice
 }
 
 // GetSubConfig extracts and returns an isolated sub-configuration rooted at the specified
@@ -939,6 +947,23 @@ func (this *Config) GetSubConfig(key string) (*Config, Error) {
 		return this.newChildConfig(), err
 	}
 	return this.getSubConfigBySegments(segments, key)
+}
+
+// GetMapSubConfig extracts and returns an isolated sub-configuration rooted at the specified
+// dot-separated key path, rejecting terminal sequence values with an InvalidTypeKeyError.
+func (this *Config) GetMapSubConfig(key string) (*Config, Error) {
+	segments, err := this.parsePath(key)
+	if err != nil {
+		return this.newChildConfig(), err
+	}
+	sub, err := this.getSubConfigBySegments(segments, key)
+	if err != nil {
+		return sub, err
+	}
+	if sub.wrappedSlice {
+		return this.newChildConfig(), NewInvalidTypeKeyError(segments[len(segments)-1], key)
+	}
+	return sub, nil
 }
 
 // InitConfig executes configuration initialization:

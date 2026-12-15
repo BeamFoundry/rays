@@ -1617,6 +1617,60 @@ var _ = Describe("config", func() {
 		Expect(nm.groups).To(HaveKey("valid"))
 		Expect(nm.groups).NotTo(HaveKey("invalid"))
 		Expect(nm.groups["valid"]["k"]).To(Equal("v"))
+
+		// Sequence-valued entries on struct, struct-pointer, and map fields return InvalidTypeKeyError;
+		// explicit null entries leave them unset.
+		type NestedMapAndPtr struct {
+			book *Book
+			tags map[string]string
+		}
+		cSeqPtr := config.NewConfigFor(map[string]any{
+			"book": []any{"not", "a", "map"},
+		})
+		Expect(cSeqPtr.InitConfig()).NotTo(HaveOccurred())
+		seqTarget := &NestedMapAndPtr{}
+		seqErr := cSeqPtr.Unmarshal(seqTarget)
+		Expect(seqErr).To(HaveOccurred())
+		Expect(seqErr.Name()).To(Equal("InvalidTypeKeyError"))
+		Expect(seqTarget.book).To(BeNil())
+
+		cSeqMap := config.NewConfigFor(map[string]any{
+			"tags": []any{"not", "a", "map"},
+		})
+		Expect(cSeqMap.InitConfig()).NotTo(HaveOccurred())
+		mapTarget := &NestedMapAndPtr{}
+		mapErr := cSeqMap.Unmarshal(mapTarget)
+		Expect(mapErr).To(HaveOccurred())
+		Expect(mapErr.Name()).To(Equal("InvalidTypeKeyError"))
+		Expect(mapTarget.tags).To(BeNil())
+
+		cSeqStruct := config.NewConfigFor(map[string]any{
+			"book": []any{"not", "a", "map"},
+		})
+		Expect(cSeqStruct.InitConfig()).NotTo(HaveOccurred())
+		structTarget := &OptionalNested{book: Book{pages: 1}}
+		structErr := cSeqStruct.Unmarshal(structTarget)
+		Expect(structErr).To(HaveOccurred())
+		Expect(structErr.Name()).To(Equal("InvalidTypeKeyError"))
+		Expect(structTarget.book.pages).To(Equal(1))
+
+		cNullSections := config.NewConfigFor(map[string]any{
+			"book": nil,
+			"tags": nil,
+		})
+		Expect(cNullSections.InitConfig()).NotTo(HaveOccurred())
+		nullMapTarget := &NestedMapAndPtr{}
+		Expect(cNullSections.Unmarshal(nullMapTarget)).NotTo(HaveOccurred())
+		Expect(nullMapTarget.book).To(BeNil())
+		Expect(nullMapTarget.tags).To(BeNil())
+
+		nullStructTarget := &OptionalNested{book: Book{pages: 1}}
+		Expect(cNullSections.Unmarshal(nullStructTarget)).NotTo(HaveOccurred())
+		Expect(nullStructTarget.book.pages).To(Equal(1))
+
+		validMapCfg, err := cMap.GetMapSubConfig("groups")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(validMapCfg.IsWrappedSlice()).To(BeFalse())
 	})
 
 	It("returns lookup errors for empty paths and out-of-bounds slice indices", func() {
@@ -2664,9 +2718,22 @@ var _ = Describe("config", func() {
 
 		sub, err := c.GetSubConfig("items")
 		Expect(err).NotTo(HaveOccurred())
+		Expect(sub.IsWrappedSlice()).To(BeTrue())
 		val, err := sub.GetConfigValue("items.0")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(val).To(Equal("overridden"))
+
+		_, mapErr := c.GetMapSubConfig("items")
+		Expect(mapErr).To(HaveOccurred())
+		Expect(mapErr.Name()).To(Equal("InvalidTypeKeyError"))
+
+		_, invalidPathErr := c.GetMapSubConfig("a..b")
+		Expect(invalidPathErr).To(HaveOccurred())
+		Expect(invalidPathErr.Name()).To(Equal("InvalidPathError"))
+
+		_, missingErr := c.GetMapSubConfig("missing")
+		Expect(missingErr).To(HaveOccurred())
+		Expect(missingErr.Name()).To(Equal("KeyNotFoundError"))
 
 		target := &ItemsTarget{}
 		Expect(sub.Unmarshal(target)).NotTo(HaveOccurred())

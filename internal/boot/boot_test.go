@@ -742,14 +742,38 @@ var _ = Describe("BootLoader", func() {
 		})
 
 		It("returns errors for invalid rays.locale, invalid bundle entries, invalid message locales, and translation registration failures", func() {
-			// Invalid rays and rays.localization section types (non-map values)
+			// Invalid rays, rays.logging, rays.localization, and rays.scheduler section types (scalars and sequences)
 			Expect(bl.LoadConfig(map[string]any{"rays": "not-a-map"})).NotTo(HaveOccurred())
 			err := bl.Boot()
 			Expect(err).To(HaveOccurred())
 			Expect(err.Name()).To(Equal("InvalidTypeKeyError"))
 
 			bl.Reset()
+			Expect(bl.LoadConfig(map[string]any{"rays": []any{"en", "fr"}})).NotTo(HaveOccurred())
+			err = bl.Boot()
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal("InvalidTypeKeyError"))
+
+			bl.Reset()
+			Expect(bl.LoadConfigAt(map[string]any{"logging": []any{"DEBUG"}}, "rays")).NotTo(HaveOccurred())
+			err = bl.Boot()
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal("InvalidTypeKeyError"))
+
+			bl.Reset()
 			Expect(bl.LoadConfigAt(map[string]any{"localization": "not-a-map"}, "rays")).NotTo(HaveOccurred())
+			err = bl.Boot()
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal("InvalidTypeKeyError"))
+
+			bl.Reset()
+			Expect(bl.LoadConfigAt(map[string]any{"localization": []any{"en", "fr"}}, "rays")).NotTo(HaveOccurred())
+			err = bl.Boot()
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal("InvalidTypeKeyError"))
+
+			bl.Reset()
+			Expect(bl.LoadConfigAt(map[string]any{"scheduler": []any{1, 2}}, "rays")).NotTo(HaveOccurred())
 			err = bl.Boot()
 			Expect(err).To(HaveOccurred())
 			Expect(err.Name()).To(Equal("InvalidTypeKeyError"))

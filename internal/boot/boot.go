@@ -21,6 +21,8 @@ import (
 	. "github.com/BeamFoundry/rays/pkg/lang"
 )
 
+const keyNotFoundErrorName = "KeyNotFoundError"
+
 // BootLoader coordinates application initialization by orchestrating configuration
 // loading, logging setup, localization setup, scheduler initialization, and dependency
 // service registration across bootstrap phases.
@@ -168,46 +170,54 @@ func (this *BootLoader) Boot() Error {
 		return err
 	}
 
-	// 2. Initializing logging properties from parsed config
-	if cfg, err := this.GetSubConfig("rays.logging"); err == nil {
-		this.loggingProperties = &LoggingProperties{}
-		if err := cfg.Unmarshal(this.loggingProperties); err != nil {
+	// 2. Resolving root "rays" section and initializing logging properties
+	var raysCfg *config.Config
+	if cfg, err := this.GetMapSubConfig("rays"); err == nil {
+		raysCfg = cfg
+	} else if err.Name() != keyNotFoundErrorName {
+		return err
+	}
+	if raysCfg != nil {
+		if cfg, err := raysCfg.GetMapSubConfig("logging"); err == nil {
+			this.loggingProperties = &LoggingProperties{}
+			if unmarshalErr := cfg.Unmarshal(this.loggingProperties); unmarshalErr != nil {
+				return unmarshalErr
+			}
+			level := this.loggingProperties.LogLevel()
+			this.logger.SetLogLevel(level.Level())
+			if this.loggingProperties.AddSource() {
+				this.logger.AddSource()
+			}
+			if this.handler != nil {
+				this.logger.SetHandler(this.handler)
+			} else if handler := this.loggingProperties.LogHandler(); handler.Handler(this.loggingProperties.Format()) != nil {
+				this.logger.SetHandler(handler.Handler(this.loggingProperties.Format()))
+			}
+			this.loggingProperties.LogColor().Apply(this.logger)
+			this.loggers = slices.Sorted(maps.Keys(this.loggingProperties.MapLevels()))
+			slices.Reverse(this.loggers)
+		} else if err.Name() != keyNotFoundErrorName {
 			return err
 		}
-		level := this.loggingProperties.LogLevel()
-		this.logger.SetLogLevel(level.Level())
-		if this.loggingProperties.AddSource() {
-			this.logger.AddSource()
-		}
-		if this.handler != nil {
-			this.logger.SetHandler(this.handler)
-		} else if handler := this.loggingProperties.LogHandler(); handler.Handler(this.loggingProperties.Format()) != nil {
-			this.logger.SetHandler(handler.Handler(this.loggingProperties.Format()))
-		}
-		this.loggingProperties.LogColor().Apply(this.logger)
-		this.loggers = slices.Sorted(maps.Keys(this.loggingProperties.MapLevels()))
-		slices.Reverse(this.loggers)
 	}
 	this.logger.SetDefault()
 
 	// 3. Initializing localization properties ("rays.locale" and "rays.localization")
 	var defaultLocale Locale
-	if cfg, err := this.GetSubConfig("rays"); err == nil {
+	if raysCfg != nil {
 		localeProps := &raysLocaleProperties{}
-		if unmarshalErr := cfg.Unmarshal(localeProps); unmarshalErr != nil {
+		if unmarshalErr := raysCfg.Unmarshal(localeProps); unmarshalErr != nil {
 			return unmarshalErr
 		}
 		defaultLocale = localeProps.locale
-	} else if err.Name() != "KeyNotFoundError" {
-		return err
-	}
-	if cfg, err := this.GetSubConfig("rays.localization"); err == nil {
-		this.localizationProperties = &LocalizationProperties{}
-		if unmarshalErr := cfg.Unmarshal(this.localizationProperties); unmarshalErr != nil {
-			return unmarshalErr
+		if cfg, err := raysCfg.GetMapSubConfig("localization"); err == nil {
+			this.localizationProperties = &LocalizationProperties{}
+			if unmarshalErr := cfg.Unmarshal(this.localizationProperties); unmarshalErr != nil {
+				return unmarshalErr
+			}
+		} else if err.Name() != keyNotFoundErrorName {
+			return err
 		}
-	} else if err.Name() != "KeyNotFoundError" {
-		return err
 	}
 	locBundle, err := buildLocalization(defaultLocale, this.localizationProperties)
 	if err != nil {
@@ -220,14 +230,16 @@ func (this *BootLoader) Boot() Error {
 	this.SetValidator(this.messageValidator)
 
 	// 4. Initializing scheduler properties from parsed config
-	if cfg, err := this.GetSubConfig("rays.scheduler"); err == nil {
+	if cfg, err := this.GetMapSubConfig("rays.scheduler"); err == nil {
 		this.schedulerProperties = &SchedulerProperties{}
-		if err := cfg.Unmarshal(this.schedulerProperties); err != nil {
-			return err
+		if unmarshalErr := cfg.Unmarshal(this.schedulerProperties); unmarshalErr != nil {
+			return unmarshalErr
 		}
 		this.scheduler.Stop()
 		this.scheduler = scheduler.NewScheduler(this.schedulerProperties.Pool())
 		this.scheduler.SetLogger(this.logger)
+	} else if err.Name() != keyNotFoundErrorName {
+		return err
 	}
 
 	// 5. Register configured logger, scheduler, and localizer into services
