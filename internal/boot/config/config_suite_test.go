@@ -1617,6 +1617,33 @@ var _ = Describe("config", func() {
 		Expect(nm.groups).To(HaveKey("valid"))
 		Expect(nm.groups).NotTo(HaveKey("invalid"))
 		Expect(nm.groups["valid"]["k"]).To(Equal("v"))
+
+		// Sequence-valued entries on map and struct-pointer fields are rejected / not treated as maps
+		type NestedMapAndPtr struct {
+			book *Book
+			tags map[string]string
+		}
+		cSeqPtr := config.NewConfigFor(map[string]any{
+			"book": []any{"not", "a", "map"},
+		})
+		Expect(cSeqPtr.InitConfig()).NotTo(HaveOccurred())
+		seqTarget := &NestedMapAndPtr{}
+		seqErr := cSeqPtr.Unmarshal(seqTarget)
+		Expect(seqErr).To(HaveOccurred())
+		Expect(seqErr.Name()).To(Equal("InvalidTypeKeyError"))
+		Expect(seqTarget.book).To(BeNil())
+
+		cSeqMap := config.NewConfigFor(map[string]any{
+			"tags": []any{"not", "a", "map"},
+		})
+		Expect(cSeqMap.InitConfig()).NotTo(HaveOccurred())
+		mapTarget := &NestedMapAndPtr{}
+		Expect(cSeqMap.Unmarshal(mapTarget)).NotTo(HaveOccurred())
+		Expect(mapTarget.tags).To(BeNil())
+
+		validMapCfg, err := cMap.GetMapSubConfig("groups")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(validMapCfg.IsWrappedSlice()).To(BeFalse())
 	})
 
 	It("returns lookup errors for empty paths and out-of-bounds slice indices", func() {
@@ -2664,9 +2691,22 @@ var _ = Describe("config", func() {
 
 		sub, err := c.GetSubConfig("items")
 		Expect(err).NotTo(HaveOccurred())
+		Expect(sub.IsWrappedSlice()).To(BeTrue())
 		val, err := sub.GetConfigValue("items.0")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(val).To(Equal("overridden"))
+
+		_, mapErr := c.GetMapSubConfig("items")
+		Expect(mapErr).To(HaveOccurred())
+		Expect(mapErr.Name()).To(Equal("InvalidTypeKeyError"))
+
+		_, invalidPathErr := c.GetMapSubConfig("a..b")
+		Expect(invalidPathErr).To(HaveOccurred())
+		Expect(invalidPathErr.Name()).To(Equal("InvalidPathError"))
+
+		_, missingErr := c.GetMapSubConfig("missing")
+		Expect(missingErr).To(HaveOccurred())
+		Expect(missingErr.Name()).To(Equal("KeyNotFoundError"))
 
 		target := &ItemsTarget{}
 		Expect(sub.Unmarshal(target)).NotTo(HaveOccurred())
