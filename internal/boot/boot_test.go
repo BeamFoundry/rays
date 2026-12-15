@@ -518,4 +518,33 @@ var _ = Describe("BootLoader", func() {
 		Expect(bl.ActiveProfiles()).To(Equal([]string{"prod"}))
 		Expect(bl.SchedulerProperties().Pool()).To(Equal(6))
 	})
+
+	It("activates profiles via AddOverride during Boot even when base config has no rays.profiles.active key", func() {
+		fsys := fstest.MapFS{
+			"application.yaml": &fstest.MapFile{
+				Data: []byte("rays:\n  scheduler:\n    pool: 8\n"),
+			},
+			"application-prod.yaml": &fstest.MapFile{
+				Data: []byte("rays:\n  scheduler:\n    pool: 6\n"),
+			},
+		}
+		Expect(bl.AddConfigFS(fsys)).NotTo(HaveOccurred())
+		Expect(bl.AddOverride("rays.profiles.active", "prod")).NotTo(HaveOccurred())
+		Expect(bl.Boot()).NotTo(HaveOccurred())
+		Expect(bl.ActiveProfiles()).To(Equal([]string{"prod"}))
+		Expect(bl.SchedulerProperties().Pool()).To(Equal(6))
+		Expect(bl.Scheduler().PoolSize()).To(Equal(6))
+	})
+
+	It("preserves caller LoadDefaultConfigAt precedence over embedded YAML defaults across Boot and Reset", func() {
+		Expect(bl.LoadDefaultConfigAt(map[string]any{"pool": 4}, "rays.scheduler")).NotTo(HaveOccurred())
+		Expect(bl.Boot()).NotTo(HaveOccurred())
+		Expect(bl.SchedulerProperties().Pool()).To(Equal(4))
+		Expect(bl.Scheduler().PoolSize()).To(Equal(4))
+
+		bl.Reset()
+		Expect(bl.Boot()).NotTo(HaveOccurred())
+		Expect(bl.SchedulerProperties().Pool()).To(Equal(4))
+		Expect(bl.Scheduler().PoolSize()).To(Equal(4))
+	})
 })
