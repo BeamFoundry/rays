@@ -1,0 +1,7 @@
+rays:
+  logging:
+    handler: DEFAULT
+    level: INFO
+    source: true
+    format: "%time(%v) %clr(%level(%-5v)) %source(%clr(%v){magenta} )%msg(%v)%clr(%attr( %k=%v)){faint}%clr(%grp( %g.%attr(%k=%v%nl( )))){faint}"
+    color: AUTO

@@ -2734,4 +2734,312 @@ var _ = Describe("config", func() {
 		Expect(config.Validate(zero, &Book{pages: 0})).To(HaveOccurred())
 		Expect(config.Validate(zero, &Book{pages: 10})).NotTo(HaveOccurred())
 	})
+
+	Describe("rays.profiles.active and defaultConfigFS profile handling", func() {
+		It("skips profile-suffixed files when loading from defaultConfigFS", func() {
+			fsys := fstest.MapFS{
+				"app.yaml": &fstest.MapFile{
+					Data: []byte("app:\n  base: loaded\n"),
+				},
+				"app-dev.yaml": &fstest.MapFile{
+					Data: []byte("app:\n  base: overridden-by-default-profile\n  onlyDev: should-not-load\n"),
+				},
+			}
+			c := config.NewConfig()
+			Expect(c.AddDefaultConfigFS(fsys)).NotTo(HaveOccurred())
+			Expect(c.SetActiveProfiles([]string{"dev"})).NotTo(HaveOccurred())
+			Expect(c.InitConfig()).NotTo(HaveOccurred())
+
+			baseVal, err := c.GetConfigValue("app.base")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(baseVal).To(Equal("loaded"))
+
+			_, err = c.GetConfigValue("app.onlyDev")
+			Expect(err).To(HaveOccurred())
+		})
+
+		It("lets programmatic LoadDefaultConfig override AddDefaultConfigFS without clobbering across InitConfig", func() {
+			fsys := fstest.MapFS{
+				"logging.yaml": &fstest.MapFile{
+					Data: []byte("rays:\n  logging:\n    level: INFO\n    handler: DEFAULT\n"),
+				},
+			}
+			c := config.NewConfig()
+			Expect(c.AddDefaultConfigFS(fsys)).NotTo(HaveOccurred())
+			Expect(c.LoadDefaultConfigAt(map[string]any{"level": "DEBUG"}, "rays.logging")).NotTo(HaveOccurred())
+			Expect(c.InitConfig()).NotTo(HaveOccurred())
+
+			level, err := c.GetConfigValue("rays.logging.level")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(level).To(Equal("DEBUG"))
+			handler, err := c.GetConfigValue("rays.logging.handler")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(handler).To(Equal("DEFAULT"))
+
+			c.Clear()
+			Expect(c.InitConfig()).NotTo(HaveOccurred())
+			level, err = c.GetConfigValue("rays.logging.level")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(level).To(Equal("DEBUG"))
+		})
+
+		It("activates comma-separated profiles from rays.profiles.active in base configFS with trimming and deduplication", func() {
+			fsys := fstest.MapFS{
+				"application.yaml": &fstest.MapFile{
+					Data: []byte("rays:\n  profiles:\n    active: \" dev , , local , dev \"\napp:\n  source: base\n  order: base\n"),
+				},
+				"application-dev.yaml": &fstest.MapFile{
+					Data: []byte("app:\n  source: dev\n  order: dev\n  devOnly: yes\n"),
+				},
+				"application-local.yaml": &fstest.MapFile{
+					Data: []byte("app:\n  order: local\n  localOnly: yes\n"),
+				},
+			}
+			c := config.NewConfig()
+			Expect(c.AddConfigFS(fsys)).NotTo(HaveOccurred())
+			Expect(c.InitConfig()).NotTo(HaveOccurred())
+
+			Expect(c.ActiveProfiles()).To(Equal([]string{"dev", "local"}))
+
+			sourceVal, err := c.GetConfigValue("app.source")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(sourceVal).To(Equal("dev"))
+
+			orderVal, err := c.GetConfigValue("app.order")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(orderVal).To(Equal("local"))
+
+			devOnly, err := c.GetConfigValue("app.devOnly")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(devOnly).To(Equal("yes"))
+
+			localOnly, err := c.GetConfigValue("app.localOnly")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(localOnly).To(Equal("yes"))
+		})
+
+		It("falls back to rays.profiles.active when SetActiveProfiles is given an empty slice, and prioritizes non-empty SetActiveProfiles", func() {
+			fsys := fstest.MapFS{
+				"application.yaml": &fstest.MapFile{
+					Data: []byte("rays:\n  profiles:\n    active: dev\napp:\n  env: base\n"),
+				},
+				"application-dev.yaml": &fstest.MapFile{
+					Data: []byte("app:\n  env: dev\n"),
+				},
+				"application-prod.yaml": &fstest.MapFile{
+					Data: []byte("app:\n  env: prod\n"),
+				},
+			}
+
+			// Empty SetActiveProfiles allows rays.profiles.active fallback
+			c := config.NewConfig()
+			Expect(c.AddConfigFS(fsys)).NotTo(HaveOccurred())
+			Expect(c.SetActiveProfiles([]string{})).NotTo(HaveOccurred())
+			Expect(c.InitConfig()).NotTo(HaveOccurred())
+			Expect(c.ActiveProfiles()).To(Equal([]string{"dev"}))
+			envVal, err := c.GetConfigValue("app.env")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(envVal).To(Equal("dev"))
+
+			// Non-empty SetActiveProfiles takes precedence over rays.profiles.active and overrides
+			c2 := config.NewConfig()
+			Expect(c2.AddConfigFS(fsys)).NotTo(HaveOccurred())
+			Expect(c2.AddOverride("rays.profiles.active", "dev")).NotTo(HaveOccurred())
+			Expect(c2.SetActiveProfiles([]string{"prod"})).NotTo(HaveOccurred())
+			Expect(c2.InitConfig()).NotTo(HaveOccurred())
+			Expect(c2.ActiveProfiles()).To(Equal([]string{"prod"}))
+			envVal, err = c2.GetConfigValue("app.env")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(envVal).To(Equal("prod"))
+		})
+
+		It("supports AddOverride for rays.profiles.active with or without a base YAML entry, including clearing via empty string", func() {
+			fsysWithoutKey := fstest.MapFS{
+				"application.yaml": &fstest.MapFile{
+					Data: []byte("app:\n  env: base\n"),
+				},
+				"application-staging.yaml": &fstest.MapFile{
+					Data: []byte("app:\n  env: staging\n"),
+				},
+			}
+			c := config.NewConfig()
+			Expect(c.AddConfigFS(fsysWithoutKey)).NotTo(HaveOccurred())
+			Expect(c.AddOverride("rays.profiles.active", "staging")).NotTo(HaveOccurred())
+			Expect(c.InitConfig()).NotTo(HaveOccurred())
+			Expect(c.ActiveProfiles()).To(Equal([]string{"staging"}))
+			envVal, err := c.GetConfigValue("app.env")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(envVal).To(Equal("staging"))
+
+			// Override to empty string disables base rays.profiles.active
+			cClear := config.NewConfig()
+			Expect(cClear.LoadConfigAt(map[string]any{"active": "staging"}, "rays.profiles")).NotTo(HaveOccurred())
+			Expect(cClear.LoadConfig(map[string]any{"app": map[string]any{"env": "base"}})).NotTo(HaveOccurred())
+			Expect(cClear.LoadConfigForProfile(map[string]any{"app": map[string]any{"env": "staging"}}, "staging")).NotTo(HaveOccurred())
+			Expect(cClear.AddOverride("rays.profiles.active", "")).NotTo(HaveOccurred())
+			Expect(cClear.InitConfig()).NotTo(HaveOccurred())
+			Expect(cClear.ActiveProfiles()).To(BeEmpty())
+			envVal, err = cClear.GetConfigValue("app.env")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(envVal).To(Equal("base"))
+		})
+
+		It("strips rays.profiles.active in loadDefaultConfig and loadConfigForProfile without mutating caller maps", func() {
+			defaultMap := map[string]any{
+				"rays": map[string]any{
+					"profiles": map[string]any{
+						"active": "fromDefault",
+					},
+				},
+			}
+			defaultWithSiblings := map[string]any{
+				"rays": map[string]any{
+					"logging": map[string]any{"level": "INFO"},
+					"profiles": map[string]any{
+						"active": "fromDefaultSibling",
+						"extra":  "kept",
+					},
+				},
+			}
+			nonMapRays := map[string]any{"rays": "scalar"}
+			nonMapProfiles := map[string]any{"rays": map[string]any{"profiles": "scalar"}}
+			noActiveKey := map[string]any{"rays": map[string]any{"profiles": map[string]any{"other": "val"}}}
+
+			c := config.NewConfig()
+			Expect(c.LoadDefaultConfig(defaultMap)).NotTo(HaveOccurred())
+			Expect(c.LoadDefaultConfig(defaultWithSiblings)).NotTo(HaveOccurred())
+			Expect(c.LoadDefaultConfigAt(map[string]any{"active": "fromDefaultAt"}, "rays.profiles")).NotTo(HaveOccurred())
+			Expect(c.LoadDefaultConfig(noActiveKey)).NotTo(HaveOccurred())
+			Expect(c.InitConfig()).NotTo(HaveOccurred())
+
+			cNonMap := config.NewConfig()
+			Expect(cNonMap.LoadDefaultConfig(nonMapRays)).NotTo(HaveOccurred())
+			Expect(cNonMap.LoadDefaultConfig(nonMapProfiles)).NotTo(HaveOccurred())
+			Expect(cNonMap.InitConfig()).NotTo(HaveOccurred())
+			profilesScalar, err := cNonMap.GetConfigValue("rays.profiles")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(profilesScalar).To(Equal("scalar"))
+
+			// Caller maps must remain unmutated
+			Expect(defaultMap["rays"].(map[string]any)["profiles"].(map[string]any)["active"]).To(Equal("fromDefault"))
+			Expect(defaultWithSiblings["rays"].(map[string]any)["profiles"].(map[string]any)["active"]).To(Equal("fromDefaultSibling"))
+
+			// No profile activated and rays.profiles.active is absent
+			Expect(c.ActiveProfiles()).To(BeEmpty())
+			_, err = c.GetConfigValue("rays.profiles.active")
+			Expect(err).To(HaveOccurred())
+			otherVal, err := c.GetConfigValue("rays.profiles.other")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(otherVal).To(Equal("val"))
+			extraVal, err := c.GetConfigValue("rays.profiles.extra")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(extraVal).To(Equal("kept"))
+
+			// Profile config must also strip rays.profiles.active and cannot overwrite base value
+			profileMap := map[string]any{
+				"rays": map[string]any{
+					"profiles": map[string]any{
+						"active": "prod",
+					},
+				},
+				"app": map[string]any{
+					"env": "dev",
+				},
+			}
+			c2 := config.NewConfig()
+			Expect(c2.LoadConfig(map[string]any{
+				"rays": map[string]any{
+					"profiles": map[string]any{
+						"active": "dev",
+					},
+				},
+			})).NotTo(HaveOccurred())
+			Expect(c2.LoadConfigForProfile(profileMap, "dev")).NotTo(HaveOccurred())
+			Expect(c2.LoadConfigForProfileAt(map[string]any{"active": "prod"}, "dev", "rays.profiles")).NotTo(HaveOccurred())
+			Expect(c2.InitConfig()).NotTo(HaveOccurred())
+
+			Expect(profileMap["rays"].(map[string]any)["profiles"].(map[string]any)["active"]).To(Equal("prod"))
+			Expect(c2.ActiveProfiles()).To(Equal([]string{"dev"}))
+			activeVal, err := c2.GetConfigValue("rays.profiles.active")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(activeVal).To(Equal("dev"))
+			envVal, err := c2.GetConfigValue("app.env")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(envVal).To(Equal("dev"))
+
+			// Profile-only rays.profiles.active without base entry leaves rays.profiles absent
+			c3 := config.NewConfig()
+			Expect(c3.LoadConfigForProfile(map[string]any{
+				"rays": map[string]any{
+					"profiles": map[string]any{
+						"active": "prod",
+					},
+				},
+			}, "dev")).NotTo(HaveOccurred())
+			Expect(c3.SetActiveProfiles([]string{"dev"})).NotTo(HaveOccurred())
+			Expect(c3.InitConfig()).NotTo(HaveOccurred())
+			_, err = c3.GetSubConfig("rays")
+			Expect(err).To(HaveOccurred())
+		})
+
+		It("handles nil or non-string rays.profiles.active values cleanly", func() {
+			cNil := config.NewConfigFor(map[string]any{
+				"rays": map[string]any{
+					"profiles": map[string]any{
+						"active": nil,
+					},
+				},
+			})
+			Expect(cNil.InitConfig()).NotTo(HaveOccurred())
+			Expect(cNil.ActiveProfiles()).To(BeEmpty())
+
+			cSlice := config.NewConfigFor(map[string]any{
+				"rays": map[string]any{
+					"profiles": map[string]any{
+						"active": []any{"dev"},
+					},
+				},
+			})
+			Expect(cSlice.InitConfig()).NotTo(HaveOccurred())
+			Expect(cSlice.ActiveProfiles()).To(BeEmpty())
+		})
+
+		It("re-evaluates config-derived profiles across Clear and clears profileConfig on Reset", func() {
+			c := config.NewConfig()
+			Expect(c.LoadConfig(map[string]any{
+				"rays": map[string]any{
+					"profiles": map[string]any{
+						"active": "dev",
+					},
+				},
+				"app": map[string]any{"env": "base"},
+			})).NotTo(HaveOccurred())
+			Expect(c.LoadConfigForProfile(map[string]any{"app": map[string]any{"env": "dev"}}, "dev")).NotTo(HaveOccurred())
+			Expect(c.LoadConfigForProfile(map[string]any{"app": map[string]any{"env": "prod"}}, "prod")).NotTo(HaveOccurred())
+
+			Expect(c.InitConfig()).NotTo(HaveOccurred())
+			Expect(c.ActiveProfiles()).To(Equal([]string{"dev"}))
+			envVal, err := c.GetConfigValue("app.env")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(envVal).To(Equal("dev"))
+
+			// Clear resets config-derived profiles so new overrides/base values take effect on re-init
+			c.Clear()
+			Expect(c.AddOverride("rays.profiles.active", "prod")).NotTo(HaveOccurred())
+			Expect(c.InitConfig()).NotTo(HaveOccurred())
+			Expect(c.ActiveProfiles()).To(Equal([]string{"prod"}))
+			envVal, err = c.GetConfigValue("app.env")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(envVal).To(Equal("prod"))
+
+			// Reset clears profileConfig as well
+			c.Reset()
+			Expect(c.SetActiveProfiles([]string{"prod"})).NotTo(HaveOccurred())
+			Expect(c.LoadConfig(map[string]any{"app": map[string]any{"env": "base"}})).NotTo(HaveOccurred())
+			Expect(c.InitConfig()).NotTo(HaveOccurred())
+			envVal, err = c.GetConfigValue("app.env")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(envVal).To(Equal("base"))
+		})
+	})
 })
