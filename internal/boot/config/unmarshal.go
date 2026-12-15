@@ -90,10 +90,14 @@ func (this *Config) isStringBackedByteSlice(field *reflect.StructField) bool {
 
 // unmarshalStructField unmarshals a nested configuration subtree into a struct field.
 func (this *Config) unmarshalStructField(name string, target reflect.Value) Error {
-	if s, err := this.GetMapSubConfig("[" + name + "]"); err == nil {
-		return s.unmarshal(target.Addr().Interface())
+	if _, ok := this.getActiveConfig().Get(name).Get(); !ok {
+		return nil
 	}
-	return nil
+	s, err := this.GetMapSubConfig("[" + name + "]")
+	if err != nil {
+		return err
+	}
+	return s.unmarshal(target.Addr().Interface())
 }
 
 // unmarshalStructPointerField allocates and unmarshals a nested configuration subtree into a pointer-to-struct field.
@@ -218,13 +222,18 @@ func (this *Config) unmarshalSliceMapElement(sliceOverrides *sliceOverrideIndex,
 
 // unmarshalMapField extracts the sub-configuration for a map field and populates the target map.
 func (this *Config) unmarshalMapField(field *reflect.StructField, target reflect.Value) Error {
-	if s, err := this.GetMapSubConfig("[" + field.Name + "]"); err == nil {
-		m, err := s.unmarshalMap(field.Type)
-		if err != nil {
-			return err
-		}
-		target.Set(m)
+	if _, ok := this.getActiveConfig().Get(field.Name).Get(); !ok {
+		return nil
 	}
+	s, err := this.GetMapSubConfig("[" + field.Name + "]")
+	if err != nil {
+		return err
+	}
+	m, err := s.unmarshalMap(field.Type)
+	if err != nil {
+		return err
+	}
+	target.Set(m)
 	return nil
 }
 

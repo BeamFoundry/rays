@@ -1618,7 +1618,8 @@ var _ = Describe("config", func() {
 		Expect(nm.groups).NotTo(HaveKey("invalid"))
 		Expect(nm.groups["valid"]["k"]).To(Equal("v"))
 
-		// Sequence-valued entries on map and struct-pointer fields are rejected / not treated as maps
+		// Sequence-valued entries on struct, struct-pointer, and map fields return InvalidTypeKeyError;
+		// explicit null entries leave them unset.
 		type NestedMapAndPtr struct {
 			book *Book
 			tags map[string]string
@@ -1638,8 +1639,34 @@ var _ = Describe("config", func() {
 		})
 		Expect(cSeqMap.InitConfig()).NotTo(HaveOccurred())
 		mapTarget := &NestedMapAndPtr{}
-		Expect(cSeqMap.Unmarshal(mapTarget)).NotTo(HaveOccurred())
+		mapErr := cSeqMap.Unmarshal(mapTarget)
+		Expect(mapErr).To(HaveOccurred())
+		Expect(mapErr.Name()).To(Equal("InvalidTypeKeyError"))
 		Expect(mapTarget.tags).To(BeNil())
+
+		cSeqStruct := config.NewConfigFor(map[string]any{
+			"book": []any{"not", "a", "map"},
+		})
+		Expect(cSeqStruct.InitConfig()).NotTo(HaveOccurred())
+		structTarget := &OptionalNested{book: Book{pages: 1}}
+		structErr := cSeqStruct.Unmarshal(structTarget)
+		Expect(structErr).To(HaveOccurred())
+		Expect(structErr.Name()).To(Equal("InvalidTypeKeyError"))
+		Expect(structTarget.book.pages).To(Equal(1))
+
+		cNullSections := config.NewConfigFor(map[string]any{
+			"book": nil,
+			"tags": nil,
+		})
+		Expect(cNullSections.InitConfig()).NotTo(HaveOccurred())
+		nullMapTarget := &NestedMapAndPtr{}
+		Expect(cNullSections.Unmarshal(nullMapTarget)).NotTo(HaveOccurred())
+		Expect(nullMapTarget.book).To(BeNil())
+		Expect(nullMapTarget.tags).To(BeNil())
+
+		nullStructTarget := &OptionalNested{book: Book{pages: 1}}
+		Expect(cNullSections.Unmarshal(nullStructTarget)).NotTo(HaveOccurred())
+		Expect(nullStructTarget.book.pages).To(Equal(1))
 
 		validMapCfg, err := cMap.GetMapSubConfig("groups")
 		Expect(err).NotTo(HaveOccurred())
