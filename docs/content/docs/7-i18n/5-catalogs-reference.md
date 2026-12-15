@@ -11,7 +11,7 @@ The `github.com/BeamFoundry/rays/pkg/i18n/locales` package eliminates boilerplat
 
 ## Predefined Locales
 
-The `Locales` struct contains pre-instantiated [Go-Playground Locales](https://github.com/go-playground/locales) singletons for over 200 standard language and territory combinations.
+The `Locales` struct contains pre-instantiated [Go-Playground Locales](https://github.com/go-playground/locales) singletons for 764 standard language and territory combinations. Because Go requires exported struct fields to begin with an uppercase letter, the struct constants use uppercase names (`Locales.FR_FR`), while `FindLocale` looks up locales using their native case (`"fr_FR"`).
 
 ### Common Locales
 
@@ -69,10 +69,15 @@ locales.Locales.TR      // Turkish
 
 ### Usage with Message Bundles
 
-Pass any `Locales` singleton to `messageSource.NewMessageBundle()` or `messageSource.FindMessageBundle()`:
+Pass any `Locales` singleton to `messageSource.NewMessageBundle()` or `messageSource.FindMessageBundle()`, or resolve one dynamically by its native identifier with `locales.FindLocale()`:
 
 ```go
 bundle := messageSource.NewMessageBundle(locales.Locales.DE)
+
+if loc, ok := locales.FindLocale("fr_FR"); ok {
+    frBundle := messageSource.NewMessageBundle(loc)
+    _ = frBundle
+}
 ```
 
 ---
@@ -97,29 +102,32 @@ if err := bundleFR.LoadValidationTranslation(locales.ValidationTranslations.FR);
 }
 ```
 
-### Supported Languages (22 Translations)
+### Supported Languages (23 Translations)
 
-| Code | Language | Registration Constant |
+Use either the Go struct constants on `locales.ValidationTranslations` or look them up by their native code via `locales.FindValidationTranslation(code)`:
+
+| Native Code | Language | Registration Constant |
 | :--- | :--- | :--- |
-| `AR` | Arabic | `locales.ValidationTranslations.AR` |
-| `DE` | German | `locales.ValidationTranslations.DE` |
-| `EN` | English | `locales.ValidationTranslations.EN` |
-| `ES` | Spanish | `locales.ValidationTranslations.ES` |
-| `FA` | Persian (Farsi) | `locales.ValidationTranslations.FA` |
-| `FR` | French | `locales.ValidationTranslations.FR` |
-| `ID` | Indonesian | `locales.ValidationTranslations.ID` |
-| `IT` | Italian | `locales.ValidationTranslations.IT` |
-| `JA` | Japanese | `locales.ValidationTranslations.JA` |
-| `KO` | Korean | `locales.ValidationTranslations.KO` |
-| `LV` | Latvian | `locales.ValidationTranslations.LV` |
-| `NL` | Dutch | `locales.ValidationTranslations.NL` |
-| `PL` | Polish | `locales.ValidationTranslations.PL` |
-| `PT` | Portuguese | `locales.ValidationTranslations.PT` |
-| `PT_BR` | Portuguese (Brazil) | `locales.ValidationTranslations.PT_BR` |
-| `RU` | Russian | `locales.ValidationTranslations.RU` |
-| `TH` | Thai | `locales.ValidationTranslations.TH` |
-| `TR` | Turkish | `locales.ValidationTranslations.TR` |
-| `UK` | Ukrainian | `locales.ValidationTranslations.UK` |
-| `VI` | Vietnamese | `locales.ValidationTranslations.VI` |
-| `ZH` | Chinese (Simplified) | `locales.ValidationTranslations.ZH` |
-| `ZH_TW` | Chinese (Traditional) | `locales.ValidationTranslations.ZH_TW` |
+| `ar` | Arabic | `locales.ValidationTranslations.AR` |
+| `de` | German | `locales.ValidationTranslations.DE` |
+| `en` | English | `locales.ValidationTranslations.EN` |
+| `es` | Spanish | `locales.ValidationTranslations.ES` |
+| `fa` | Persian (Farsi) | `locales.ValidationTranslations.FA` |
+| `fr` | French | `locales.ValidationTranslations.FR` |
+| `hy` | Armenian | `locales.ValidationTranslations.HY` |
+| `id` | Indonesian | `locales.ValidationTranslations.ID` |
+| `it` | Italian | `locales.ValidationTranslations.IT` |
+| `ja` | Japanese | `locales.ValidationTranslations.JA` |
+| `ko` | Korean | `locales.ValidationTranslations.KO` |
+| `lv` | Latvian | `locales.ValidationTranslations.LV` |
+| `nl` | Dutch | `locales.ValidationTranslations.NL` |
+| `pl` | Polish | `locales.ValidationTranslations.PL` |
+| `pt` | Portuguese | `locales.ValidationTranslations.PT` |
+| `pt_BR` | Portuguese (Brazil) | `locales.ValidationTranslations.PT_BR` |
+| `ru` | Russian | `locales.ValidationTranslations.RU` |
+| `th` | Thai | `locales.ValidationTranslations.TH` |
+| `tr` | Turkish | `locales.ValidationTranslations.TR` |
+| `uk` | Ukrainian | `locales.ValidationTranslations.UK` |
+| `vi` | Vietnamese | `locales.ValidationTranslations.VI` |
+| `zh` | Chinese (Simplified) | `locales.ValidationTranslations.ZH` |
+| `zh_tw` | Chinese (Traditional) | `locales.ValidationTranslations.ZH_TW` |

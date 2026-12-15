@@ -8,6 +8,7 @@ import (
 	"math"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -18,9 +19,36 @@ import (
 	"github.com/BeamFoundry/rays/internal/boot/config"
 	"github.com/BeamFoundry/rays/internal/boot/logger"
 	"github.com/BeamFoundry/rays/pkg/core"
+	"github.com/BeamFoundry/rays/pkg/i18n"
 	_ "github.com/BeamFoundry/rays/pkg/testing"
 	. "github.com/BeamFoundry/rays/pkg/util"
+	"github.com/go-playground/locales/fr"
+	"github.com/go-playground/validator/v10"
+	frtranslations "github.com/go-playground/validator/v10/translations/fr"
 )
+
+type strictStringCode string
+
+func (s *strictStringCode) UnmarshalText(text []byte) error {
+	val := string(text)
+	if val != "42" && val != "ok" {
+		return errors.New("invalid strict string code")
+	}
+	*s = strictStringCode(val)
+	return nil
+}
+
+type failingMessageValidator struct {
+	err error
+}
+
+func (f failingMessageValidator) Validate(_ any) error {
+	return f.err
+}
+
+func (f failingMessageValidator) TranslateValidationErrors(_ validator.ValidationErrors, _ ...string) validator.ValidationErrorsTranslations {
+	return validator.ValidationErrorsTranslations{}
+}
 
 type failingFS struct{}
 
@@ -3040,6 +3068,163 @@ var _ = Describe("config", func() {
 			envVal, err = c.GetConfigValue("app.env")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(envVal).To(Equal("base"))
+		})
+	})
+
+	Describe("MessageSourceValidator integration", func() {
+		It("returns localized ValidationError with unwrapped validator.ValidationErrors and translations", func() {
+			c := config.NewConfigFor(map[string]any{"pages": 0})
+			Expect(c.InitConfig()).NotTo(HaveOccurred())
+
+			err := c.Unmarshal(&Book{})
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal("ValidationError"))
+			Expect(err.Message()).To(Equal("pages must be greater than 0"))
+
+			valErr, ok := errors.AsType[*config.ValidationError](err)
+			Expect(ok).To(BeTrue())
+			Expect(valErr.Translations()).To(HaveKeyWithValue("pages", "pages must be greater than 0"))
+
+			rawErrs, ok := errors.AsType[validator.ValidationErrors](err)
+			Expect(ok).To(BeTrue())
+			Expect(rawErrs).To(HaveLen(1))
+		})
+
+		It("uses custom MessageSourceValidator via SetValidator and ignores nil", func() {
+			frLocale := fr.New()
+			holder := i18n.DefaultLocaleContextHolder{}.New(frLocale)
+			ms := i18n.DefaultMessageSource{}.New(frLocale)
+			ms.Validator().RegisterTagNameFunc(func(field reflect.StructField) string {
+				if private, ok := field.Tag.Lookup("private"); ok {
+					return private
+				}
+				return field.Name
+			})
+			Expect(ms.DefaultMessageBundle().LoadValidationTranslation(frtranslations.RegisterDefaultTranslations)).NotTo(HaveOccurred())
+			ms.DefaultMessageBundle().AddTranslation("fields.book.pages", "Pages")
+			customValidator := i18n.DefaultMessageSourceValidator{}.New(holder, ms)
+
+			c := config.NewConfigFor(map[string]any{"pages": 0})
+			origValidator := config.GetConfigValidator(c)
+			c.SetValidator(nil)
+			Expect(config.GetConfigValidator(c)).To(BeIdenticalTo(origValidator))
+
+			c.SetValidator(customValidator)
+			Expect(config.GetConfigValidator(c)).To(BeIdenticalTo(customValidator))
+			Expect(c.InitConfig()).NotTo(HaveOccurred())
+
+			err := c.Unmarshal(&Book{})
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal("ValidationError"))
+			Expect(err.Message()).To(Equal("'Pages' doit être supérieur à 0"))
+		})
+
+		It("wraps non-ValidationErrors returned by MessageSourceValidator using NewErrorFrom", func() {
+			c := config.NewConfigFor(map[string]any{"pages": 10})
+			sentinel := errors.New("unexpected validator failure")
+			c.SetValidator(failingMessageValidator{err: sentinel})
+			Expect(c.InitConfig()).NotTo(HaveOccurred())
+
+			err := c.Unmarshal(&Book{})
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal("WrappedError"))
+			Expect(errors.Is(err, sentinel)).To(BeTrue())
+		})
+
+		It("preserves distinct paths when multiple nested fields share the same leaf name", func() {
+			type Endpoint struct {
+				port int `validate:"gt=0"`
+			}
+			type AppEndpoints struct {
+				db   Endpoint
+				http Endpoint
+			}
+
+			c := config.NewConfigFor(map[string]any{
+				"db":   map[string]any{"port": 0},
+				"http": map[string]any{"port": 0},
+			})
+			Expect(c.InitConfig()).NotTo(HaveOccurred())
+
+			target := &AppEndpoints{}
+			err := c.Unmarshal(target)
+			Expect(err).To(HaveOccurred())
+			Expect(target.db.port).To(Equal(0))
+			Expect(target.http.port).To(Equal(0))
+			Expect(err.Name()).To(Equal("ValidationError"))
+
+			valErr, ok := errors.AsType[*config.ValidationError](err)
+			Expect(ok).To(BeTrue())
+			Expect(valErr.Translations()).To(HaveLen(2))
+			Expect(valErr.Translations()).To(HaveKeyWithValue("db.port", "port must be greater than 0"))
+			Expect(valErr.Translations()).To(HaveKeyWithValue("http.port", "port must be greater than 0"))
+			Expect(err.Message()).To(Equal("port must be greater than 0; port must be greater than 0"))
+		})
+
+		It("preserves DefaultMessageSource tag and lowercase field-name resolution when private tag is absent", func() {
+			type UserPayload struct {
+				Email string `json:"email" validate:"required"`
+				Count int    `validate:"gte=1"`
+			}
+
+			c := config.NewConfig()
+			v := config.GetConfigValidator(c)
+			err := v.Validate(&UserPayload{Email: "", Count: 0})
+			Expect(err).To(HaveOccurred())
+
+			valErrs, ok := errors.AsType[validator.ValidationErrors](err)
+			Expect(ok).To(BeTrue())
+			translated := v.TranslateValidationErrors(valErrs)
+			Expect(translated).To(HaveKeyWithValue("email", "email is a required field"))
+			Expect(translated).To(HaveKeyWithValue("count", "count must be 1 or greater"))
+		})
+
+		It("routes non-string scalar conversions through TextUnmarshaler for string-kind types", func() {
+			type CodeTarget struct {
+				code strictStringCode
+			}
+
+			cValid := config.NewConfigFor(map[string]any{"code": 42})
+			Expect(cValid.InitConfig()).NotTo(HaveOccurred())
+			target := &CodeTarget{}
+			Expect(cValid.Unmarshal(target)).NotTo(HaveOccurred())
+			Expect(target.code).To(Equal(strictStringCode("42")))
+
+			cInvalid := config.NewConfigFor(map[string]any{"code": 123})
+			Expect(cInvalid.InitConfig()).NotTo(HaveOccurred())
+			Expect(cInvalid.Unmarshal(&CodeTarget{})).To(HaveOccurred())
+		})
+
+		It("safely synchronizes concurrent SetValidator and GetSubConfig calls without deadlocking InitConfig", func() {
+			c := config.NewConfigFor(map[string]any{
+				"source": map[string]any{"pages": 10},
+			})
+			Expect(c.CopyDefaultConfig("source", "copied")).NotTo(HaveOccurred())
+			Expect(c.InitConfig()).NotTo(HaveOccurred())
+
+			v1 := config.GetConfigValidator(c)
+			v2 := config.GetConfigValidator(config.NewConfig())
+
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer GinkgoRecover()
+				defer wg.Done()
+				for range 50 {
+					c.SetValidator(v2)
+					c.SetValidator(v1)
+				}
+			}()
+			go func() {
+				defer GinkgoRecover()
+				defer wg.Done()
+				for range 50 {
+					sub, err := c.GetSubConfig("source")
+					Expect(err).NotTo(HaveOccurred())
+					Expect(config.GetConfigValidator(sub)).NotTo(BeNil())
+				}
+			}()
+			wg.Wait()
 		})
 	})
 })

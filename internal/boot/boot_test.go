@@ -13,11 +13,15 @@ import (
 	"time"
 
 	"github.com/BeamFoundry/rays/internal/boot"
+	"github.com/BeamFoundry/rays/internal/boot/config"
 	"github.com/BeamFoundry/rays/internal/boot/logger"
 	"github.com/BeamFoundry/rays/internal/boot/scheduler"
 	"github.com/BeamFoundry/rays/internal/services"
 	. "github.com/BeamFoundry/rays/pkg/core"
+	"github.com/BeamFoundry/rays/pkg/i18n"
+	"github.com/BeamFoundry/rays/pkg/i18n/locales"
 	"github.com/BeamFoundry/rays/pkg/lang"
+	"github.com/go-playground/validator/v10"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
@@ -546,5 +550,281 @@ var _ = Describe("BootLoader", func() {
 		Expect(bl.Boot()).NotTo(HaveOccurred())
 		Expect(bl.SchedulerProperties().Pool()).To(Equal(4))
 		Expect(bl.Scheduler().PoolSize()).To(Equal(4))
+	})
+
+	Context("Localization", func() {
+		It("loads default localization.yaml bundles, sets rays.locale to en, and exposes accessors", func() {
+			Expect(bl.LocaleContextHolder()).NotTo(BeNil())
+			Expect(bl.MessageSource()).NotTo(BeNil())
+			Expect(bl.MessageValidator()).NotTo(BeNil())
+			Expect(bl.LocalizationProperties()).To(BeNil())
+
+			Expect(bl.Boot()).NotTo(HaveOccurred())
+			Expect(bl.LocalizationProperties()).NotTo(BeNil())
+			Expect(bl.LocalizationProperties().Bundles()).To(HaveLen(23))
+			Expect(bl.LocalizationProperties().Bundles()).To(HaveKeyWithValue(boot.Locale("en"), boot.ValidationTranslationFunction("en")))
+			Expect(bl.LocalizationProperties().Bundles()).To(HaveKeyWithValue(boot.Locale("fr"), boot.ValidationTranslationFunction("fr")))
+			Expect(bl.LocalizationProperties().Bundles()).To(HaveKeyWithValue(boot.Locale("hy"), boot.ValidationTranslationFunction("hy")))
+			Expect(bl.LocalizationProperties().Bundles()).To(HaveKeyWithValue(boot.Locale("pt_BR"), boot.ValidationTranslationFunction("pt_BR")))
+			Expect(bl.LocalizationProperties().Bundles()).To(HaveKeyWithValue(boot.Locale("zh_Hant_TW"), boot.ValidationTranslationFunction("zh_tw")))
+			Expect(bl.LocalizationProperties().Messages()).To(BeEmpty())
+			Expect(bl.LocaleContextHolder().Get()).To(Equal(locales.Locales.EN))
+			Expect(services.Get().Localizer.Locale()).To(Equal("en"))
+
+			// Validate a regular exported struct (no "private" tag) to verify tag and lowercase fallback
+			type plainStruct struct {
+				Email string `json:"email" validate:"required"`
+				Count int    `validate:"gte=1"`
+			}
+			err := bl.MessageValidator().Validate(&plainStruct{Email: "", Count: 0})
+			Expect(err).To(HaveOccurred())
+			valErrs, ok := errors.AsType[validator.ValidationErrors](err)
+			Expect(ok).To(BeTrue())
+			translated := bl.MessageValidator().TranslateValidationErrors(valErrs)
+			Expect(translated).To(HaveKeyWithValue("email", "email is a required field"))
+			Expect(translated).To(HaveKeyWithValue("count", "count must be 1 or greater"))
+		})
+
+		It("marshals, unmarshals, and validates native-case Locale and ValidationTranslationFunction values", func() {
+			var loc boot.Locale
+			Expect(loc.UnmarshalText([]byte("fr_FR"))).To(Succeed())
+			Expect(loc.String()).To(Equal("fr_FR"))
+			Expect(loc.Locale()).To(Equal(locales.Locales.FR_FR))
+			raw, err := loc.MarshalText()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(string(raw)).To(Equal("fr_FR"))
+
+			Expect(loc.UnmarshalText([]byte("FR_FR"))).To(HaveOccurred())
+			Expect(boot.Locale("unknown").Locale()).To(BeNil())
+
+			var fn boot.ValidationTranslationFunction
+			Expect(fn.UnmarshalText([]byte("zh_tw"))).To(Succeed())
+			Expect(fn.String()).To(Equal("zh_tw"))
+			Expect(fn.Func()).NotTo(BeNil())
+			rawFn, err := fn.MarshalText()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(string(rawFn)).To(Equal("zh_tw"))
+
+			Expect(fn.UnmarshalText([]byte("ZH_TW"))).To(HaveOccurred())
+			Expect(boot.ValidationTranslationFunction("unknown").Func()).To(BeNil())
+		})
+
+		It("localizes Config validation errors using rays.locale and custom regional bundles", func() {
+			Expect(bl.LoadConfigAt(map[string]any{
+				"locale": "fr_FR",
+				"localization": map[string]any{
+					"bundles": map[string]any{
+						"fr_FR": "fr",
+					},
+				},
+				"scheduler": map[string]any{
+					"pool": 0,
+				},
+			}, "rays")).NotTo(HaveOccurred())
+
+			err := bl.Boot()
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal("ValidationError"))
+			Expect(err.Message()).To(Equal("pool doit être 1 ou plus"))
+
+			valErr, ok := errors.AsType[*config.ValidationError](err)
+			Expect(ok).To(BeTrue())
+			Expect(valErr.Translations()).To(HaveKeyWithValue("pool", "pool doit être 1 ou plus"))
+		})
+
+		It("falls back to English bundle when rays.locale is not configured in bundles or messages", func() {
+			Expect(bl.LoadConfigAt(map[string]any{
+				"locale": "en_GB",
+			}, "rays")).NotTo(HaveOccurred())
+			Expect(bl.Boot()).NotTo(HaveOccurred())
+			Expect(bl.LocaleContextHolder().Get()).To(Equal(locales.Locales.EN_GB))
+			Expect(bl.MessageSource().DefaultMessageBundle()).NotTo(BeNil())
+		})
+
+		It("loads rays.localization.messages and serves them through services.Get().Localizer", func() {
+			messages := map[string]any{
+				"en": map[string]any{
+					"translation": map[string]any{
+						"rays.welcome": "Welcome, {0}",
+					},
+					"cardinal": map[string]any{
+						"rays.items": map[string]any{
+							"ONE":   "{0} item",
+							"OTHER": "{0} items",
+						},
+					},
+					"ordinal": map[string]any{
+						"rays.place": map[string]any{
+							"ONE":   "{0}st",
+							"TWO":   "{0}nd",
+							"FEW":   "{0}rd",
+							"OTHER": "{0}th",
+						},
+					},
+					"ranges": map[string]any{
+						"rays.span": map[string]any{
+							"OTHER": "{0}-{1} items",
+						},
+					},
+				},
+				"fr": map[string]any{
+					"translation": map[string]any{
+						"rays.welcome": "Bienvenue, {0}",
+					},
+					"cardinal": map[string]any{
+						"rays.items": map[string]any{
+							"ONE":   "{0} élément",
+							"OTHER": "{0} éléments",
+						},
+					},
+					"ordinal": map[string]any{
+						"rays.place": map[string]any{
+							"ONE":   "{0}er",
+							"OTHER": "{0}e",
+						},
+					},
+					"ranges": map[string]any{
+						"rays.span": map[string]any{
+							"ONE":   "{0}-{1} élément",
+							"OTHER": "{0}-{1} éléments",
+						},
+					},
+				},
+				"fr_CA": map[string]any{
+					"translation": map[string]any{
+						"rays.welcome": "Bienvenue (CA), {0}",
+					},
+				},
+			}
+			Expect(bl.LoadConfigAt(messages, "rays.localization.messages")).NotTo(HaveOccurred())
+			Expect(bl.Boot()).NotTo(HaveOccurred())
+			Expect(bl.LocalizationProperties().Messages()).To(HaveLen(3))
+
+			locSvc := services.Get().Localizer
+			Expect(locSvc.Locale()).To(Equal("en"))
+			Expect(locSvc.Translate("rays.welcome", "Rays")).To(Equal("Welcome, Rays"))
+			Expect(locSvc.Cardinal("rays.items", 1)).To(Equal("1 item"))
+			Expect(locSvc.CardinalWithPrecision("rays.items", 2, 1)).To(Equal("2.0 items"))
+			Expect(locSvc.Ordinal("rays.place", 1)).To(Equal("1st"))
+			Expect(locSvc.OrdinalWithPrecision("rays.place", 2, 1)).To(Equal("2.0nd"))
+			Expect(locSvc.Range("rays.span", 1, 3)).To(Equal("1-3 items"))
+			Expect(locSvc.RangeWithPrecision("rays.span", 1, 3, 1)).To(Equal("1.0-3.0 items"))
+
+			// Missing keys normalize universal-translator's sentinel to services.ErrTranslationNotFound
+			_, missingErr := locSvc.Translate("rays.missing")
+			Expect(missingErr).To(MatchError(services.ErrTranslationNotFound))
+			_, missingErr = locSvc.Cardinal("rays.missing", 1)
+			Expect(missingErr).To(MatchError(services.ErrTranslationNotFound))
+			_, missingErr = locSvc.CardinalWithPrecision("rays.missing", 1, 1)
+			Expect(missingErr).To(MatchError(services.ErrTranslationNotFound))
+			_, missingErr = locSvc.Ordinal("rays.missing", 1)
+			Expect(missingErr).To(MatchError(services.ErrTranslationNotFound))
+			_, missingErr = locSvc.OrdinalWithPrecision("rays.missing", 1, 1)
+			Expect(missingErr).To(MatchError(services.ErrTranslationNotFound))
+			_, missingErr = locSvc.Range("rays.missing", 1, 2)
+			Expect(missingErr).To(MatchError(services.ErrTranslationNotFound))
+			_, missingErr = locSvc.RangeWithPrecision("rays.missing", 1, 2, 1)
+			Expect(missingErr).To(MatchError(services.ErrTranslationNotFound))
+
+			bl.LocaleContextHolder().Set(locales.Locales.FR)
+			Expect(locSvc.Locale()).To(Equal("fr"))
+			Expect(locSvc.Translate("rays.welcome", "Rays")).To(Equal("Bienvenue, Rays"))
+			Expect(locSvc.CardinalWithPrecision("rays.items", 2, 1)).To(Equal("2,0 éléments"))
+
+			bl.LocaleContextHolder().Set(locales.Locales.FR_CA)
+			Expect(locSvc.Locale()).To(Equal("fr_CA"))
+			Expect(locSvc.Translate("rays.welcome", "Rays")).To(Equal("Bienvenue (CA), Rays"))
+
+			bl.Reset()
+			Expect(bl.LocalizationProperties()).To(BeNil())
+			Expect(bl.LocaleContextHolder().Get()).To(Equal(locales.Locales.EN))
+			Expect(services.Get().Localizer.Locale()).To(Equal("en"))
+		})
+
+		It("returns errors for invalid rays.locale, invalid bundle entries, invalid message locales, and translation registration failures", func() {
+			// Invalid rays.locale (string and non-string scalar)
+			Expect(bl.LoadConfigAt(map[string]any{"locale": "FR_FR"}, "rays")).NotTo(HaveOccurred())
+			Expect(bl.Boot()).To(HaveOccurred())
+
+			bl.Reset()
+			Expect(bl.LoadConfigAt(map[string]any{"locale": 123}, "rays")).NotTo(HaveOccurred())
+			Expect(bl.Boot()).To(HaveOccurred())
+
+			// Invalid rays.localization.bundles translation value (string and non-string scalar)
+			bl.Reset()
+			Expect(bl.LoadConfigAt(map[string]any{"en": "EN"}, "rays.localization.bundles")).NotTo(HaveOccurred())
+			Expect(bl.Boot()).To(HaveOccurred())
+
+			bl.Reset()
+			Expect(bl.LoadConfigAt(map[string]any{"en": 123}, "rays.localization.bundles")).NotTo(HaveOccurred())
+			Expect(bl.Boot()).To(HaveOccurred())
+
+			// Invalid locale key in rays.localization.messages
+			bl.Reset()
+			Expect(bl.LoadConfigAt(map[string]any{
+				"FR_FR": map[string]any{
+					"translation": map[string]any{"k": "v"},
+				},
+			}, "rays.localization.messages")).NotTo(HaveOccurred())
+			err := bl.Boot()
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal("IllegalArgumentError"))
+
+			// Incomplete plural catalog in rays.localization.messages (missing OTHER rule for English cardinal)
+			bl.Reset()
+			Expect(bl.LoadConfigAt(map[string]any{
+				"en": map[string]any{
+					"cardinal": map[string]any{
+						"rays.incomplete": map[string]any{
+							"ONE": "{0} item",
+						},
+					},
+				},
+			}, "rays.localization.messages")).NotTo(HaveOccurred())
+			Expect(bl.Boot()).To(HaveOccurred())
+
+			// Validation translation registration failure seam
+			bl.Reset()
+			restore := boot.SetLoadValidationTranslation(func(_ i18n.LocaleMessageBundle, _ i18n.ValidationTranslationFunction) error {
+				return errors.New("translation registration failed")
+			})
+			defer restore()
+			Expect(bl.Boot()).To(HaveOccurred())
+		})
+
+		It("builds default English localization cleanly when LocalizationProperties is nil and rejects unresolved entries", func() {
+			bundle, err := boot.BuildLocalizationForTest("", nil)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(bundle.Holder.Get()).To(Equal(locales.Locales.EN))
+			Expect(bundle.Source).NotTo(BeNil())
+			Expect(bundle.Validator).NotTo(BeNil())
+
+			// Non-empty bundles without "en" still retain English fallback validator translations
+			frOnlyBundle, err := boot.BuildLocalizationForTest("", boot.NewLocalizationPropertiesForTest(map[boot.Locale]boot.ValidationTranslationFunction{
+				boot.Locale("fr"): boot.ValidationTranslationFunction("fr"),
+			}))
+			Expect(err).NotTo(HaveOccurred())
+			type positive struct {
+				Count int `validate:"gt=0"`
+			}
+			vErr := frOnlyBundle.Validator.Validate(&positive{Count: 0})
+			Expect(vErr).To(HaveOccurred())
+			valErrs, ok := errors.AsType[validator.ValidationErrors](vErr)
+			Expect(ok).To(BeTrue())
+			Expect(frOnlyBundle.Validator.TranslateValidationErrors(valErrs)).To(HaveKeyWithValue("count", "count must be greater than 0"))
+
+			_, err = boot.BuildLocalizationForTest(boot.Locale("123"), nil)
+			Expect(err).To(HaveOccurred())
+
+			_, err = boot.BuildLocalizationForTest("", boot.NewLocalizationPropertiesForTest(map[boot.Locale]boot.ValidationTranslationFunction{
+				boot.Locale("123"): boot.ValidationTranslationFunction("en"),
+			}))
+			Expect(err).To(HaveOccurred())
+
+			_, err = boot.BuildLocalizationForTest("", boot.NewLocalizationPropertiesForTest(map[boot.Locale]boot.ValidationTranslationFunction{
+				boot.Locale("en"): boot.ValidationTranslationFunction("123"),
+			}))
+			Expect(err).To(HaveOccurred())
+		})
 	})
 })
