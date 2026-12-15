@@ -121,3 +121,19 @@ confirm:  'Confirmation du mot de passe' doit être égal à 'Mot de passe'
 - **Quotes and Labels**: Field names are wrapped in quotes (`'Password'`, `'Mot de passe'`) using your translated terms instead of raw struct identifiers.
 - **Cross-Field Equality**: Notice that the `confirm` field's error in French correctly localized both fields: `'Confirmation du mot de passe' doit être égal à 'Mot de passe'`.
 - **Returned Data Type**: `TranslateValidationErrors` returns `validator.ValidationErrorsTranslations` (`map[string]string`), keyed by the field name (`"password"`, `"confirm"`), making it straightforward to serialize directly to JSON or render alongside form inputs in HTML templates.
+
+---
+
+## Localized `ConfigurationProperties` Validation
+
+Rays automatically uses its built-in bootstrap `MessageSourceValidator` when validating `ConfigurationProperties` structs (including internal properties such as `rays.scheduler`).
+
+- The active language is controlled by `rays.locale` (default: `en`), using the validator translation packs configured under `rays.localization.bundles`.
+- If a `ConfigurationProperties` struct fails validation, `Config.Unmarshal` returns a `ValidationError` whose `Message()` contains the localized field errors, while `Unwrap()` preserves the underlying `validator.ValidationErrors` for inspection with `errors.As`.
+- Field labels can optionally be localized by adding `fields.<structname>.<fieldname>` entries under `rays.localization.messages.<locale>.translation`.
+
+For example, with `rays.locale: fr` and an invalid `rays.scheduler.pool: 0`, Rays reports:
+
+```
+ValidationError: pool doit être 1 ou plus
+```

@@ -4,8 +4,8 @@ import (
 	"reflect"
 
 	"github.com/BeamFoundry/rays/internal/boot/logger"
+	"github.com/BeamFoundry/rays/pkg/i18n"
 	. "github.com/BeamFoundry/rays/pkg/lang"
-	"github.com/go-playground/validator/v10"
 )
 
 // Exported for internal package tests.
@@ -13,7 +13,7 @@ var (
 	GetConfigLogger = func(c *Config) *logger.Logger {
 		return c.logger
 	}
-	GetConfigValidator = func(c *Config) *validator.Validate {
+	GetConfigValidator = func(c *Config) i18n.MessageSourceValidator {
 		return c.validator
 	}
 	DeepCloneMap = func(m map[string]any) map[string]any {

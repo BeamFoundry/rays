@@ -1,39 +1,112 @@
 package config
 
 import (
+	"errors"
+	"maps"
 	"reflect"
+	"slices"
 	"strings"
 
 	. "github.com/BeamFoundry/rays/pkg/core"
+	"github.com/BeamFoundry/rays/pkg/i18n"
 	. "github.com/BeamFoundry/rays/pkg/lang"
+	"github.com/go-playground/locales/en"
 	"github.com/go-playground/validator/v10"
+	entranslations "github.com/go-playground/validator/v10/translations/en"
 )
 
-// initValidator initializes the go-playground validator instance on this Config,
+// ValidationError represents a configuration validation failure with localized field error messages.
+type ValidationError struct {
+	wrapped error
+	*DefaultError
+	translations validator.ValidationErrorsTranslations
+}
+
+// NewValidationError constructs a ValidationError wrapping err with localized field translations.
+func NewValidationError(err error, translations validator.ValidationErrorsTranslations) *ValidationError {
+	keys := slices.Sorted(maps.Keys(translations))
+	msgs := make([]string, 0, len(keys))
+	for _, k := range keys {
+		msgs = append(msgs, translations[k])
+	}
+	return &ValidationError{
+		wrapped:      err,
+		DefaultError: NewError("ValidationError", strings.Join(msgs, "; ")),
+		translations: translations,
+	}
+}
+
+// Unwrap returns the underlying validation error.
+func (this *ValidationError) Unwrap() error {
+	return this.wrapped
+}
+
+// Translations returns the localized field-level validation error messages.
+func (this *ValidationError) Translations() validator.ValidationErrorsTranslations {
+	return this.translations
+}
+
+// initValidator initializes the default English MessageSourceValidator on this Config,
 // configuring tag name resolution to report original unexported field names.
 func (this *Config) initValidator() {
-	this.validator = validator.New()
-	this.validator.RegisterTagNameFunc(func(field reflect.StructField) string {
+	defaultLocale := en.New()
+	holder := i18n.DefaultLocaleContextHolder{}.New(defaultLocale)
+	messageSource := i18n.DefaultMessageSource{}.New(defaultLocale)
+	messageSource.Validator().RegisterTagNameFunc(func(field reflect.StructField) string {
 		if private, ok := field.Tag.Lookup("private"); ok {
 			return private
 		}
-		return field.Name
+		if tag := GetFieldFirstTag(&field, []string{"json", "form", "xml", "field"}); tag != "" {
+			return tag
+		}
+		return strings.ToLower(field.Name)
 	})
+	//nolint:errcheck // Built-in English validator translations cannot fail on a valid translator
+	_ = messageSource.DefaultMessageBundle().LoadValidationTranslation(entranslations.RegisterDefaultTranslations)
+	this.validator = i18n.DefaultMessageSourceValidator{}.New(holder, messageSource)
 }
 
-// getValidator returns this Config's validator instance, lazily initializing it on a zero-value Config
+// getValidator returns this Config's MessageSourceValidator instance, lazily initializing it on a zero-value Config
 // while keeping constructed configs and child configs sharing their pre-initialized validator.
-func (this *Config) getValidator() *validator.Validate {
-	this.lock.Lock()
-	defer this.lock.Unlock()
+func (this *Config) getValidator() i18n.MessageSourceValidator {
+	this.validatorLock.Lock()
+	defer this.validatorLock.Unlock()
 	if this.validator == nil {
 		this.initValidator()
 	}
 	return this.validator
 }
 
-// validate validates struct fields on obj using go-playground/validator, dynamically
-// proxying unexported fields to shadow exported fields while preserving validation tags.
+// translateValidationErrors translates each validation failure via v, preserving simple field keys
+// when unambiguous and falling back to the relative config path when multiple fields share the same leaf name.
+func translateValidationErrors(v i18n.MessageSourceValidator, valErrs validator.ValidationErrors) validator.ValidationErrorsTranslations {
+	counts := make(map[string]int, len(valErrs))
+	for _, fe := range valErrs {
+		counts[fe.Field()]++
+	}
+
+	translations := make(validator.ValidationErrorsTranslations, len(valErrs))
+	for _, fe := range valErrs {
+		field := fe.Field()
+		key := field
+		if counts[field] > 1 {
+			if _, rel, ok := strings.Cut(fe.Namespace(), "."); ok {
+				key = rel
+			}
+		}
+		single := v.TranslateValidationErrors(validator.ValidationErrors{fe})
+		msg := single[field]
+		if existing, exists := translations[key]; exists {
+			translations[key] = existing + "; " + msg
+		} else {
+			translations[key] = msg
+		}
+	}
+	return translations
+}
+
+// validate validates struct fields on obj using the configured MessageSourceValidator,
+// dynamically proxying unexported fields to shadow exported fields while preserving validation tags.
 func (this *Config) validate(obj any) Error {
 	val := reflect.ValueOf(obj)
 
@@ -59,8 +132,12 @@ func (this *Config) validate(obj any) Error {
 	wrapperVal := reflect.New(wrapperType).Elem()
 	wrapperVal.Field(0).Set(proxiedVal)
 
-	// 5. Pass our fully-exported shadow struct to the validator!
-	if err := this.getValidator().Struct(wrapperVal.Interface()); err != nil {
+	// 5. Pass a pointer to our fully-exported anonymous shadow struct to the MessageSourceValidator!
+	v := this.getValidator()
+	if err := v.Validate(wrapperVal.Addr().Interface()); err != nil {
+		if valErrs, ok := errors.AsType[validator.ValidationErrors](err); ok {
+			return NewValidationError(err, translateValidationErrors(v, valErrs))
+		}
 		return NewErrorFrom(err)
 	}
 	return nil

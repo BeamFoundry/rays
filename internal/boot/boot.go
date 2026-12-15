@@ -17,25 +17,33 @@ import (
 	"github.com/BeamFoundry/rays/internal/boot/scheduler"
 	"github.com/BeamFoundry/rays/internal/services"
 	. "github.com/BeamFoundry/rays/pkg/core"
+	"github.com/BeamFoundry/rays/pkg/i18n"
 	. "github.com/BeamFoundry/rays/pkg/lang"
 )
 
 // BootLoader coordinates application initialization by orchestrating configuration
-// loading, logging setup, scheduler initialization, and dependency service registration across bootstrap phases.
+// loading, logging setup, localization setup, scheduler initialization, and dependency
+// service registration across bootstrap phases.
 type BootLoader struct {
+	localeContextHolder i18n.LocaleContextHolder
+	messageSource       i18n.MessageSource
+	messageValidator    i18n.MessageSourceValidator
+	localizer           services.Localizer
 	*config.Config
-	loggingProperties   *LoggingProperties
-	schedulerProperties *SchedulerProperties
-	handler             func(io.Writer, *slog.HandlerOptions) slog.Handler
-	logger              *logger.Logger
-	scheduler           *scheduler.Scheduler
-	loggers             []string
-	lock                sync.Mutex
-	booted              atomic.Int32
+	loggingProperties      *LoggingProperties
+	localizationProperties *LocalizationProperties
+	schedulerProperties    *SchedulerProperties
+	handler                func(io.Writer, *slog.HandlerOptions) slog.Handler
+	logger                 *logger.Logger
+	scheduler              *scheduler.Scheduler
+	loggers                []string
+	lock                   sync.Mutex
+	booted                 atomic.Int32
 }
 
 // NewBootLoader creates and initializes a new BootLoader instance configured with
-// embedded default logging and scheduler YAML files and a quiet error-level logger for initial bootstrap.
+// embedded default logging, localization, and scheduler YAML files, a quiet error-level
+// logger, and a default English MessageSourceValidator for initial bootstrap.
 func NewBootLoader() *BootLoader {
 	cfg := config.NewConfig()
 	//nolint:errcheck // default embedded config FS cannot fail before initialization
@@ -45,18 +53,26 @@ func NewBootLoader() *BootLoader {
 	quietLogger.SetLogLevel(slog.LevelError)
 	cfg.SetLogger(quietLogger)
 
+	defaultLocalization := newDefaultLocalization()
+	cfg.SetValidator(defaultLocalization.validator)
+
 	defaultScheduler := scheduler.NewScheduler(scheduler.DefaultPoolSize)
 	defaultScheduler.SetLogger(quietLogger)
 	services.Register(&services.Registry{
 		Logger:    quietLogger,
 		Scheduler: defaultScheduler,
+		Localizer: defaultLocalization.localizer,
 	})
 
 	return &BootLoader{
-		Config:    cfg,
-		logger:    quietLogger,
-		scheduler: defaultScheduler,
-		loggers:   []string{},
+		Config:              cfg,
+		localeContextHolder: defaultLocalization.holder,
+		messageSource:       defaultLocalization.source,
+		messageValidator:    defaultLocalization.validator,
+		localizer:           defaultLocalization.localizer,
+		logger:              quietLogger,
+		scheduler:           defaultScheduler,
+		loggers:             []string{},
 	}
 }
 
@@ -90,6 +106,33 @@ func (this *BootLoader) LoggingProperties() *LoggingProperties {
 	return this.loggingProperties
 }
 
+// LocalizationProperties returns the unmarshaled localization configuration properties
+// populated during the bootstrap sequence, or nil if Boot has not yet been invoked.
+func (this *BootLoader) LocalizationProperties() *LocalizationProperties {
+	return this.localizationProperties
+}
+
+// LocaleContextHolder returns the Rays-scoped [i18n.LocaleContextHolder] managed by this BootLoader.
+func (this *BootLoader) LocaleContextHolder() i18n.LocaleContextHolder {
+	this.lock.Lock()
+	defer this.lock.Unlock()
+	return this.localeContextHolder
+}
+
+// MessageSource returns the Rays-scoped [i18n.MessageSource] managed by this BootLoader.
+func (this *BootLoader) MessageSource() i18n.MessageSource {
+	this.lock.Lock()
+	defer this.lock.Unlock()
+	return this.messageSource
+}
+
+// MessageValidator returns the Rays-scoped [i18n.MessageSourceValidator] managed by this BootLoader.
+func (this *BootLoader) MessageValidator() i18n.MessageSourceValidator {
+	this.lock.Lock()
+	defer this.lock.Unlock()
+	return this.messageValidator
+}
+
 // SchedulerProperties returns the unmarshaled scheduler configuration properties
 // populated during the bootstrap sequence, or nil if Boot has not yet been invoked.
 func (this *BootLoader) SchedulerProperties() *SchedulerProperties {
@@ -104,11 +147,13 @@ func (this *BootLoader) Scheduler() *TaskScheduler {
 }
 
 // Boot executes the bootstrap sequence:
-// 1. Initializes configuration files and profiles in a quiet phase.
-// 2. Extracts and unmarshals the "rays.logging" configuration section to reconfigure the logger.
-// 3. Extracts and unmarshals the "rays.scheduler" configuration section to initialize the task scheduler.
-// 4. Registers the configured logger and scheduler in the global services registry.
-// 5. Re-initializes the configuration container with full logging enabled.
+//  1. Initializes configuration files and profiles in a quiet phase.
+//  2. Extracts and unmarshals the "rays.logging" configuration section to reconfigure the logger.
+//  3. Extracts and unmarshals "rays.locale" and "rays.localization" to configure the Rays MessageSource,
+//     DefaultLocaleContextHolder, and MessageSourceValidator (attached to Config).
+//  4. Extracts and unmarshals the "rays.scheduler" configuration section to initialize the task scheduler.
+//  5. Registers the configured logger, scheduler, and localizer in the global services registry.
+//  6. Re-initializes the configuration container with full logging enabled.
 //
 // Returns an error if already booted or if configuration parsing or unmarshaling fails.
 func (this *BootLoader) Boot() Error {
@@ -145,7 +190,36 @@ func (this *BootLoader) Boot() Error {
 	}
 	this.logger.SetDefault()
 
-	// 3. Initializing scheduler properties from parsed config
+	// 3. Initializing localization properties ("rays.locale" and "rays.localization")
+	var defaultLocale Locale
+	if cfg, err := this.GetSubConfig("rays"); err == nil {
+		localeProps := &raysLocaleProperties{}
+		if unmarshalErr := cfg.Unmarshal(localeProps); unmarshalErr != nil {
+			return unmarshalErr
+		}
+		defaultLocale = localeProps.locale
+	} else if err.Name() != "KeyNotFoundError" {
+		return err
+	}
+	if cfg, err := this.GetSubConfig("rays.localization"); err == nil {
+		this.localizationProperties = &LocalizationProperties{}
+		if unmarshalErr := cfg.Unmarshal(this.localizationProperties); unmarshalErr != nil {
+			return unmarshalErr
+		}
+	} else if err.Name() != "KeyNotFoundError" {
+		return err
+	}
+	locBundle, err := buildLocalization(defaultLocale, this.localizationProperties)
+	if err != nil {
+		return err
+	}
+	this.localeContextHolder = locBundle.holder
+	this.messageSource = locBundle.source
+	this.messageValidator = locBundle.validator
+	this.localizer = locBundle.localizer
+	this.SetValidator(this.messageValidator)
+
+	// 4. Initializing scheduler properties from parsed config
 	if cfg, err := this.GetSubConfig("rays.scheduler"); err == nil {
 		this.schedulerProperties = &SchedulerProperties{}
 		if err := cfg.Unmarshal(this.schedulerProperties); err != nil {
@@ -156,13 +230,14 @@ func (this *BootLoader) Boot() Error {
 		this.scheduler.SetLogger(this.logger)
 	}
 
-	// 4. Register configured logger and scheduler into services
+	// 5. Register configured logger, scheduler, and localizer into services
 	services.Register(&services.Registry{
 		Logger:    this.logger,
 		Scheduler: this.scheduler,
+		Localizer: this.localizer,
 	})
 
-	// 5. Reinitialize Config with the correct parameters (Phase 4)
+	// 6. Reinitialize Config with the correct parameters (Phase 4)
 	this.Clear()
 	this.SetLogger(this.logger)
 	if err := this.InitConfig(); err != nil {
@@ -170,7 +245,7 @@ func (this *BootLoader) Boot() Error {
 	}
 
 	this.booted.Store(1)
-	this.logger.Debug("Config, Logging & Scheduler initialized")
+	this.logger.Debug("Config, Logging, Localization & Scheduler initialized")
 	return nil
 }
 
@@ -256,7 +331,7 @@ func (this *BootLoader) LoggerForTypes(types ...reflect.Type) Logging {
 }
 
 // Reset restores the BootLoader, its underlying configuration container, logging,
-// and scheduler state back to their initial unbooted condition.
+// localization, and scheduler state back to their initial unbooted condition.
 func (this *BootLoader) Reset() {
 	this.lock.Lock()
 	oldScheduler := this.scheduler
@@ -271,17 +346,27 @@ func (this *BootLoader) Reset() {
 	this.Config.Reset()
 	this.handler = nil
 	this.loggingProperties = nil
+	this.localizationProperties = nil
 	this.schedulerProperties = nil
 	this.loggers = []string{}
 	this.logger.Reset()
 	this.logger.SetLogLevel(slog.LevelError)
 	this.logger.SetDefault()
 	this.SetLogger(this.logger)
+
+	defaultLocalization := newDefaultLocalization()
+	this.localeContextHolder = defaultLocalization.holder
+	this.messageSource = defaultLocalization.source
+	this.messageValidator = defaultLocalization.validator
+	this.localizer = defaultLocalization.localizer
+	this.SetValidator(this.messageValidator)
+
 	this.scheduler = scheduler.NewScheduler(scheduler.DefaultPoolSize)
 	this.scheduler.SetLogger(this.logger)
 	this.booted.Store(0)
 	services.Register(&services.Registry{
 		Logger:    this.logger,
 		Scheduler: this.scheduler,
+		Localizer: this.localizer,
 	})
 }

@@ -127,6 +127,9 @@ func (this *Config) convertToString(value any, t reflect.Type) (reflect.Value, E
 	default:
 		return reflect.Value{}, NewError(conversionErrorName, "Unable to convert to string")
 	}
+	if this.pointerTo(t).Implements(textUnmarshalerType) {
+		return this.convertFromString(str, t)
+	}
 	return reflect.ValueOf(str).Convert(t), nil
 }
 

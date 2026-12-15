@@ -1,5 +1,5 @@
 // Package config embeds Rays's default YAML configuration files for bootstrap
-// subsystems (such as logging and the task scheduler).
+// subsystems (such as logging, localization, and the task scheduler).
 package config
 
 import (
