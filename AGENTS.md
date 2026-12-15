@@ -52,29 +52,23 @@ Underscore-import (`_`) both external Rays modules and your own application pack
     silently skipped).
   - Base filenames must not contain hyphens — a hyphenated filename such as `my-app.yaml` is interpreted as a profile
     file for the `app` profile rather than an always-loaded base file.
-  - Profile-specific loading applies only to application configs (`AddConfigFS`). `AddDefaultConfigFS` discards the
-    parsed profile, so default-FS files such as `config-test.yaml` always load regardless of whether `test` is active.
+  - Profile-specific loading applies only to application configs (`AddConfigFS`). `AddDefaultConfigFS` only loads base
+    files without a profile suffix (files such as `config-test.yaml` are skipped).
+- **Activating Profiles via `rays.profiles.active`**: When no profiles are set via `SetActiveProfiles` (or an empty
+  slice is passed), `Config.InitConfig()` checks `rays.profiles.active` (a comma-separated string, trimmed and
+  deduplicated) before merging profile configs, so profile-specific `rays.logging` and `rays.scheduler` overrides apply
+  on the first bootstrap pass. Precedence (highest to lowest):
+  1. Non-empty `SetActiveProfiles(...)`
+  2. `AddOverride("rays.profiles.active", "...")` (works even if absent from base YAML; `""` clears YAML profiles)
+  3. Base application config (`AddConfigFS` base files / `LoadConfig` / `LoadConfigAt`)
+  - `rays.profiles.active` is stripped and ignored in `loadDefaultConfig` (`AddDefaultConfigFS` / `LoadDefaultConfig*`)
+    and `loadConfigForProfile` (profile YAML files / `LoadConfigForProfile*`).
 - **Module / Autoconfig Convention (`internal/autoconfig/config`)**: Rays itself and Rays extension modules place their
-  default YAML configuration files in `internal/autoconfig/config/`, embed them in `internal/autoconfig/autoconfig.go`,
-  register them with `AddDefaultConfigFS` inside `init()`, and underscore-import `internal/autoconfig` from the module's
-  root package.
+  default YAML configuration files in `internal/autoconfig/config/`.
 
-  Inside the `rays` module itself:
-  ```go
-  package autoconfig
-
-  import (
-      "embed"
-      "github.com/BeamFoundry/rays/internal/container"
-  )
-
-  //go:embed config/*.yaml
-  var configFS embed.FS
-
-  func init() {
-      _ = container.GetContainer().AddDefaultConfigFS(configFS)
-  }
-  ```
+  Inside the `rays` module itself, `internal/autoconfig/config/config.go` embeds `*.yaml` (`logging.yaml`,
+  `scheduler.yaml`) into an exported `FS embed.FS`, which `boot.NewBootLoader()` registers via `AddDefaultConfigFS`
+  so embedded defaults are available even in packages/tests that do not import the root `rays` package.
 
   Inside an external extension module (external modules **cannot** import `github.com/BeamFoundry/rays/internal/container`
   due to Go's `internal` package visibility rules, so they must use `rays.ApplicationContext()`):
@@ -93,14 +87,10 @@ Underscore-import (`_`) both external Rays modules and your own application pack
       _ = rays.ApplicationContext().AddDefaultConfigFS(configFS)
   }
   ```
-  Default configs added via `AddDefaultConfigFS` / `LoadDefaultConfig` / `LoadDefaultConfigAt` are generally preserved
-  across container resets in tests, with two important caveats in `Config.Reset`:
-  - `Config.Reset` removes top-level `test` defaults and removes filesystems whose root contains a `testdata` directory
-    from `defaultConfigFS` (so tests relying on `test` defaults or unmerged `testdata` filesystems must not assume they
-    remain after a reset).
-  - However, `Config.Reset` retains non-`test` defaults that were already merged into `defaultConfig` from those
-    filesystems during an earlier initialization, so later tests must not rely on `Reset` to clear retained defaults for
-    isolation.
+  Default configs added via `AddDefaultConfigFS` / `LoadDefaultConfig` / `LoadDefaultConfigAt` are preserved across
+  container resets in tests (with `LoadDefaultConfig*` taking precedence over `AddDefaultConfigFS`), except that
+  `Config.Reset` removes top-level `test` defaults and removes filesystems whose root contains a `testdata` directory
+  from `defaultConfigFS`.
 - **Application Config & Overrides**: Applications load their own YAML files (embedded `embed.FS` or local directories
   via `os.DirFS`) with `ctx.AddConfigFS(...)`, set active profiles with `ctx.SetActiveProfiles(...)`, and apply
   inline/environment overrides with `ctx.AddOverride(key, value)` (conventionally mapping `RAYS_*` and `APP_*` env vars to
@@ -396,8 +386,9 @@ anonymous first-parameter struct of a `Configuration` factory method.
 - **Inheritance**: If a `Configuration` struct's own condition fails, none of its factory methods are registered. If a
   factory method has no anonymous struct parameter, it inherits conditionals from its parent `Configuration` struct.
 - **Built-in Conditionals**:
-  - `ConditionalOnProfile` — matches if any comma-separated profile in `Name`, `Profile`, or `Profiles` tag is active
-    (e.g., ``ConditionalOnProfile `Name:"dev,local"` ``).
+  - `ConditionalOnProfile` — matches if any comma-separated profile expression in `Name`, `Profile`, or `Profiles` tag
+    evaluates to true (OR semantics). Prefix a profile with `!` to negate it (matches when that profile is not active):
+    e.g., ``ConditionalOnProfile `Name:"dev,!prod"` `` matches if `dev` is active OR `prod` is not active.
   - `ConditionalOnProperty` — checks `Name:"path.to.prop"`:
     - Without `HavingValue`: matches if present and not `"false"` (using `strconv.ParseBool`; non-bool values evaluate to `true`).
     - With `HavingValue:"val"`: matches if property equals `"val"`.

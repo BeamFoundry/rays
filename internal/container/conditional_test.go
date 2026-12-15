@@ -2,6 +2,7 @@ package container_test
 
 import (
 	"reflect"
+	"testing/fstest"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -87,6 +88,119 @@ var _ = Describe("Conditional", func() {
 			Expect(err).NotTo(HaveOccurred())
 			beams := GetContainer().FindBeams(reflect.TypeFor[*BeamWithValue]())
 			Expect(beams).To(HaveLen(1))
+		})
+
+		Context("with negative profiles", func() {
+			type BeamNegatedProfile struct {
+				Component
+				ConditionalOnProfile `Name:"!p2"`
+			}
+			type BeamPositiveOrNegatedProfile struct {
+				Component
+				ConditionalOnProfile `Name:"p1,!p2"`
+			}
+			type BeamMultipleNegatedProfiles struct {
+				Component
+				ConditionalOnProfile `Name:"!p1,!p2"`
+			}
+			type BeamSpacedAndEmptyTokens struct {
+				Component
+				ConditionalOnProfile `Name:"p1, , !, !p2"`
+			}
+
+			It("activates a negated profile when that profile is not active and rejects when active", func() {
+				AddBeamFor(&BeamNegatedProfile{})
+				Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+				Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamNegatedProfile]())).To(HaveLen(1))
+
+				GetContainer().Reset()
+				AddBeamFor(&BeamNegatedProfile{})
+				Expect(GetContainer().SetActiveProfiles([]string{"p1"})).NotTo(HaveOccurred())
+				Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+				Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamNegatedProfile]())).To(HaveLen(1))
+
+				GetContainer().Reset()
+				AddBeamFor(&BeamNegatedProfile{})
+				Expect(GetContainer().SetActiveProfiles([]string{"p2"})).NotTo(HaveOccurred())
+				Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+				Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamNegatedProfile]())).To(BeEmpty())
+			})
+
+			It("evaluates combined p1,!p2 with OR semantics", func() {
+				// p1 active -> true
+				AddBeamFor(&BeamPositiveOrNegatedProfile{})
+				Expect(GetContainer().SetActiveProfiles([]string{"p1"})).NotTo(HaveOccurred())
+				Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+				Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamPositiveOrNegatedProfile]())).To(HaveLen(1))
+
+				// p1 and p2 both active -> true (p1 is active)
+				GetContainer().Reset()
+				AddBeamFor(&BeamPositiveOrNegatedProfile{})
+				Expect(GetContainer().SetActiveProfiles([]string{"p1", "p2"})).NotTo(HaveOccurred())
+				Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+				Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamPositiveOrNegatedProfile]())).To(HaveLen(1))
+
+				// p3 active (neither p1 nor p2) -> true (p2 is not active)
+				GetContainer().Reset()
+				AddBeamFor(&BeamPositiveOrNegatedProfile{})
+				Expect(GetContainer().SetActiveProfiles([]string{"p3"})).NotTo(HaveOccurred())
+				Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+				Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamPositiveOrNegatedProfile]())).To(HaveLen(1))
+
+				// no active profiles -> true (p2 is not active)
+				GetContainer().Reset()
+				AddBeamFor(&BeamPositiveOrNegatedProfile{})
+				Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+				Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamPositiveOrNegatedProfile]())).To(HaveLen(1))
+
+				// only p2 active -> false (p1 not active AND p2 is active)
+				GetContainer().Reset()
+				AddBeamFor(&BeamPositiveOrNegatedProfile{})
+				Expect(GetContainer().SetActiveProfiles([]string{"p2"})).NotTo(HaveOccurred())
+				Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+				Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamPositiveOrNegatedProfile]())).To(BeEmpty())
+			})
+
+			It("evaluates multiple negated profiles and ignores empty or bare negation tokens", func() {
+				AddBeamFor(&BeamMultipleNegatedProfiles{})
+				Expect(GetContainer().SetActiveProfiles([]string{"p1", "p2"})).NotTo(HaveOccurred())
+				Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+				Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamMultipleNegatedProfiles]())).To(BeEmpty())
+
+				GetContainer().Reset()
+				AddBeamFor(&BeamMultipleNegatedProfiles{})
+				Expect(GetContainer().SetActiveProfiles([]string{"p1"})).NotTo(HaveOccurred())
+				Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+				Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamMultipleNegatedProfiles]())).To(HaveLen(1))
+
+				GetContainer().Reset()
+				AddBeamFor(&BeamSpacedAndEmptyTokens{})
+				Expect(GetContainer().SetActiveProfiles([]string{"p2"})).NotTo(HaveOccurred())
+				Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+				Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamSpacedAndEmptyTokens]())).To(BeEmpty())
+
+				GetContainer().Reset()
+				AddBeamFor(&BeamSpacedAndEmptyTokens{})
+				Expect(GetContainer().SetActiveProfiles([]string{"other"})).NotTo(HaveOccurred())
+				Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+				Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamSpacedAndEmptyTokens]())).To(HaveLen(1))
+			})
+
+			It("activates ConditionalOnProfile beams using rays.profiles.active from base config", func() {
+				fsys := fstest.MapFS{
+					"application.yaml": &fstest.MapFile{
+						Data: []byte("rays:\n  profiles:\n    active: p2\n"),
+					},
+				}
+				AddBeamFor(&BeamNegatedProfile{})
+				AddBeamFor(&BeamPositiveOrNegatedProfile{})
+				Expect(GetContainer().AddConfigFS(fsys)).NotTo(HaveOccurred())
+				Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+
+				Expect(GetContainer().ActiveProfiles()).To(Equal([]string{"p2"}))
+				Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamNegatedProfile]())).To(BeEmpty())
+				Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamPositiveOrNegatedProfile]())).To(BeEmpty())
+			})
 		})
 	})
 

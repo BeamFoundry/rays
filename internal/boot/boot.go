@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	autoconfig "github.com/BeamFoundry/rays/internal/autoconfig/config"
 	"github.com/BeamFoundry/rays/internal/boot/config"
 	"github.com/BeamFoundry/rays/internal/boot/logger"
 	"github.com/BeamFoundry/rays/internal/boot/scheduler"
@@ -34,29 +35,11 @@ type BootLoader struct {
 }
 
 // NewBootLoader creates and initializes a new BootLoader instance configured with
-// default logging and scheduler properties and a quiet error-level logger for initial bootstrap.
+// embedded default logging and scheduler YAML files and a quiet error-level logger for initial bootstrap.
 func NewBootLoader() *BootLoader {
 	cfg := config.NewConfig()
-	loggingDefaults := map[string]any{
-		"handler": LogHandler{}.New().DEFAULT.String(),
-		"level":   LogLevel{}.New().INFO.String(),
-		"source":  true,
-		"format":  logger.DefaultFormat,
-		"color":   LogColor{}.New().AUTO.String(),
-	}
-	//nolint:errcheck // default config load at path cannot fail
-	cfg.LoadDefaultConfigAt(loggingDefaults, "rays.logging")
-
-	schedulerDefaults := map[string]any{
-		"enabled": true,
-		"pool":    scheduler.DefaultPoolSize,
-		"init": map[string]any{
-			"enabled":   true,
-			"exitAfter": false,
-		},
-	}
-	//nolint:errcheck // default config load at path cannot fail
-	cfg.LoadDefaultConfigAt(schedulerDefaults, "rays.scheduler")
+	//nolint:errcheck // default embedded config FS cannot fail before initialization
+	cfg.AddDefaultConfigFS(autoconfig.FS)
 
 	quietLogger := logger.NewLogger()
 	quietLogger.SetLogLevel(slog.LevelError)

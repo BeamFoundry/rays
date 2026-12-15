@@ -94,6 +94,11 @@ Place your configuration files in a directory (e.g., `config/`).
 
 ```yaml
 # config/application.yaml (Loaded for everyone)
+rays:
+  profiles:
+    # Optional comma-separated list of active profiles (used when SetActiveProfiles is empty)
+    active: "dev,local"
+
 app:
   kafka:
     brokers: ["localhost:9092"]
@@ -109,12 +114,26 @@ app:
     timeout: "2000ms"
 ```
 
+### Activating Profiles (`rays.profiles.active`)
+
+Profiles can be activated in three ways, evaluated in the following precedence order (highest to lowest):
+
+1. **Programmatically via `SetActiveProfiles`**: Passing a non-empty slice to `ctx.SetActiveProfiles([]string{"prod"})` before `ctx.Initialize()` always takes precedence. Passing an empty slice (`[]string{}`) falls back to `rays.profiles.active`.
+2. **Configuration override**: `ctx.AddOverride("rays.profiles.active", "prod,eu")` (for example from CLI `--override` flags or an environment variable such as `RAYS_PROFILES_ACTIVE`) overrides any value in YAML and works even if `rays.profiles.active` is not declared in `application.yaml`. Setting an override to `""` clears the active profiles from YAML.
+3. **Base application configuration (`rays.profiles.active`)**: A comma-separated string in base application YAML files (`<name>.yaml` loaded via `AddConfigFS`, or `LoadConfig` / `LoadConfigAt`). Whitespace around commas is trimmed and duplicate or empty entries are ignored.
+
+Because `rays.profiles.active` is resolved during configuration initialization before profile files are merged, profile-specific overrides for bootstrap settings such as `rays.logging` and `rays.scheduler` take effect automatically.
+
+**NOTE:** *`rays.profiles.active` is only honored in base application configuration (and overrides). It is stripped and ignored when present in default configurations (`AddDefaultConfigFS`, `LoadDefaultConfig`, `LoadDefaultConfigAt`) or in profile-specific configurations (`<name>-<profile>.yaml`, `LoadConfigForProfile`, `LoadConfigForProfileAt`). Additionally, `AddDefaultConfigFS` only loads base files without a `-<profile>` suffix.*
+
 
 ## 3. Conditional Registration
 
 Beyond just overriding values, profiles can completely alter the architecture of your application.
 
 You can use anonymous struct parameters in your `Configuration` factories to conditionally load different Beams based on active profiles or YAML properties.
+
+`ConditionalOnProfile` accepts a comma-separated list of profile expressions via the `Name`, `Profile`, or `Profiles` struct tag. Prefix a profile name with `!` to negate it (matches when that profile is **not** active). Multiple entries are combined with **OR** semantics: for example, ``ConditionalOnProfile `Name:"p1,!p2"` `` activates the Beam if `p1` is active **or** if `p2` is not active.
 
 ```go
 // myrepo/myapp/services/cache.go
@@ -133,11 +152,11 @@ type CacheConfig struct {
     Configuration
 }
 
-// Only loads if the "local" profile is explicitly active
+// Only loads if the "local" profile is active OR the "prod" profile is NOT active,
 // and Redis is not enabled
 func (c *CacheConfig) LocalMemoryCache(
     _ struct {
-        ConditionalOnProfile  `Name:"local"`
+        ConditionalOnProfile  `Name:"local,!prod"`
         ConditionalOnProperty `Name:"redis.enabled" HavingValue:"false" MatchIfMissing:"true"`
     },
 ) *cache.Cache {

@@ -30,12 +30,30 @@ func (this *ConditionalOnProfileEvaluator) Profile() string {
 
 func (this *ConditionalOnProfileEvaluator) EvaluateBeamCondition(beam Beam, environment InitializingContext) bool {
 	this.reflectType = beam.AnnotatedType()
-	if this.Profile() == "" {
+	rawProfiles := strings.TrimSpace(this.Profile())
+	if rawProfiles == "" {
 		services.Get().Logger.Trace("Empty profile name, assuming true", "type", this.reflectType.Elem().Name())
 		return true
 	}
-	for profile := range strings.SplitSeq(this.Profile(), ",") {
-		if slices.Contains(environment.ActiveProfiles(), profile) {
+	activeProfiles := environment.ActiveProfiles()
+	for profile := range strings.SplitSeq(rawProfiles, ",") {
+		profile = strings.TrimSpace(profile)
+		if profile == "" {
+			continue
+		}
+		if negatedProfile, negated := strings.CutPrefix(profile, "!"); negated {
+			negatedProfile = strings.TrimSpace(negatedProfile)
+			if negatedProfile == "" {
+				continue
+			}
+			if !slices.Contains(activeProfiles, negatedProfile) {
+				services.Get().Logger.Trace("Negated profile not active", "type", this.reflectType.Name(), "profile", negatedProfile)
+				return true
+			}
+			services.Get().Logger.Trace("Negated profile is active", "type", this.reflectType.Name(), "profile", negatedProfile)
+			continue
+		}
+		if slices.Contains(activeProfiles, profile) {
 			services.Get().Logger.Trace("Profile found", "type", this.reflectType.Name(), "profile", profile)
 			return true
 		}
