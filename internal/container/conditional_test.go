@@ -7,8 +7,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	// . "github.com/BeamFoundry/rays/internal/container"
-
+	"github.com/BeamFoundry/rays/internal/container"
 	. "github.com/BeamFoundry/rays/pkg/core"
 	. "github.com/BeamFoundry/rays/pkg/lang"
 	. "github.com/BeamFoundry/rays/pkg/testing"
@@ -371,6 +370,38 @@ var _ = Describe("Conditional", func() {
 				AddBeamFor(&BeamPropertyInvalidBool{})
 				Expect(GetContainer().Initialize()).To(HaveOccurred())
 			})
+
+			It("validates all BeamConditional tags before short-circuiting and propagates evaluator errors directly", func() {
+				type BeamShortCircuitInvalidSecond struct {
+					Component
+					ConditionalOnProfile  `Name:"prod"`
+					ConditionalOnProperty `Name:"missing" BadTag:"nope"`
+				}
+				Expect(GetContainer().SetActiveProfiles([]string{"dev"})).NotTo(HaveOccurred())
+				AddBeamFor(&BeamShortCircuitInvalidSecond{})
+				Expect(GetContainer().Initialize()).To(HaveOccurred())
+
+				// Direct evaluator error paths.
+				type badProfileBeam struct {
+					Component
+					ConditionalOnProfile `BadTag:"x"`
+				}
+				type badPropBeam struct {
+					Component
+					ConditionalOnProperty `BadTag:"x"`
+				}
+				profileBeam := NewBeamFor(&badProfileBeam{})
+				_, err := (&container.ConditionalOnProfileEvaluator{}).EvaluateBeamCondition(profileBeam, GetContainer())
+				Expect(err).To(HaveOccurred())
+
+				propBeam := NewBeamFor(&badPropBeam{})
+				_, err = (&container.ConditionalOnPropertyEvaluator{}).EvaluateBeamCondition(propBeam, GetContainer())
+				Expect(err).To(HaveOccurred())
+
+				all := container.AllCondition([]BeamConditionEvaluator{&failingConditionEvaluator{}})
+				_, err = all.EvaluateBeamCondition(NewBeamFor(&BeamWithValue{}), GetContainer())
+				Expect(err).To(HaveOccurred())
+			})
 		})
 	})
 
@@ -398,6 +429,12 @@ var _ = Describe("Conditional", func() {
 		})
 	})
 })
+
+type failingConditionEvaluator struct{}
+
+func (this *failingConditionEvaluator) EvaluateBeamCondition(Beam, InitializingContext) (bool, Error) {
+	return false, NewError("ConditionEvalError", "synthetic condition failure")
+}
 
 type BeamEmptyProfileCondition struct {
 	Configuration

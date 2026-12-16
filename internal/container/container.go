@@ -186,6 +186,9 @@ func (this *Container) Initialize() Error {
 			services.Get().Logger.Debug("Beam scanning found beam", "type", t.String())
 			if _, err := this.AddBeamFor(t); err != nil {
 				err.LogError()
+				if err.Name() == "AnnotationTagError" || err.Name() == "AnnotationSchemaError" {
+					return err
+				}
 			}
 		}
 	}

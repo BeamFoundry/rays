@@ -37,7 +37,7 @@ func (q *QualifierEvaluator) EvaluateBeamAttribute(beam Beam) (string, Error) {
 	if err != nil {
 		return "", err
 	}
-	return vals.GetOrDefault[string](NameAttribute, ""), nil
+	return vals.GetOrDefault(NameAttribute, ""), nil
 }
 
 type ServerEvaluator struct {
@@ -54,5 +54,5 @@ func (q *ServerEvaluator) EvaluateBeamAttribute(beam Beam) (string, Error) {
 	if err != nil {
 		return "", err
 	}
-	return vals.GetOrDefault[string](NameAttribute, ""), nil
+	return vals.GetOrDefault(NameAttribute, ""), nil
 }

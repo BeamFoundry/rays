@@ -28,7 +28,7 @@ func (this *ConditionalOnProfileEvaluator) EvaluateBeamCondition(beam Beam, envi
 		return false, err
 	}
 
-	rawProfiles := strings.TrimSpace(vals.GetOrDefault[string](NameAttribute, ""))
+	rawProfiles := strings.TrimSpace(vals.GetOrDefault(NameAttribute, ""))
 	if rawProfiles == "" {
 		services.Get().Logger.Trace("Empty profile name, assuming true", "type", reflectType.Elem().Name())
 		return true, nil
@@ -77,9 +77,9 @@ func (this *ConditionalOnPropertyEvaluator) EvaluateBeamCondition(beam Beam, con
 		return false, err
 	}
 
-	name := vals.GetOrDefault[string](NameAttribute, "")
-	having := vals.GetOrDefault[string]("HavingValue", "")
-	matchIfMissing := vals.GetOrDefault[bool]("MatchIfMissing", false)
+	name := vals.GetOrDefault(NameAttribute, "")
+	having := vals.GetOrDefault("HavingValue", "")
+	matchIfMissing := vals.GetOrDefault("MatchIfMissing", false)
 
 	log := services.Get().Logger.With("beam", beam.Type(), "name", name)
 	if name == "" {
@@ -182,6 +182,11 @@ func AllCondition(conditions []BeamConditionEvaluator) BeamConditionEvaluator {
 }
 
 func (this *ConditionOnAllEvaluator) EvaluateBeamCondition(beam Beam, environment InitializingContext) (bool, Error) {
+	for _, field := range DefaultTypeCache.FindFieldsForInterface[BeamConditional](beam.AnnotatedType()) {
+		if _, err := DefaultTypeCache.ParseField(&field); err != nil {
+			return false, err
+		}
+	}
 	for _, condition := range this.conditions {
 		ok, err := condition.EvaluateBeamCondition(beam, environment)
 		if err != nil {

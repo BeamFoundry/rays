@@ -157,7 +157,7 @@ var _ = Describe("TypeCache", func() {
 				Expect(vals.Has("Value")).To(BeTrue())
 				Expect(vals.Has("Val")).To(BeFalse())
 				Expect(vals.Has("_")).To(BeFalse())
-				Expect(vals.GetOrDefault[string]("Value", "")).To(Equal(tcCase.expected))
+				Expect(vals.GetOrDefault("Value", "")).To(Equal(tcCase.expected))
 				Expect(vals.All()).To(Equal(map[string]any{"Value": tcCase.expected}))
 				raw, ok := vals.Raw("Value")
 				Expect(ok).To(BeTrue())
@@ -180,8 +180,8 @@ var _ = Describe("TypeCache", func() {
 			Expect(ok).To(BeTrue())
 			Expect(name).To(Equal("job"))
 
-			Expect(vals.GetOrDefault[bool]("Enabled", false)).To(BeTrue())
-			Expect(vals.GetOrDefault[int]("Retries", 0)).To(Equal(3))
+			Expect(vals.GetOrDefault("Enabled", false)).To(BeTrue())
+			Expect(vals.GetOrDefault("Retries", 0)).To(Equal(3))
 			Expect(vals.GetOrDefault[float64]("Ratio", 0)).To(Equal(1.5))
 			Expect(vals.GetOrDefault[time.Duration]("Timeout", 0)).To(Equal(250 * time.Millisecond))
 
@@ -207,7 +207,7 @@ var _ = Describe("TypeCache", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(vals.Present()).To(BeFalse())
 			Expect(vals.Has("Name")).To(BeFalse())
-			Expect(vals.GetOrDefault[string]("Name", "fallback")).To(Equal("fallback"))
+			Expect(vals.GetOrDefault("Name", "fallback")).To(Equal("fallback"))
 			Expect(vals.GetOptional[string]("Name").IsEmpty()).To(BeTrue())
 			Expect(vals.All()).To(BeEmpty())
 			Expect(vals.Schema()).To(BeNil())
@@ -220,7 +220,7 @@ var _ = Describe("TypeCache", func() {
 			Expect(nilVals.Has("Name")).To(BeFalse())
 			_, nilRawOk := nilVals.Raw("Name")
 			Expect(nilRawOk).To(BeFalse())
-			Expect(nilVals.GetOrDefault[string]("Name", "fallback")).To(Equal("fallback"))
+			Expect(nilVals.GetOrDefault("Name", "fallback")).To(Equal("fallback"))
 			Expect(nilVals.All()).To(BeEmpty())
 
 			fvals, ferr := tc.ParseField(nil)
@@ -249,7 +249,7 @@ var _ = Describe("TypeCache", func() {
 
 			vals, err := tc.ParseForInterface[Server](reflect.TypeFor[*host]())
 			Expect(err).NotTo(HaveOccurred())
-			Expect(vals.GetOrDefault[string]("Name", "")).To(Equal("management"))
+			Expect(vals.GetOrDefault("Name", "")).To(Equal("management"))
 
 			absent, err := tc.ParseForInterface[Server](reflect.TypeFor[*plain]())
 			Expect(err).NotTo(HaveOccurred())
@@ -346,8 +346,8 @@ var _ = Describe("TypeCache", func() {
 			}
 			vals, err := tc.Parse[sampleMultiAnnotation](reflect.TypeFor[*templated]())
 			Expect(err).NotTo(HaveOccurred())
-			Expect(vals.GetOrDefault[string]("Name", "")).To(Equal("resolved-job"))
-			Expect(vals.GetOrDefault[bool]("Enabled", false)).To(BeTrue())
+			Expect(vals.GetOrDefault("Name", "")).To(Equal("resolved-job"))
+			Expect(vals.GetOrDefault("Enabled", false)).To(BeTrue())
 			Expect(vals.GetOrDefault[time.Duration]("Timeout", 0)).To(Equal(2 * time.Second))
 
 			type missingPlaceholder struct {
@@ -365,7 +365,7 @@ var _ = Describe("TypeCache", func() {
 			}
 			dvals, derr := derived.Parse[sampleSingleAnnotation](reflect.TypeFor[*simple]())
 			Expect(derr).NotTo(HaveOccurred())
-			Expect(dvals.GetOrDefault[string]("Value", "")).To(Equal("derived:val"))
+			Expect(dvals.GetOrDefault("Value", "")).To(Equal("derived:val"))
 		})
 	})
 

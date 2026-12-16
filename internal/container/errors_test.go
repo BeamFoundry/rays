@@ -571,6 +571,19 @@ var _ = Describe("Errors", func() {
 		Expect(err).To(HaveOccurred())
 		Expect(err.Name()).To(Equal("InvalidType"))
 	})
+	It("will error without invoking Configuration factory when anonymous arg injection fails", func() {
+		cfg := &badArgScopeConfig{}
+		AddBeamFor(cfg)
+		Expect(GetContainer().Initialize()).To(HaveOccurred())
+		Expect(cfg.called).To(BeFalse())
+	})
+	It("will fail Initialize when automatic scanning encounters an AnnotationTagError", func() {
+		GetContainer().SetScanFor(reflect.TypeFor[scannedBadTagMarker]())
+		GetContainer().EnableScanning()
+		err := GetContainer().Initialize()
+		Expect(err).To(HaveOccurred())
+		Expect(err.Name()).To(Equal("AnnotationTagError"))
+	})
 })
 
 type badParentAttrConfig struct {
@@ -637,3 +650,29 @@ type nilParentProvidedBeam struct {
 	nilParentStereotype
 	IgnoreScanning
 }
+
+type badArgScopeConfig struct {
+	Configuration
+	IgnoreScanning
+	called bool
+}
+
+func (this *badArgScopeConfig) Provide(
+	_ struct {
+		BeamScopeAnnotation `Bad:"x"`
+	},
+) *BeamWithValue {
+	this.called = true
+	return &BeamWithValue{}
+}
+
+type scannedBadTagMarker interface {
+	_ScannedBadTagMarker()
+}
+
+type ScannedBadTagBeam struct {
+	scannedBadTagMarker
+	Qualifier `Name:"a" Qualifier:"b"`
+}
+
+var _, _ = any(&ScannedBadTagBeam{}).(scannedBadTagMarker)

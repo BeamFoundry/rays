@@ -84,9 +84,9 @@ func (this *ConfigurationBeamProvider) ProvideBeam(reflectType reflect.Type, con
 			md := reflect.ValueOf(instance).Method(mt.Index)
 			in := []reflect.Value{}
 			if aValue.IsValid() {
-				//nolint:errcheck // Error may be not checked as "aValue" is created by GetMethodAnnotedType
-				// and we are inside a foundry method. Injection impossibility will be detected before.
-				container.InjectMethodAnnotedValue(aValue, instance)
+				if injectErr := container.InjectMethodAnnotedValue(aValue, instance); injectErr != nil {
+					return nil, injectErr
+				}
 				in = append(in, aValue)
 			}
 			if scope == (BeamScope{}.New().PROTOTYPE) {

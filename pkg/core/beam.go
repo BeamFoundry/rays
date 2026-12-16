@@ -108,7 +108,7 @@ func NewBeamBuilder(ptr any) (*BeamBuilder, Error) {
 	} else if vals, err := DefaultTypeCache.Parse[BeamScopeAnnotation](reflectType); err != nil {
 		return nil, err
 	} else if vals.Present() {
-		if vals.GetOrDefault[string]("Name", "") == "Prototype" {
+		if vals.GetOrDefault("Name", "") == "Prototype" {
 			builder.beam.scope = BeamScope{}.New().PROTOTYPE
 		}
 	}

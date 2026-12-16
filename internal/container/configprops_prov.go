@@ -24,7 +24,7 @@ func (this *ConfigurationPropertiesBeamProvider) ProvideBeam(reflectType reflect
 	if err != nil {
 		return nil, children, err
 	}
-	path := vals.GetOrDefault[string](NameAttribute, "")
+	path := vals.GetOrDefault(NameAttribute, "")
 
 	foundry := func(context.Context) (any, Error) {
 		ptr := reflect.New(reflectType.Elem()).Interface()
