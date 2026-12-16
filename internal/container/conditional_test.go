@@ -636,6 +636,28 @@ func (this *CustomGroupedConditionEvaluator) EvaluateBeamCondition(beam Beam, en
 	return ok && val == "match", nil
 }
 
+type CustomGenericGroupedCondition[T any] interface {
+	BeamConditional
+	_CustomGenericGroupedCondition(T)
+	_Name() string
+}
+
+type CustomGenericGroupedConditionEvaluator struct {
+	CustomGenericGroupedCondition[string]
+}
+
+var _, _ = any(&CustomGenericGroupedConditionEvaluator{}).(BeamConditionEvaluator)
+
+func (this *CustomGenericGroupedConditionEvaluator) EvaluateBeamCondition(beam Beam, env InitializingContext) (bool, Error) {
+	vals, err := DefaultTypeCache.Parse[CustomGenericGroupedCondition[string]](beam.AnnotatedType())
+	if err != nil {
+		return false, err
+	}
+	key := vals.GetOrDefault("Name", "")
+	val, ok := env.ConfigValue(key)
+	return ok && val == "generic-match", nil
+}
+
 type CustomErrorCondition interface {
 	BeamConditional
 	_CustomErrorCondition()
@@ -923,6 +945,25 @@ var _ = Describe("ConditionalOnAll and ConditionalOnAny", func() {
 			Expect(GetContainer().LoadConfig(map[string]any{"app": map[string]any{"b": "true"}})).NotTo(HaveOccurred())
 			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
 			Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamNestedCNF]())).To(BeEmpty())
+
+			// Reused named group struct across sibling branches exercises shared-subgraph memoization
+			type sharedCondBranch struct {
+				ConditionalOnProfile  `Name:"eu"`
+				ConditionalOnProperty `Name:"app.c"`
+			}
+			type BeamReusedSiblingGroups struct {
+				Component
+				ConditionalOnAll[struct {
+					_ ConditionalOnAny[sharedCondBranch]
+					_ ConditionalOnAny[sharedCondBranch]
+				}]
+			}
+
+			GetContainer().Reset()
+			AddBeamFor(&BeamReusedSiblingGroups{})
+			Expect(GetContainer().SetActiveProfiles([]string{"eu"})).NotTo(HaveOccurred())
+			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+			Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamReusedSiblingGroups]())).To(HaveLen(1))
 		})
 	})
 
@@ -1091,6 +1132,23 @@ var _ = Describe("ConditionalOnAll and ConditionalOnAny", func() {
 			})).NotTo(HaveOccurred())
 			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
 			Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamCustomGrouped]())).To(BeEmpty())
+
+			// Legacy evaluator for an exported instantiated generic marker interface inside a group
+			type BeamGenericCustomGrouped struct {
+				Component
+				ConditionalOnAny[struct {
+					_ CustomGenericGroupedCondition[string] `Name:"custom.first"`
+					_ CustomGenericGroupedCondition[string] `Name:"custom.second"`
+				}]
+			}
+
+			GetContainer().Reset()
+			AddBeamFor(&BeamGenericCustomGrouped{})
+			Expect(GetContainer().LoadConfig(map[string]any{
+				"custom": map[string]any{"first": "nope", "second": "generic-match"},
+			})).NotTo(HaveOccurred())
+			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+			Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamGenericCustomGrouped]())).To(HaveLen(1))
 		})
 	})
 

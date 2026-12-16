@@ -293,6 +293,24 @@ var (
 	scopedAnnotationTypeCache  sync.Map // map[scopedAnnotationKey]reflect.Type
 )
 
+func isValidExportedIdentifier(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i, r := range name {
+		if i == 0 {
+			if !unicode.IsUpper(r) {
+				return false
+			}
+			continue
+		}
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' {
+			return false
+		}
+	}
+	return true
+}
+
 // ScopedAnnotationType returns a cached synthetic struct-pointer [reflect.Type] carrying
 // a single annotation field so legacy evaluators calling [TypeCache.Parse] or
 // [TypeCache.FindFieldWithAnnotation] on [Beam.AnnotatedType] can inspect grouped or
@@ -307,10 +325,8 @@ func (this *TypeCache) ScopedAnnotationType(field *reflect.StructField) reflect.
 	}
 	const markerFieldName = "RaysScopedMarker"
 	fieldName := "Annotation"
-	if name := field.Type.Name(); name != "" && name != markerFieldName {
-		if r, size := utf8.DecodeRuneInString(name); size > 0 && unicode.IsUpper(r) {
-			fieldName = name
-		}
+	if name := field.Type.Name(); name != markerFieldName && isValidExportedIdentifier(name) {
+		fieldName = name
 	}
 	st := reflect.StructOf([]reflect.StructField{
 		{

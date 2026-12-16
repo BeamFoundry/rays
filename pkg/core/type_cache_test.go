@@ -57,6 +57,11 @@ type mutualGroupB struct {
 	_ ConditionalOnAll[mutualGroupA]
 }
 
+type ExportedGenericCond[T any] interface {
+	BeamConditional
+	_ExportedGenericCond(T)
+}
+
 var _ = Describe("TypeCache", func() {
 	Describe("Schema analysis", func() {
 		It("builds and caches schemas following the annotation rules", func() {
@@ -676,6 +681,26 @@ var _ = Describe("TypeCache", func() {
 			_, hasFallbackName := unexportedScoped.Elem().FieldByName("Annotation")
 			Expect(hasFallbackName).To(BeTrue())
 			Expect(tc.FindFieldWithAnnotation[unexportedCond](unexportedScoped)).NotTo(BeNil())
+
+			// Exported instantiated generic interface (name contains "[" and "]") falls back
+			// to "Annotation" instead of panicking in reflect.StructOf.
+			genericScoped := tc.ScopedAnnotationType(&reflect.StructField{
+				Name: "_",
+				Type: reflect.TypeFor[ExportedGenericCond[string]](),
+			})
+			Expect(genericScoped).NotTo(BeNil())
+			_, hasGenericFallback := genericScoped.Elem().FieldByName("Annotation")
+			Expect(hasGenericFallback).To(BeTrue())
+			Expect(tc.FindFieldWithAnnotation[ExportedGenericCond[string]](genericScoped)).NotTo(BeNil())
+
+			// Unnamed interface type (empty Name) falls back to "Annotation" without panicking.
+			anonScoped := tc.ScopedAnnotationType(&reflect.StructField{
+				Name: "_",
+				Type: reflect.TypeFor[interface{ BeamConditional }](),
+			})
+			Expect(anonScoped).NotTo(BeNil())
+			_, hasAnonFallback := anonScoped.Elem().FieldByName("Annotation")
+			Expect(hasAnonFallback).To(BeTrue())
 
 			// Matching lookups
 			found := tc.FindFieldWithAnnotation[ConditionalOnProfile](scoped)

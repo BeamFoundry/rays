@@ -406,7 +406,9 @@ anonymous first-parameter struct of a `Configuration` factory method.
 - **Extensibility**: Implement custom conditionals via a `BeamConditional` marker interface + a `BeamConditionEvaluator`
   (`EvaluateBeamCondition(beam Beam, container InitializingContext) (bool, Error)`), and implement
   `FieldBeamConditionEvaluator` (`EvaluateFieldCondition(beam Beam, field *reflect.StructField, container InitializingContext) (bool, Error)`)
-  when inspecting `beam` identity or raw `reflect.StructField` metadata inside groups.
+  when inspecting `beam` identity or raw `reflect.StructField` metadata inside groups. Custom conditionals that query the
+  live registry via `InitializingContext.FindBeams` should embed `PostEventFilter` so they run in pass 2 after ordinary
+  pass-1 pruning.
 
 ### `Prototype` Scope and `Foundry[T]`
 

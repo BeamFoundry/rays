@@ -284,25 +284,35 @@ func hasPostEventInFields(fields []reflect.StructField) bool {
 	return false
 }
 
-func hasPostEventInGroups(groups []ParsedAnnotationGroup) bool {
+func hasPostEventInGroups(groups []ParsedAnnotationGroup, seen map[reflect.Type]struct{}) bool {
 	for i := range groups {
-		if hasPostEventInFields(groups[i].Fields) || hasPostEventInGroups(groups[i].Groups) {
+		groupType := groups[i].GroupType
+		if _, checked := seen[groupType]; checked {
+			continue
+		}
+		if hasPostEventInFields(groups[i].Fields) || hasPostEventInGroups(groups[i].Groups, seen) {
 			return true
 		}
+		seen[groupType] = struct{}{}
 	}
 	return false
 }
 
-func validateGroupConditionTags(groups []ParsedAnnotationGroup) Error {
+func validateGroupConditionTags(groups []ParsedAnnotationGroup, validated map[reflect.Type]struct{}) Error {
 	for i := range groups {
+		groupType := groups[i].GroupType
+		if _, ok := validated[groupType]; ok {
+			continue
+		}
 		for j := range groups[i].Fields {
 			if _, err := DefaultTypeCache.ParseField(&groups[i].Fields[j]); err != nil {
 				return err
 			}
 		}
-		if err := validateGroupConditionTags(groups[i].Groups); err != nil {
+		if err := validateGroupConditionTags(groups[i].Groups, validated); err != nil {
 			return err
 		}
+		validated[groupType] = struct{}{}
 	}
 	return nil
 }
@@ -322,7 +332,16 @@ func resolveFieldConditionEvaluator(field *reflect.StructField, groupType reflec
 	return nil, err
 }
 
-func buildGroupConditionEvaluator(group *ParsedAnnotationGroup) (BeamConditionEvaluator, Error) {
+type groupEvaluatorKey struct {
+	groupType reflect.Type
+	mode      AnnotationGroupMode
+}
+
+func buildGroupConditionEvaluator(group *ParsedAnnotationGroup, cache map[groupEvaluatorKey]BeamConditionEvaluator) (BeamConditionEvaluator, Error) {
+	key := groupEvaluatorKey{groupType: group.GroupType, mode: group.Mode}
+	if cached, ok := cache[key]; ok {
+		return cached, nil
+	}
 	var conditions []BeamConditionEvaluator
 	for i := range group.Fields {
 		eval, err := resolveFieldConditionEvaluator(&group.Fields[i], group.GroupType)
@@ -332,16 +351,20 @@ func buildGroupConditionEvaluator(group *ParsedAnnotationGroup) (BeamConditionEv
 		conditions = append(conditions, eval)
 	}
 	for i := range group.Groups {
-		nestedEval, err := buildGroupConditionEvaluator(&group.Groups[i])
+		nestedEval, err := buildGroupConditionEvaluator(&group.Groups[i], cache)
 		if err != nil {
 			return nil, err
 		}
 		conditions = append(conditions, nestedEval)
 	}
+	var eval BeamConditionEvaluator
 	if group.Mode == (AnnotationGroupMode{}.New().ANY) {
-		return AnyConditions(conditions), nil
+		eval = AnyConditions(conditions)
+	} else {
+		eval = AllConditions(conditions)
 	}
-	return AllConditions(conditions), nil
+	cache[key] = eval
+	return eval, nil
 }
 
 //nolint:revive // ignore flag parameter
@@ -353,13 +376,9 @@ func (this *Registry) GetBeamCondition(beam Beam, includePost bool) (BeamConditi
 		return nil, false, err
 	}
 	directFields := DefaultTypeCache.FindFieldsForInterface[BeamConditional](reflectType)
-	hasPost := hasPostEventInFields(directFields) || hasPostEventInGroups(groups)
+	hasPost := hasPostEventInFields(directFields) || hasPostEventInGroups(groups, map[reflect.Type]struct{}{})
 
-	if includePost && !hasPost {
-		return nil, false, nil
-	}
-
-	if err := validateGroupConditionTags(groups); err != nil {
+	if err := validateGroupConditionTags(groups, map[reflect.Type]struct{}{}); err != nil {
 		return nil, false, err
 	}
 	for i := range directFields {
@@ -369,8 +388,9 @@ func (this *Registry) GetBeamCondition(beam Beam, includePost bool) (BeamConditi
 	}
 
 	var conditions []BeamConditionEvaluator
+	groupCache := map[groupEvaluatorKey]BeamConditionEvaluator{}
 	for i := range groups {
-		groupEval, err := buildGroupConditionEvaluator(&groups[i])
+		groupEval, err := buildGroupConditionEvaluator(&groups[i], groupCache)
 		if err != nil {
 			return nil, false, err
 		}
