@@ -184,6 +184,80 @@ func (c *CacheConfig) FallbackCache(
 }
 ```
 
+### Grouping Conditions (`ConditionalOnAll` and `ConditionalOnAny`)
+
+By default, embedding multiple `BeamConditional` markers directly on a Beam struct (or a `Configuration` factory method's anonymous struct parameter) combines them with logical **AND** — every condition must match for the Beam to be registered.
+
+When you need **OR** semantics, repeated conditions of the same type, or nested boolean expressions, use the generic group markers `ConditionalOnAll[T]` (logical **AND**) and `ConditionalOnAny[T]` (logical **OR**), passing an anonymous struct type `T` whose fields declare the member conditions:
+
+- **`ConditionalOnAll[T]`**: matches only when **all** conditions declared in `T` evaluate to `true`.
+- **`ConditionalOnAny[T]`**: matches when **at least one** condition declared in `T` evaluates to `true`.
+
+Both markers work on any `Stereotype` struct (`Component`, `Service`, `Configuration`, etc.) as well as inside `Configuration` factory method anonymous parameter structs (preserving `Configuration` parent-to-child inheritance when a method has no anonymous parameter struct).
+
+#### Repeating Conditions and Combining with Top-Level Conditionals
+
+Because Go does not allow embedding the same interface type anonymously twice in a struct, fields inside `T` may be embedded anonymously **or** declared with a blank (`_`) or custom field name. You can also combine one or more groups (using blank `_` fields if you need multiple groups of the same kind) with direct top-level `BeamConditional` markers — all top-level groups and direct conditions are combined with logical **AND**:
+
+```go
+// Loads when the "dev" profile is active AND either "app.cache.local" OR "app.cache.mock" is enabled.
+type DevCacheService struct {
+    Service
+    ConditionalOnProfile `Name:"dev"`
+    ConditionalOnAny[struct {
+        _ ConditionalOnProperty `Name:"app.cache.local"`
+        _ ConditionalOnProperty `Name:"app.cache.mock"`
+    }]
+}
+```
+
+#### Nested Boolean Expressions
+
+`ConditionalOnAll` and `ConditionalOnAny` can be nested arbitrarily to express compound conditions such as `(A OR B) AND (C OR D)`:
+
+```go
+// Loads when (app.feature.v1 OR app.feature.v2) AND (profile "eu" OR app.region.override)
+type RegionalFeatureService struct {
+    Service
+    ConditionalOnAll[struct {
+        _ ConditionalOnAny[struct {
+            _ ConditionalOnProperty `Name:"app.feature.v1"`
+            _ ConditionalOnProperty `Name:"app.feature.v2"`
+        }]
+        _ ConditionalOnAny[struct {
+            ConditionalOnProfile  `Name:"eu"`
+            ConditionalOnProperty `Name:"app.region.override"`
+        }]
+    }]
+}
+```
+
+#### Using `ConditionalOnMissingBeam` Inside Groups
+
+If any condition anywhere inside a `ConditionalOnAll` or `ConditionalOnAny` group implements `PostEventFilter` (such as `ConditionalOnMissingBeam`), evaluation of the entire Beam is automatically deferred to the second conditional filtering pass so fallback checks always observe the surviving Beams from pass 1:
+
+```go
+// Registers a fallback cache if no other *cache.Cache survived pass 1,
+// OR unconditionally when the "force-fallback" profile is active.
+func (c *CacheConfig) FallbackOrForcedCache(
+    _ struct {
+        ConditionalOnAny[struct {
+            ConditionalOnProfile `Name:"force-fallback"`
+            ConditionalOnMissingBeam
+        }]
+    },
+) *cache.Cache {
+    return &cache.Cache{type: "noop"}
+}
+```
+
+#### Validation, Empty Groups, and Custom Evaluators
+
+- **Upfront tag validation**: All struct tags on both direct and grouped conditions are validated before evaluation starts, so short-circuiting in `ConditionalOnAll` or `ConditionalOnAny` never hides malformed struct tags.
+- **Strict group schema**: Group fields themselves do not accept struct tags (`AnnotationTagError`), `T` must be a struct, and every field inside `T` must implement `BeamConditional` or be a nested `ConditionalOnAll` / `ConditionalOnAny` group (`AnnotationSchemaError`).
+- **Empty groups**: Empty groups (such as `ConditionalOnAll[struct{}]` or `ConditionalOnAny[struct{}]`) are ignored as if they were not declared.
+- **Custom evaluators**: Existing `BeamConditionEvaluator` implementations work inside `ConditionalOnAll` and `ConditionalOnAny` out of the box. Custom evaluators can also optionally implement `FieldBeamConditionEvaluator` (`EvaluateFieldCondition(beam Beam, field *reflect.StructField, container InitializingContext) (bool, Error)`) to inspect the condition's `reflect.StructField` directly.
+
 ## 4. The Application Entrypoint
 
 In your `main.go`, you bring it all together: set the active profiles, load the configuration using a filesystem object (`fs.FS`),

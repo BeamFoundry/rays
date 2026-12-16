@@ -99,6 +99,19 @@ type BeamConditionEvaluator interface {
 	EvaluateBeamCondition(beam Beam, container InitializingContext) (bool, Error)
 }
 
+// FieldBeamConditionEvaluator is an optional extension of [BeamConditionEvaluator] that evaluates
+// a [BeamConditional] directly from its [reflect.StructField] (including struct tags).
+//
+// Implementing this interface allows an evaluator to handle repeated, blank-named, or grouped
+// conditions (such as inside [ConditionalOnAll] or [ConditionalOnAny]) directly without requiring
+// a synthesized wrapper type.
+type FieldBeamConditionEvaluator interface {
+	BeamConditionEvaluator
+
+	// EvaluateFieldCondition() evaluates the condition represented by field on beam.
+	EvaluateFieldCondition(beam Beam, field *reflect.StructField, container InitializingContext) (bool, Error)
+}
+
 // BeamPostConstruct represents an interface with a PostConstruct function for a [Beam].
 type BeamPostConstruct interface {
 	// PostConstruct() is the function a Stereotyped struct can implement and the

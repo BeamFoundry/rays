@@ -322,3 +322,21 @@ type ScheduledTask interface {
 type InitializingTask interface {
 	_InitializingTask()
 }
+
+// AnnotationGroup is a base marker interface for grouping annotations of type T
+// inside a struct type parameter.
+type AnnotationGroup[T any] interface {
+	_AnnotationGroup(T)
+}
+
+// All is an [AnnotationGroup] marker indicating that all member annotations of type T must match (logical AND).
+type All[T any] interface {
+	AnnotationGroup[T]
+	_All(T)
+}
+
+// Any is an [AnnotationGroup] marker indicating that at least one member annotation of type T must match (logical OR).
+type Any[T any] interface {
+	AnnotationGroup[T]
+	_Any(T)
+}

@@ -398,9 +398,17 @@ var _ = Describe("Conditional", func() {
 				_, err = (&container.ConditionalOnPropertyEvaluator{}).EvaluateBeamCondition(propBeam, GetContainer())
 				Expect(err).To(HaveOccurred())
 
-				all := container.AllCondition([]BeamConditionEvaluator{&failingConditionEvaluator{}})
+				all := container.AllConditions([]BeamConditionEvaluator{&failingConditionEvaluator{}})
 				_, err = all.EvaluateBeamCondition(NewBeamFor(&BeamWithValue{}), GetContainer())
 				Expect(err).To(HaveOccurred())
+
+				anyEval := container.AnyConditions([]BeamConditionEvaluator{&failingConditionEvaluator{}})
+				_, err = anyEval.EvaluateBeamCondition(NewBeamFor(&BeamWithValue{}), GetContainer())
+				Expect(err).To(HaveOccurred())
+
+				emptyAnyOk, err := container.AnyConditions(nil).EvaluateBeamCondition(NewBeamFor(&BeamWithValue{}), GetContainer())
+				Expect(err).NotTo(HaveOccurred())
+				Expect(emptyAnyOk).To(BeFalse())
 			})
 		})
 	})
@@ -603,5 +611,527 @@ var _ = Describe("CGO", func() {
 		Expect(cgo).To(HaveLen(1))
 		nocgo := GetContainer().FindBeams(reflect.TypeFor[*BeamOnNoCGO]())
 		Expect(nocgo).To(BeEmpty())
+	})
+})
+
+type CustomGroupedCondition interface {
+	BeamConditional
+	_CustomGroupedCondition()
+	_Name() string
+}
+
+type CustomGroupedConditionEvaluator struct {
+	CustomGroupedCondition
+}
+
+var _, _ = any(&CustomGroupedConditionEvaluator{}).(BeamConditionEvaluator)
+
+func (this *CustomGroupedConditionEvaluator) EvaluateBeamCondition(beam Beam, env InitializingContext) (bool, Error) {
+	vals, err := DefaultTypeCache.Parse[CustomGroupedCondition](beam.AnnotatedType())
+	if err != nil {
+		return false, err
+	}
+	key := vals.GetOrDefault("Name", "")
+	val, ok := env.ConfigValue(key)
+	return ok && val == "match", nil
+}
+
+type CustomErrorCondition interface {
+	BeamConditional
+	_CustomErrorCondition()
+}
+
+type CustomErrorConditionEvaluator struct {
+	CustomErrorCondition
+}
+
+var _, _ = any(&CustomErrorConditionEvaluator{}).(BeamConditionEvaluator)
+
+func (this *CustomErrorConditionEvaluator) EvaluateBeamCondition(_ Beam, _ InitializingContext) (bool, Error) {
+	return false, NewError("CustomEvalError", "synthetic evaluator error")
+}
+
+type ChildErrorConditionConfig struct {
+	Configuration
+}
+
+func (this *ChildErrorConditionConfig) FailingChild(
+	_ struct {
+		CustomErrorCondition
+	},
+) *BeamWithValue {
+	return (&BeamWithValue{}).WithValue("never")
+}
+
+type ChildMalformedGroupConfig struct {
+	Configuration
+}
+
+func (this *ChildMalformedGroupConfig) BadGroupChild(
+	_ struct {
+		ConditionalOnAny[int]
+	},
+) *BeamWithValue {
+	return (&BeamWithValue{}).WithValue("never")
+}
+
+type GroupConfigParent struct {
+	Configuration
+	ConditionalOnAny[struct {
+		ConditionalOnProfile  `Name:"dev"`
+		ConditionalOnProperty `Name:"app.mock"`
+	}]
+}
+
+func (this *GroupConfigParent) InheritedBeam() *BeamWithValue {
+	return (&BeamWithValue{}).WithValue("inherited")
+}
+
+type GroupConfigMethod struct {
+	Configuration
+}
+
+func (this *GroupConfigMethod) ConditionalChild(
+	_ struct {
+		ConditionalOnAny[struct {
+			ConditionalOnProfile  `Name:"dev"`
+			ConditionalOnProperty `Name:"app.method"`
+		}]
+	},
+) *BeamWithValue {
+	return (&BeamWithValue{}).WithValue("method")
+}
+
+type MissingBeamAnyConfig struct {
+	Configuration
+}
+
+func (this *MissingBeamAnyConfig) PrimaryImpl(
+	_ struct {
+		ConditionalOnProfile `Name:"primary"`
+	},
+) *BeamWithValue {
+	return (&BeamWithValue{}).WithValue("primary")
+}
+
+func (this *MissingBeamAnyConfig) FallbackOrForced(
+	_ struct {
+		ConditionalOnAny[struct {
+			ConditionalOnProfile `Name:"force-fallback"`
+			ConditionalOnMissingBeam
+		}]
+	},
+) *BeamWithValue {
+	return (&BeamWithValue{}).WithValue("fallback")
+}
+
+type MissingBeamAllConfig struct {
+	Configuration
+}
+
+func (this *MissingBeamAllConfig) PrimaryImpl(
+	_ struct {
+		ConditionalOnProfile `Name:"primary"`
+	},
+) *BeamWithValue {
+	return (&BeamWithValue{}).WithValue("primary")
+}
+
+func (this *MissingBeamAllConfig) DevFallback(
+	_ struct {
+		ConditionalOnAll[struct {
+			ConditionalOnProfile `Name:"dev"`
+			ConditionalOnMissingBeam
+		}]
+	},
+) *BeamWithValue {
+	return (&BeamWithValue{}).WithValue("dev-fallback")
+}
+
+var _ = Describe("ConditionalOnAll and ConditionalOnAny", func() {
+	Describe("ConditionalOnAny", func() {
+		type BeamAnyProfileOrProp struct {
+			Component
+			ConditionalOnAny[struct {
+				ConditionalOnProfile  `Name:"dev"`
+				ConditionalOnProperty `Name:"app.enabled"`
+			}]
+		}
+
+		It("accepts when only the first condition matches", func() {
+			AddBeamFor(&BeamAnyProfileOrProp{})
+			Expect(GetContainer().SetActiveProfiles([]string{"dev"})).NotTo(HaveOccurred())
+			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+			Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamAnyProfileOrProp]())).To(HaveLen(1))
+		})
+
+		It("accepts when only the second condition matches", func() {
+			AddBeamFor(&BeamAnyProfileOrProp{})
+			Expect(GetContainer().LoadConfig(map[string]any{"app": map[string]any{"enabled": "true"}})).NotTo(HaveOccurred())
+			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+			Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamAnyProfileOrProp]())).To(HaveLen(1))
+		})
+
+		It("rejects when no condition in ConditionalOnAny matches", func() {
+			AddBeamFor(&BeamAnyProfileOrProp{})
+			Expect(GetContainer().SetActiveProfiles([]string{"prod"})).NotTo(HaveOccurred())
+			Expect(GetContainer().LoadConfig(map[string]any{"app": map[string]any{"enabled": "false"}})).NotTo(HaveOccurred())
+			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+			Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamAnyProfileOrProp]())).To(BeEmpty())
+		})
+
+		It("supports repeating the same condition type via blank fields", func() {
+			type BeamRepeatedPropAny struct {
+				Component
+				ConditionalOnAny[struct {
+					_ ConditionalOnProperty `Name:"app.a"`
+					_ ConditionalOnProperty `Name:"app.b"`
+				}]
+			}
+
+			AddBeamFor(&BeamRepeatedPropAny{})
+			Expect(GetContainer().LoadConfig(map[string]any{"app": map[string]any{"a": "false", "b": "true"}})).NotTo(HaveOccurred())
+			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+			Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamRepeatedPropAny]())).To(HaveLen(1))
+
+			GetContainer().Reset()
+			AddBeamFor(&BeamRepeatedPropAny{})
+			Expect(GetContainer().LoadConfig(map[string]any{"app": map[string]any{"a": "false", "b": "false"}})).NotTo(HaveOccurred())
+			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+			Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamRepeatedPropAny]())).To(BeEmpty())
+		})
+	})
+
+	Describe("ConditionalOnAll", func() {
+		type BeamAllRepeatedProps struct {
+			Component
+			ConditionalOnAll[struct {
+				_ ConditionalOnProperty `Name:"app.a"`
+				_ ConditionalOnProperty `Name:"app.b"`
+			}]
+		}
+
+		It("accepts only when all grouped conditions match", func() {
+			AddBeamFor(&BeamAllRepeatedProps{})
+			Expect(GetContainer().LoadConfig(map[string]any{"app": map[string]any{"a": "true", "b": "true"}})).NotTo(HaveOccurred())
+			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+			Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamAllRepeatedProps]())).To(HaveLen(1))
+
+			GetContainer().Reset()
+			AddBeamFor(&BeamAllRepeatedProps{})
+			Expect(GetContainer().LoadConfig(map[string]any{"app": map[string]any{"a": "true", "b": "false"}})).NotTo(HaveOccurred())
+			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+			Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamAllRepeatedProps]())).To(BeEmpty())
+		})
+	})
+
+	Describe("Combining groups with top-level BeamConditional and nesting", func() {
+		type BeamGroupAndDirect struct {
+			Component
+			ConditionalOnAny[struct {
+				_ ConditionalOnProperty `Name:"app.a"`
+				_ ConditionalOnProperty `Name:"app.b"`
+			}]
+			ConditionalOnProfile `Name:"dev"`
+		}
+
+		It("requires both the group and top-level BeamConditional to pass", func() {
+			// Group passes, top-level passes -> accepted
+			AddBeamFor(&BeamGroupAndDirect{})
+			Expect(GetContainer().SetActiveProfiles([]string{"dev"})).NotTo(HaveOccurred())
+			Expect(GetContainer().LoadConfig(map[string]any{"app": map[string]any{"b": "true"}})).NotTo(HaveOccurred())
+			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+			Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamGroupAndDirect]())).To(HaveLen(1))
+
+			// Group passes, top-level fails -> rejected
+			GetContainer().Reset()
+			AddBeamFor(&BeamGroupAndDirect{})
+			Expect(GetContainer().SetActiveProfiles([]string{"prod"})).NotTo(HaveOccurred())
+			Expect(GetContainer().LoadConfig(map[string]any{"app": map[string]any{"b": "true"}})).NotTo(HaveOccurred())
+			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+			Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamGroupAndDirect]())).To(BeEmpty())
+
+			// Group fails, top-level passes -> rejected
+			GetContainer().Reset()
+			AddBeamFor(&BeamGroupAndDirect{})
+			Expect(GetContainer().SetActiveProfiles([]string{"dev"})).NotTo(HaveOccurred())
+			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+			Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamGroupAndDirect]())).To(BeEmpty())
+		})
+
+		It("supports nested ConditionalOnAny inside ConditionalOnAll and vice versa", func() {
+			type BeamNestedCNF struct {
+				Component
+				ConditionalOnAll[struct {
+					_ ConditionalOnAny[struct {
+						_ ConditionalOnProperty `Name:"app.a"`
+						_ ConditionalOnProperty `Name:"app.b"`
+					}]
+					_ ConditionalOnAny[struct {
+						ConditionalOnProfile  `Name:"eu"`
+						ConditionalOnProperty `Name:"app.c"`
+					}]
+				}]
+			}
+
+			// (a=false || b=true) && (eu=true || c=false) -> true
+			AddBeamFor(&BeamNestedCNF{})
+			Expect(GetContainer().SetActiveProfiles([]string{"eu"})).NotTo(HaveOccurred())
+			Expect(GetContainer().LoadConfig(map[string]any{"app": map[string]any{"b": "true"}})).NotTo(HaveOccurred())
+			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+			Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamNestedCNF]())).To(HaveLen(1))
+
+			// (a=false || b=true) && (eu=false || c=false) -> false
+			GetContainer().Reset()
+			AddBeamFor(&BeamNestedCNF{})
+			Expect(GetContainer().LoadConfig(map[string]any{"app": map[string]any{"b": "true"}})).NotTo(HaveOccurred())
+			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+			Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamNestedCNF]())).To(BeEmpty())
+		})
+	})
+
+	Describe("Empty groups", func() {
+		It("ignores empty groups as if they were not defined", func() {
+			type BeamEmptyAny struct {
+				Component
+				ConditionalOnAny[struct{}]
+			}
+			type BeamEmptyAll struct {
+				Component
+				ConditionalOnAll[struct{}]
+			}
+			type BeamEmptyAnyWithProfile struct {
+				Component
+				ConditionalOnAny[struct{}]
+				ConditionalOnProfile `Name:"dev"`
+			}
+
+			AddBeamFor(&BeamEmptyAny{})
+			AddBeamFor(&BeamEmptyAll{})
+			AddBeamFor(&BeamEmptyAnyWithProfile{})
+			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+
+			Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamEmptyAny]())).To(HaveLen(1))
+			Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamEmptyAll]())).To(HaveLen(1))
+			Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamEmptyAnyWithProfile]())).To(BeEmpty())
+
+			GetContainer().Reset()
+			AddBeamFor(&BeamEmptyAnyWithProfile{})
+			Expect(GetContainer().SetActiveProfiles([]string{"dev"})).NotTo(HaveOccurred())
+			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+			Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamEmptyAnyWithProfile]())).To(HaveLen(1))
+		})
+	})
+
+	Describe("PostEventFilter inside groups", func() {
+		It("defers ConditionalOnMissingBeam inside ConditionalOnAny to pass 2", func() {
+			// Primary active, force-fallback inactive -> only primary registered
+			AddBeamFor(&MissingBeamAnyConfig{})
+			Expect(GetContainer().SetActiveProfiles([]string{"primary"})).NotTo(HaveOccurred())
+			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+			beams := GetContainer().FindBeams(reflect.TypeFor[*BeamWithValue]())
+			Expect(beams).To(HaveLen(1))
+			Expect(GetBeamDefaultInstance[*BeamWithValue]().GetValue()).To(Equal("primary"))
+
+			// Primary inactive, force-fallback inactive -> fallback registered because primary was removed in pass 1
+			GetContainer().Reset()
+			AddBeamFor(&MissingBeamAnyConfig{})
+			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+			beams = GetContainer().FindBeams(reflect.TypeFor[*BeamWithValue]())
+			Expect(beams).To(HaveLen(1))
+			Expect(GetBeamDefaultInstance[*BeamWithValue]().GetValue()).To(Equal("fallback"))
+
+			// Both primary and force-fallback active -> both registered because profile branch of Any matches
+			GetContainer().Reset()
+			AddBeamFor(&MissingBeamAnyConfig{})
+			Expect(GetContainer().SetActiveProfiles([]string{"primary", "force-fallback"})).NotTo(HaveOccurred())
+			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+			beams = GetContainer().FindBeams(reflect.TypeFor[*BeamWithValue]())
+			Expect(beams).To(HaveLen(2))
+		})
+
+		It("defers ConditionalOnMissingBeam inside ConditionalOnAll to pass 2", func() {
+			// dev active, primary inactive -> dev-fallback registered
+			AddBeamFor(&MissingBeamAllConfig{})
+			Expect(GetContainer().SetActiveProfiles([]string{"dev"})).NotTo(HaveOccurred())
+			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+			beams := GetContainer().FindBeams(reflect.TypeFor[*BeamWithValue]())
+			Expect(beams).To(HaveLen(1))
+			Expect(GetBeamDefaultInstance[*BeamWithValue]().GetValue()).To(Equal("dev-fallback"))
+
+			// dev and primary both active -> dev-fallback rejected by ConditionalOnMissingBeam
+			GetContainer().Reset()
+			AddBeamFor(&MissingBeamAllConfig{})
+			Expect(GetContainer().SetActiveProfiles([]string{"dev", "primary"})).NotTo(HaveOccurred())
+			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+			beams = GetContainer().FindBeams(reflect.TypeFor[*BeamWithValue]())
+			Expect(beams).To(HaveLen(1))
+			Expect(GetBeamDefaultInstance[*BeamWithValue]().GetValue()).To(Equal("primary"))
+		})
+	})
+
+	Describe("Configuration parent and method annotations", func() {
+		It("applies ConditionalOnAny on Configuration parent and inherits to child methods", func() {
+			AddBeamFor(&GroupConfigParent{})
+			Expect(GetContainer().LoadConfig(map[string]any{"app": map[string]any{"mock": "true"}})).NotTo(HaveOccurred())
+			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+			Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamWithValue]())).To(HaveLen(1))
+
+			GetContainer().Reset()
+			AddBeamFor(&GroupConfigParent{})
+			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+			Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamWithValue]())).To(BeEmpty())
+		})
+
+		It("applies ConditionalOnAny on Configuration method anonymous struct", func() {
+			AddBeamFor(&GroupConfigMethod{})
+			Expect(GetContainer().LoadConfig(map[string]any{"app": map[string]any{"method": "true"}})).NotTo(HaveOccurred())
+			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+			Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamWithValue]())).To(HaveLen(1))
+
+			GetContainer().Reset()
+			AddBeamFor(&GroupConfigMethod{})
+			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+			Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamWithValue]())).To(BeEmpty())
+		})
+	})
+
+	Describe("Custom BeamConditionEvaluator compatibility", func() {
+		It("evaluates legacy BeamConditionEvaluators inside ConditionalOnAny with repeated fields", func() {
+			type BeamCustomGrouped struct {
+				Component
+				ConditionalOnAny[struct {
+					_ CustomGroupedCondition `Name:"custom.first"`
+					_ CustomGroupedCondition `Name:"custom.second"`
+				}]
+			}
+
+			AddBeamFor(&BeamCustomGrouped{})
+			Expect(GetContainer().LoadConfig(map[string]any{
+				"custom": map[string]any{"first": "nope", "second": "match"},
+			})).NotTo(HaveOccurred())
+			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+			Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamCustomGrouped]())).To(HaveLen(1))
+
+			GetContainer().Reset()
+			AddBeamFor(&BeamCustomGrouped{})
+			Expect(GetContainer().LoadConfig(map[string]any{
+				"custom": map[string]any{"first": "nope", "second": "nope"},
+			})).NotTo(HaveOccurred())
+			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+			Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamCustomGrouped]())).To(BeEmpty())
+		})
+	})
+
+	Describe("Validation before short-circuiting", func() {
+		It("fails initialization on invalid tags inside ConditionalOnAny even if first condition matches", func() {
+			type BeamAnyInvalidSecondTag struct {
+				Component
+				ConditionalOnAny[struct {
+					ConditionalOnProfile  `Name:"dev"`
+					ConditionalOnProperty `Name:"app.x" BadTag:"nope"`
+				}]
+			}
+
+			AddBeamFor(&BeamAnyInvalidSecondTag{})
+			Expect(GetContainer().SetActiveProfiles([]string{"dev"})).NotTo(HaveOccurred())
+			Expect(GetContainer().Initialize()).To(HaveOccurred())
+		})
+
+		It("fails initialization on invalid tags inside ConditionalOnAll even if first condition fails", func() {
+			type BeamAllInvalidSecondTag struct {
+				Component
+				ConditionalOnAll[struct {
+					ConditionalOnProfile  `Name:"prod"`
+					ConditionalOnProperty `Name:"app.x" BadTag:"nope"`
+				}]
+			}
+
+			AddBeamFor(&BeamAllInvalidSecondTag{})
+			Expect(GetContainer().SetActiveProfiles([]string{"dev"})).NotTo(HaveOccurred())
+			Expect(GetContainer().Initialize()).To(HaveOccurred())
+		})
+
+		It("fails initialization on malformed group annotations", func() {
+			type BeamTaggedGroup struct { //nolint:tagliatelle // intentional invalid tag on generic group field
+				Component
+				ConditionalOnAny[struct {
+					ConditionalOnProfile `Name:"dev"`
+				}] `Name:"bad"`
+			}
+			type BeamNonStructGroup struct {
+				Component
+				ConditionalOnAll[int]
+			}
+			type BeamBadMemberGroup struct {
+				Component
+				ConditionalOnAny[struct {
+					Name string
+				}]
+			}
+			type BeamNestedBadTag struct {
+				Component
+				ConditionalOnAll[struct {
+					ConditionalOnAny[struct {
+						ConditionalOnProperty `Name:"app.x" BadTag:"nope"`
+					}]
+				}]
+			}
+			type cyclicMembers struct {
+				_ ConditionalOnAll[cyclicMembers]
+			}
+			type BeamCyclicGroup struct {
+				Component
+				ConditionalOnAll[cyclicMembers]
+			}
+
+			AddBeamFor(&BeamTaggedGroup{})
+			Expect(GetContainer().Initialize()).To(HaveOccurred())
+
+			GetContainer().Reset()
+			AddBeamFor(&BeamNonStructGroup{})
+			Expect(GetContainer().Initialize()).To(HaveOccurred())
+
+			GetContainer().Reset()
+			AddBeamFor(&BeamBadMemberGroup{})
+			Expect(GetContainer().Initialize()).To(HaveOccurred())
+
+			GetContainer().Reset()
+			AddBeamFor(&BeamNestedBadTag{})
+			Expect(GetContainer().Initialize()).To(HaveOccurred())
+
+			GetContainer().Reset()
+			AddBeamFor(&BeamCyclicGroup{})
+			Expect(GetContainer().Initialize()).To(HaveOccurred())
+
+			GetContainer().Reset()
+			AddBeamFor(&ChildMalformedGroupConfig{})
+			Expect(GetContainer().Initialize()).To(HaveOccurred())
+		})
+
+		It("propagates runtime evaluator errors on parent and child beams and skips groups with no evaluators", func() {
+			type BeamParentEvalError struct {
+				Component
+				CustomErrorCondition
+			}
+			type BeamGroupWithoutEvaluator struct {
+				Component
+				ConditionalOnAny[struct {
+					ConditionalEmpty
+				}]
+			}
+
+			AddBeamFor(&BeamParentEvalError{})
+			Expect(GetContainer().Initialize()).To(HaveOccurred())
+
+			GetContainer().Reset()
+			AddBeamFor(&ChildErrorConditionConfig{})
+			Expect(GetContainer().Initialize()).To(HaveOccurred())
+
+			GetContainer().Reset()
+			AddBeamFor(&BeamGroupWithoutEvaluator{})
+			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+			Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamGroupWithoutEvaluator]())).To(HaveLen(1))
+		})
 	})
 })
