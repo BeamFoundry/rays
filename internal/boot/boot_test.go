@@ -820,6 +820,33 @@ var _ = Describe("BootLoader", func() {
 			}, "rays.localization.messages")).NotTo(HaveOccurred())
 			Expect(bl.Boot()).To(HaveOccurred())
 
+			// Malformed template in rays.localization.messages fails during verification load
+			bl.Reset()
+			Expect(bl.LoadConfigAt(map[string]any{
+				"en": map[string]any{
+					"translation": map[string]any{
+						"rays.broken": "Hello {0",
+					},
+				},
+			}, "rays.localization.messages")).NotTo(HaveOccurred())
+			Expect(bl.Boot()).To(HaveOccurred())
+
+			// Localized messages registration failure seam on the target bundle
+			bl.Reset()
+			Expect(bl.LoadConfigAt(map[string]any{
+				"en": map[string]any{
+					"translation": map[string]any{
+						"rays.ok": "Hello",
+					},
+				},
+			}, "rays.localization.messages")).NotTo(HaveOccurred())
+			restoreMsgs := boot.SetLoadLocalizedMessages(func(_ i18n.LocaleMessageBundle, _ i18n.LocalizedMessages) error {
+				return errors.New("message registration failed")
+			})
+			DeferCleanup(restoreMsgs)
+			Expect(bl.Boot()).To(HaveOccurred())
+			restoreMsgs()
+
 			// Validation translation registration failure seam
 			bl.Reset()
 			restore := boot.SetLoadValidationTranslation(func(_ i18n.LocaleMessageBundle, _ i18n.ValidationTranslationFunction) error {

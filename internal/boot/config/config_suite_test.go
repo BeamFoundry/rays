@@ -3168,7 +3168,7 @@ var _ = Describe("config", func() {
 				return field.Name
 			})
 			Expect(ms.DefaultMessageBundle().LoadValidationTranslation(frtranslations.RegisterDefaultTranslations)).NotTo(HaveOccurred())
-			ms.DefaultMessageBundle().AddTranslation("fields.book.pages", "Pages")
+			Expect(ms.DefaultMessageBundle().AddTranslation("fields.book.pages", "Pages")).To(Succeed())
 			customValidator := i18n.DefaultMessageSourceValidator{}.New(holder, ms)
 
 			c := config.NewConfigFor(map[string]any{"pages": 0})

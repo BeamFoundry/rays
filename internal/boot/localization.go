@@ -21,6 +21,12 @@ var loadValidationTranslation = func(bundle i18n.LocaleMessageBundle, fn i18n.Va
 	return bundle.LoadValidationTranslation(fn)
 }
 
+// loadLocalizedMessages delegates localized message registration onto a bundle.
+// Declared as a package variable to allow deterministic failure-path testing.
+var loadLocalizedMessages = func(bundle i18n.LocaleMessageBundle, msgs i18n.LocalizedMessages) error {
+	return bundle.LoadLocalizedMessages(msgs)
+}
+
 // Locale represents a configurable native-case locale identifier (for example,
 // "en", "fr", "fr_FR", "pt_BR", or "zh_Hant_TW") validated against [locales.FindLocale].
 type Locale string
@@ -262,12 +268,16 @@ func buildLocalization(defaultLocale Locale, props *LocalizationProperties) (loc
 			}
 			msgs := props.messages[locName]
 			verifySource := i18n.DefaultMessageSource{}.New(loc)
-			verifySource.DefaultMessageBundle().LoadLocalizedMessages(msgs)
+			if err := verifySource.DefaultMessageBundle().LoadLocalizedMessages(msgs); err != nil {
+				return localizationBundle{}, NewErrorFrom(err)
+			}
 			if err := verifySource.UniversalTranslator().VerifyTranslations(); err != nil {
 				return localizationBundle{}, NewErrorFrom(err)
 			}
 			bundle := ms.NewMessageBundle(loc)
-			bundle.LoadLocalizedMessages(msgs)
+			if err := loadLocalizedMessages(bundle, msgs); err != nil {
+				return localizationBundle{}, NewErrorFrom(err)
+			}
 		}
 	}
 
