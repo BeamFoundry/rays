@@ -43,14 +43,18 @@ func (this *LocalizationConfig) PostConstruct() Error {
 	if err := bundle.LoadValidationTranslation(ValidationTranslations.EN); err != nil {
 		return NewErrorFrom(err)
 	}
-	bundle.LoadLocalizedMessages(this.localizations.messages["en"])
+	if err := bundle.LoadLocalizedMessages(this.localizations.messages["en"]); err != nil {
+		return NewErrorFrom(err)
+	}
 
 	bundle = this.messageSource.NewMessageBundle(Locales.FR)
 
 	if err := bundle.LoadValidationTranslation(ValidationTranslations.FR); err != nil {
 		return NewErrorFrom(err)
 	}
-	bundle.LoadLocalizedMessages(this.localizations.messages["fr"])
+	if err := bundle.LoadLocalizedMessages(this.localizations.messages["fr"]); err != nil {
+		return NewErrorFrom(err)
+	}
 
 	return nil
 }

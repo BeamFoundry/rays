@@ -41,14 +41,18 @@ func (this *LocalizationConfig) MessageSource() (MessageSource, Error) {
 	if err := bundle.LoadValidationTranslation(ValidationTranslations.EN); err != nil {
 		return nil, NewErrorFrom(err)
 	}
-	bundle.LoadLocalizedMessages(this.localizations.messages["en"])
+	if err := bundle.LoadLocalizedMessages(this.localizations.messages["en"]); err != nil {
+		return nil, NewErrorFrom(err)
+	}
 
 	bundle = messageSource.NewMessageBundle(Locales.FR)
 
 	if err := bundle.LoadValidationTranslation(ValidationTranslations.FR); err != nil {
 		return nil, NewErrorFrom(err)
 	}
-	bundle.LoadLocalizedMessages(this.localizations.messages["fr"])
+	if err := bundle.LoadLocalizedMessages(this.localizations.messages["fr"]); err != nil {
+		return nil, NewErrorFrom(err)
+	}
 	return messageSource, nil
 }
 
@@ -307,5 +311,27 @@ var _ = Describe("Locales", func() {
 		Expect(msg["email"]).To(Equal("'Email' doit être une adresse email valide"))
 		Expect(msg["emails"]).To(Equal("'Emails' doit contenir au moins 1 element"))
 		Expect(msg).To(HaveLen(5))
+	})
+	It("returns registration errors from Add* and LoadLocalizedMessages on malformed templates", func() {
+		ms := DefaultMessageSource{}.New(Locales.EN)
+		bundle := ms.DefaultMessageBundle()
+
+		Expect(bundle.AddTranslation("bad.trans", "Hello {0")).To(HaveOccurred())
+		Expect(bundle.AddCardinal("bad.cardinal", "Missing param", PluralRules.ONE)).To(HaveOccurred())
+		Expect(bundle.AddOrdinal("bad.ordinal", "Missing param", PluralRules.ONE)).To(HaveOccurred())
+		Expect(bundle.AddRange("bad.range", "Only {0}", PluralRules.OTHER)).To(HaveOccurred())
+
+		for _, badMessages := range []map[string]any{
+			{"en": map[string]any{"translation": map[string]any{"k": "Hello {0"}}},
+			{"en": map[string]any{"cardinal": map[string]any{"k": map[string]any{"ONE": "no placeholder"}}}},
+			{"en": map[string]any{"ordinal": map[string]any{"k": map[string]any{"ONE": "no placeholder"}}}},
+			{"en": map[string]any{"ranges": map[string]any{"k": map[string]any{"OTHER": "only {0}"}}}},
+		} {
+			GetContainer().Reset()
+			AddBeamFor(&LocalizationConfig{})
+			AddBeamFor(&LocalizationProperties{})
+			Expect(GetContainer().LoadConfigAt(badMessages, "localization.messages")).NotTo(HaveOccurred())
+			Expect(GetContainer().Initialize()).To(HaveOccurred())
+		}
 	})
 })

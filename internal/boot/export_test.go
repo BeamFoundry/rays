@@ -14,6 +14,16 @@ func SetLoadValidationTranslation(fn func(i18n.LocaleMessageBundle, i18n.Validat
 	}
 }
 
+// SetLoadLocalizedMessages overrides the localized message registration seam
+// for testing and returns a restore function.
+func SetLoadLocalizedMessages(fn func(i18n.LocaleMessageBundle, i18n.LocalizedMessages) error) func() {
+	prev := loadLocalizedMessages
+	loadLocalizedMessages = fn
+	return func() {
+		loadLocalizedMessages = prev
+	}
+}
+
 // TestLocalizationBundle exposes the Rays-scoped localization objects returned by [BuildLocalizationForTest].
 type TestLocalizationBundle struct {
 	Holder    i18n.LocaleContextHolder

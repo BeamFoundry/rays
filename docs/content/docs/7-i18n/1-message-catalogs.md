@@ -180,18 +180,34 @@ In addition to YAML configuration, you can register messages dynamically at runt
 bundle := messageSource.NewMessageBundle(locales.Locales.EN)
 
 // Add simple translation
-bundle.AddTranslation("alert.timeout", "Request timed out after {0} seconds")
+if err := bundle.AddTranslation("alert.timeout", "Request timed out after {0} seconds"); err != nil {
+    return err
+}
 
 // Add cardinal plural rule
-bundle.AddCardinal("items.count", "{0} item", PluralRules.ONE)
-bundle.AddCardinal("items.count", "{0} items", PluralRules.OTHER)
+if err := bundle.AddCardinal("items.count", "{0} item", PluralRules.ONE); err != nil {
+    return err
+}
+if err := bundle.AddCardinal("items.count", "{0} items", PluralRules.OTHER); err != nil {
+    return err
+}
 
 // Add ordinal plural rule
-bundle.AddOrdinal("rank", "{0}st", PluralRules.ONE)
-bundle.AddOrdinal("rank", "{0}nd", PluralRules.TWO)
-bundle.AddOrdinal("rank", "{0}rd", PluralRules.FEW)
-bundle.AddOrdinal("rank", "{0}th", PluralRules.OTHER)
+if err := bundle.AddOrdinal("rank", "{0}st", PluralRules.ONE); err != nil {
+    return err
+}
+if err := bundle.AddOrdinal("rank", "{0}nd", PluralRules.TWO); err != nil {
+    return err
+}
+if err := bundle.AddOrdinal("rank", "{0}rd", PluralRules.FEW); err != nil {
+    return err
+}
+if err := bundle.AddOrdinal("rank", "{0}th", PluralRules.OTHER); err != nil {
+    return err
+}
 
 // Add range rule
-bundle.AddRange("delivery.days", "{0}-{1} business days", PluralRules.OTHER)
+if err := bundle.AddRange("delivery.days", "{0}-{1} business days", PluralRules.OTHER); err != nil {
+    return err
+}
 ```

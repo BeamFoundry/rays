@@ -142,7 +142,9 @@ func (this *LocalizationConfig) PostConstruct() Error {
         return NewErrorFrom(err)
     }
     if this.localizations != nil && this.localizations.messages != nil {
-        bundleEN.LoadLocalizedMessages(this.localizations.messages["en"])
+        if err := bundleEN.LoadLocalizedMessages(this.localizations.messages["en"]); err != nil {
+            return NewErrorFrom(err)
+        }
     }
 
     // 3. Configure additional bundle (French)
@@ -151,7 +153,9 @@ func (this *LocalizationConfig) PostConstruct() Error {
         return NewErrorFrom(err)
     }
     if this.localizations != nil && this.localizations.messages != nil {
-        bundleFR.LoadLocalizedMessages(this.localizations.messages["fr"])
+        if err := bundleFR.LoadLocalizedMessages(this.localizations.messages["fr"]); err != nil {
+            return NewErrorFrom(err)
+        }
     }
 
     return nil
