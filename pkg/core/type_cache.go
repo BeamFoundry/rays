@@ -305,13 +305,20 @@ func (this *TypeCache) ScopedAnnotationType(field *reflect.StructField) reflect.
 	if cached, ok := scopedAnnotationTypeCache.Load(key); ok {
 		return cached.(reflect.Type)
 	}
+	const markerFieldName = "RaysScopedMarker"
+	fieldName := "Annotation"
+	if name := field.Type.Name(); name != "" && name != markerFieldName {
+		if r, size := utf8.DecodeRuneInString(name); size > 0 && unicode.IsUpper(r) {
+			fieldName = name
+		}
+	}
 	st := reflect.StructOf([]reflect.StructField{
 		{
-			Name: "Marker",
+			Name: markerFieldName,
 			Type: scopedAnnotationMarkerType,
 		},
 		{
-			Name: "Annotation",
+			Name: fieldName,
 			Type: field.Type,
 			Tag:  field.Tag,
 		},
@@ -408,10 +415,19 @@ func (this *TypeCache) FindFieldsForInterface[I any](reflectType reflect.Type) [
 	return fields
 }
 
+type parsedAnnotationGroupBody struct {
+	fields []reflect.StructField
+	groups []ParsedAnnotationGroup
+}
+
 // FindAnnotationGroups returns all non-empty [AnnotationGroup][I] fields (anonymous or blank "_")
 // declared on reflectType, recursively extracting their member fields implementing I and any
 // nested [AnnotationGroup][I] declarations. Empty groups are ignored as if not declared.
 func (this *TypeCache) FindAnnotationGroups[I any](reflectType reflect.Type) ([]ParsedAnnotationGroup, Error) {
+	itemIface := reflect.TypeFor[I]()
+	if itemIface.Kind() != reflect.Interface {
+		return nil, NewError("AnnotationSchemaError", "Annotation group item type must be an interface", "type", itemIface)
+	}
 	structType, ok := derefStructType(reflectType)
 	if !ok {
 		return nil, nil
@@ -419,10 +435,10 @@ func (this *TypeCache) FindAnnotationGroups[I any](reflectType reflect.Type) ([]
 	groupIface := reflect.TypeFor[AnnotationGroup[I]]()
 	allIface := reflect.TypeFor[All[I]]()
 	anyIface := reflect.TypeFor[Any[I]]()
-	itemIface := reflect.TypeFor[I]()
 
 	var groups []ParsedAnnotationGroup
 	visiting := map[reflect.Type]struct{}{structType: {}}
+	memo := map[reflect.Type]parsedAnnotationGroupBody{}
 	for field := range structType.Fields() {
 		if (!field.Anonymous && field.Name != "_") || field.Type.Kind() != reflect.Interface {
 			continue
@@ -430,7 +446,7 @@ func (this *TypeCache) FindAnnotationGroups[I any](reflectType reflect.Type) ([]
 		if !field.Type.Implements(groupIface) {
 			continue
 		}
-		parsed, ok, err := parseAnnotationGroup(&field, groupIface, allIface, anyIface, itemIface, visiting)
+		parsed, ok, err := parseAnnotationGroup(&field, groupIface, allIface, anyIface, itemIface, visiting, memo)
 		if err != nil {
 			return nil, err
 		}
@@ -445,6 +461,7 @@ func parseAnnotationGroup(
 	field *reflect.StructField,
 	groupIface, allIface, anyIface, itemIface reflect.Type,
 	visiting map[reflect.Type]struct{},
+	memo map[reflect.Type]parsedAnnotationGroupBody,
 ) (*ParsedAnnotationGroup, bool, Error) {
 	if field.Tag != "" {
 		return nil, false, NewError("AnnotationTagError", "Annotation group does not support struct tags", "annotation", field.Type.String(), "tag", string(field.Tag))
@@ -475,6 +492,20 @@ func parseAnnotationGroup(
 	if _, seen := visiting[groupStruct]; seen {
 		return nil, false, NewError("AnnotationSchemaError", "Cyclic annotation group detected", "annotation", field.Type.String(), "type", groupStruct.String())
 	}
+
+	if body, cached := memo[groupStruct]; cached {
+		if len(body.fields) == 0 && len(body.groups) == 0 {
+			return nil, false, nil
+		}
+		return &ParsedAnnotationGroup{
+			Mode:      mode,
+			Field:     *field,
+			GroupType: groupStruct,
+			Fields:    body.fields,
+			Groups:    body.groups,
+		}, true, nil
+	}
+
 	visiting[groupStruct] = struct{}{}
 	defer delete(visiting, groupStruct)
 
@@ -483,7 +514,7 @@ func parseAnnotationGroup(
 
 	for cf := range groupStruct.Fields() {
 		if cf.Type.Kind() == reflect.Interface && cf.Type.Implements(groupIface) {
-			nested, nonEmpty, err := parseAnnotationGroup(&cf, groupIface, allIface, anyIface, itemIface, visiting)
+			nested, nonEmpty, err := parseAnnotationGroup(&cf, groupIface, allIface, anyIface, itemIface, visiting, memo)
 			if err != nil {
 				return nil, false, err
 			}
@@ -497,6 +528,11 @@ func parseAnnotationGroup(
 			continue
 		}
 		return nil, false, NewError("AnnotationSchemaError", "Unsupported field in annotation group", "annotation", field.Type.String(), "field", cf.Name, "type", cf.Type.String())
+	}
+
+	memo[groupStruct] = parsedAnnotationGroupBody{
+		fields: memberFields,
+		groups: nestedGroups,
 	}
 
 	if len(memberFields) == 0 && len(nestedGroups) == 0 {

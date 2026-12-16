@@ -748,6 +748,42 @@ func (this *MissingBeamAllConfig) DevFallback(
 	return (&BeamWithValue{}).WithValue("dev-fallback")
 }
 
+type PassOneRejectsDoomedPostConfig struct {
+	Configuration
+}
+
+func (this *PassOneRejectsDoomedPostConfig) Fallback(
+	_ struct {
+		ConditionalOnMissingBeam
+	},
+) *BeamWithValue {
+	return (&BeamWithValue{}).WithValue("fallback")
+}
+
+func (this *PassOneRejectsDoomedPostConfig) DoomedCandidateWithPostGroup(
+	_ struct {
+		ConditionalOnProfile `Name:"prod"`
+		ConditionalOnAny[struct {
+			ConditionalOnProfile `Name:"force"`
+			ConditionalOnMissingBeam
+		}]
+	},
+) *BeamWithValue {
+	return (&BeamWithValue{}).WithValue("doomed-candidate")
+}
+
+func (this *PassOneRejectsDoomedPostConfig) DoomedCandidateWithFalseAny(
+	_ struct {
+		ConditionalOnAny[struct {
+			_ ConditionalOnProfile `Name:"prod"`
+			_ ConditionalOnProfile `Name:"staging"`
+		}]
+		ConditionalOnMissingBeam
+	},
+) *BeamWithValue {
+	return (&BeamWithValue{}).WithValue("doomed-any")
+}
+
 var _ = Describe("ConditionalOnAll and ConditionalOnAny", func() {
 	Describe("ConditionalOnAny", func() {
 		type BeamAnyProfileOrProp struct {
@@ -968,6 +1004,41 @@ var _ = Describe("ConditionalOnAll and ConditionalOnAny", func() {
 			Expect(beams).To(HaveLen(1))
 			Expect(GetBeamDefaultInstance[*BeamWithValue]().GetValue()).To(Equal("primary"))
 		})
+
+		It("rejects definitely-false beams with post-event conditions in pass 1 so fallbacks stay deterministic", func() {
+			for range 10 {
+				GetContainer().Reset()
+				AddBeamFor(&PassOneRejectsDoomedPostConfig{})
+				Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+				beams := GetContainer().FindBeams(reflect.TypeFor[*BeamWithValue]())
+				Expect(beams).To(HaveLen(1))
+				Expect(GetBeamDefaultInstance[*BeamWithValue]().GetValue()).To(Equal("fallback"))
+			}
+		})
+
+		It("propagates evaluator errors during pass-1 partial evaluation of post-event condition trees", func() {
+			type BeamPassOneAnyError struct {
+				Component
+				ConditionalOnAny[struct {
+					CustomErrorCondition
+					ConditionalOnMissingBeam
+				}]
+			}
+			type BeamPassOneAllError struct {
+				Component
+				ConditionalOnAll[struct {
+					CustomErrorCondition
+					ConditionalOnMissingBeam
+				}]
+			}
+
+			AddBeamFor(&BeamPassOneAnyError{})
+			Expect(GetContainer().Initialize()).To(HaveOccurred())
+
+			GetContainer().Reset()
+			AddBeamFor(&BeamPassOneAllError{})
+			Expect(GetContainer().Initialize()).To(HaveOccurred())
+		})
 	})
 
 	Describe("Configuration parent and method annotations", func() {
@@ -1109,7 +1180,7 @@ var _ = Describe("ConditionalOnAll and ConditionalOnAny", func() {
 			Expect(GetContainer().Initialize()).To(HaveOccurred())
 		})
 
-		It("propagates runtime evaluator errors on parent and child beams and skips groups with no evaluators", func() {
+		It("propagates runtime evaluator errors on parent and child beams and fails on unresolved grouped evaluators", func() {
 			type BeamParentEvalError struct {
 				Component
 				CustomErrorCondition
@@ -1118,6 +1189,14 @@ var _ = Describe("ConditionalOnAll and ConditionalOnAny", func() {
 				Component
 				ConditionalOnAny[struct {
 					ConditionalEmpty
+				}]
+			}
+			type BeamNestedGroupWithoutEvaluator struct {
+				Component
+				ConditionalOnAll[struct {
+					ConditionalOnAny[struct {
+						ConditionalEmpty
+					}]
 				}]
 			}
 
@@ -1130,8 +1209,15 @@ var _ = Describe("ConditionalOnAll and ConditionalOnAny", func() {
 
 			GetContainer().Reset()
 			AddBeamFor(&BeamGroupWithoutEvaluator{})
-			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
-			Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamGroupWithoutEvaluator]())).To(HaveLen(1))
+			err := GetContainer().Initialize()
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal("InvalidType"))
+
+			GetContainer().Reset()
+			AddBeamFor(&BeamNestedGroupWithoutEvaluator{})
+			err = GetContainer().Initialize()
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal("InvalidType"))
 		})
 	})
 })

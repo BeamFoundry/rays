@@ -162,7 +162,7 @@ func (c *CacheConfig) LocalMemoryCache(
         ConditionalOnProperty `Name:"redis.enabled" HavingValue:"false" MatchIfMissing:"true"`
     },
 ) *cache.Cache {
-    return &cache.Cache{type: "in-memory"}
+    return &cache.Cache{Kind: "in-memory"}
 }
 
 // Only loads if the YAML file contains "redis.enabled: true"
@@ -171,7 +171,7 @@ func (c *CacheConfig) RedisCache(
         ConditionalOnProperty `Name:"redis.enabled" MatchIfMissing:"false"`
     },
 ) *cache.Cache {
-    return &cache.Cache{type: "redis"}
+    return &cache.Cache{Kind: "redis"}
 }
 
 // Only loads if NO OTHER *Cache beam has been registered yet
@@ -180,7 +180,7 @@ func (c *CacheConfig) FallbackCache(
         ConditionalOnMissingBeam
     },
 ) *cache.Cache {
-    return &cache.Cache{type: "noop"}
+    return &cache.Cache{Kind: "noop"}
 }
 ```
 
@@ -234,7 +234,7 @@ type RegionalFeatureService struct {
 
 #### Using `ConditionalOnMissingBeam` Inside Groups
 
-If any condition anywhere inside a `ConditionalOnAll` or `ConditionalOnAny` group implements `PostEventFilter` (such as `ConditionalOnMissingBeam`), evaluation of the entire Beam is automatically deferred to the second conditional filtering pass so fallback checks always observe the surviving Beams from pass 1:
+When a Beam combines ordinary conditions with a `PostEventFilter` condition (such as `ConditionalOnMissingBeam`) directly or inside `ConditionalOnAll` / `ConditionalOnAny`, Rays evaluates the ordinary conditions in pass 1 using three-valued logic (`true`, `false`, or `undecided` for `PostEventFilter` leaves). Any Beam whose condition tree is already definitely `false` in pass 1 is rejected immediately so it cannot disqualify other fallbacks; only Beams that remain undecided (or match) proceed to pass 2 where `ConditionalOnMissingBeam` runs against the surviving Beams:
 
 ```go
 // Registers a fallback cache if no other *cache.Cache survived pass 1,
@@ -247,16 +247,16 @@ func (c *CacheConfig) FallbackOrForcedCache(
         }]
     },
 ) *cache.Cache {
-    return &cache.Cache{type: "noop"}
+    return &cache.Cache{Kind: "noop"}
 }
 ```
 
 #### Validation, Empty Groups, and Custom Evaluators
 
 - **Upfront tag validation**: All struct tags on both direct and grouped conditions are validated before evaluation starts, so short-circuiting in `ConditionalOnAll` or `ConditionalOnAny` never hides malformed struct tags.
-- **Strict group schema**: Group fields themselves do not accept struct tags (`AnnotationTagError`), `T` must be a struct, and every field inside `T` must implement `BeamConditional` or be a nested `ConditionalOnAll` / `ConditionalOnAny` group (`AnnotationSchemaError`).
+- **Strict group schema & evaluator resolution**: Group fields themselves do not accept struct tags (`AnnotationTagError`), `T` must be a non-cyclic struct, every field inside `T` must implement `BeamConditional` or be a nested `ConditionalOnAll` / `ConditionalOnAny` group (`AnnotationSchemaError`), and every grouped `BeamConditional` must resolve to a unique registered `BeamConditionEvaluator` (`InvalidType`).
 - **Empty groups**: Empty groups (such as `ConditionalOnAll[struct{}]` or `ConditionalOnAny[struct{}]`) are ignored as if they were not declared.
-- **Custom evaluators**: Existing `BeamConditionEvaluator` implementations work inside `ConditionalOnAll` and `ConditionalOnAny` out of the box. Custom evaluators can also optionally implement `FieldBeamConditionEvaluator` (`EvaluateFieldCondition(beam Beam, field *reflect.StructField, container InitializingContext) (bool, Error)`) to inspect the condition's `reflect.StructField` directly.
+- **Custom evaluators**: Existing `BeamConditionEvaluator` implementations that read tags via `DefaultTypeCache` (`Parse`, `FindFieldWithAnnotation`, `FindFieldForInterface`) work inside `ConditionalOnAll` and `ConditionalOnAny` automatically (grouped evaluation wraps `beam` in a scoped `Beam` whose `AnnotatedType()` exposes the individual condition field). Custom evaluators that compare `beam` identity (for example against `container.FindBeams(...)`) or rely on raw `reflect` struct inspection (such as checking `reflect.StructField.Anonymous`) **must** implement `FieldBeamConditionEvaluator` (`EvaluateFieldCondition(beam Beam, field *reflect.StructField, container InitializingContext) (bool, Error)`), which receives the original `beam` unmodified along with the exact `*reflect.StructField`.
 
 ## 4. The Application Entrypoint
 

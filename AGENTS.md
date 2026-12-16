@@ -397,13 +397,16 @@ anonymous first-parameter struct of a `Configuration` factory method.
     Beam only if no other Beam of the same type is registered (ideal for defaults/fallbacks).
   - `ConditionalOnCGO` / `ConditionalOnNoCGO` — checks build `CGO_ENABLED` setting.
   - `ConditionalOnAll[T]` / `ConditionalOnAny[T]` — group multiple `BeamConditional` markers (and/or nested
-    `ConditionalOnAll` / `ConditionalOnAny` groups) inside struct type `T` with logical AND (`All`) or OR (`Any`)
-    semantics. Fields inside `T` may be anonymous, blank (`_`), or named (allowing repeated conditions such as two
-    `_ ConditionalOnProperty` entries); empty groups are ignored as if not declared. Multiple groups and direct
-    top-level `BeamConditional` markers on a Beam are combined with logical AND.
+    `ConditionalOnAll` / `ConditionalOnAny` groups) inside non-cyclic struct type `T` with logical AND (`All`) or OR
+    (`Any`) semantics. Fields inside `T` may be anonymous, blank (`_`), or named (allowing repeated conditions such as
+    two `_ ConditionalOnProperty` entries); empty groups are ignored as if not declared, and every grouped condition
+    must resolve to a unique `BeamConditionEvaluator`. Multiple groups and direct top-level `BeamConditional` markers on
+    a Beam are combined with logical AND; ordinary conditions are partially evaluated in pass 1 so definitely-false
+    Beams are rejected before `PostEventFilter` fallbacks run in pass 2.
 - **Extensibility**: Implement custom conditionals via a `BeamConditional` marker interface + a `BeamConditionEvaluator`
-  (`EvaluateBeamCondition(beam Beam, container InitializingContext) (bool, Error)`), and optionally
-  `FieldBeamConditionEvaluator` (`EvaluateFieldCondition(beam Beam, field *reflect.StructField, container InitializingContext) (bool, Error)`).
+  (`EvaluateBeamCondition(beam Beam, container InitializingContext) (bool, Error)`), and implement
+  `FieldBeamConditionEvaluator` (`EvaluateFieldCondition(beam Beam, field *reflect.StructField, container InitializingContext) (bool, Error)`)
+  when inspecting `beam` identity or raw `reflect.StructField` metadata inside groups.
 
 ### `Prototype` Scope and `Foundry[T]`
 

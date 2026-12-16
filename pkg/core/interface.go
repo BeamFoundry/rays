@@ -103,8 +103,10 @@ type BeamConditionEvaluator interface {
 // a [BeamConditional] directly from its [reflect.StructField] (including struct tags).
 //
 // Implementing this interface allows an evaluator to handle repeated, blank-named, or grouped
-// conditions (such as inside [ConditionalOnAll] or [ConditionalOnAny]) directly without requiring
-// a synthesized wrapper type.
+// conditions (such as inside [ConditionalOnAll] or [ConditionalOnAny]) directly while receiving
+// the original [Beam] instance unmodified. Evaluators that compare [Beam] identity (for example,
+// against [InitializingContext.FindBeams]) or inspect raw [reflect.StructField] metadata rather
+// than using [DefaultTypeCache] must implement this interface.
 type FieldBeamConditionEvaluator interface {
 	BeamConditionEvaluator
 

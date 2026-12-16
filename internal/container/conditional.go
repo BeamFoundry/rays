@@ -207,10 +207,23 @@ func scopedBeamForField(beam Beam, field *reflect.StructField, groupType reflect
 	}
 }
 
+type conditionOutcome uint8
+
+const (
+	conditionFalse conditionOutcome = iota
+	conditionTrue
+	conditionUndecided
+)
+
+type partialConditionEvaluator interface {
+	evaluatePartial(beam Beam, environment InitializingContext) (conditionOutcome, Error)
+}
+
 type fieldConditionEvaluator struct {
-	groupType reflect.Type
-	evaluator BeamConditionEvaluator
-	field     reflect.StructField
+	groupType   reflect.Type
+	evaluator   BeamConditionEvaluator
+	field       reflect.StructField
+	isPostEvent bool
 }
 
 func (this *fieldConditionEvaluator) EvaluateBeamCondition(beam Beam, environment InitializingContext) (bool, Error) {
@@ -219,6 +232,32 @@ func (this *fieldConditionEvaluator) EvaluateBeamCondition(beam Beam, environmen
 	}
 	targetBeam := scopedBeamForField(beam, &this.field, this.groupType)
 	return this.evaluator.EvaluateBeamCondition(targetBeam, environment)
+}
+
+func (this *fieldConditionEvaluator) evaluatePartial(beam Beam, environment InitializingContext) (conditionOutcome, Error) {
+	if this.isPostEvent {
+		return conditionUndecided, nil
+	}
+	ok, err := this.EvaluateBeamCondition(beam, environment)
+	if err != nil {
+		return conditionFalse, err
+	}
+	if ok {
+		return conditionTrue, nil
+	}
+	return conditionFalse, nil
+}
+
+type passOneConditionEvaluator struct {
+	root partialConditionEvaluator
+}
+
+func (this *passOneConditionEvaluator) EvaluateBeamCondition(beam Beam, environment InitializingContext) (bool, Error) {
+	outcome, err := this.root.evaluatePartial(beam, environment)
+	if err != nil {
+		return false, err
+	}
+	return outcome != conditionFalse, nil
 }
 
 type ConditionOnAllEvaluator struct {
@@ -242,6 +281,26 @@ func (this *ConditionOnAllEvaluator) EvaluateBeamCondition(beam Beam, environmen
 	return true, nil
 }
 
+func (this *ConditionOnAllEvaluator) evaluatePartial(beam Beam, environment InitializingContext) (conditionOutcome, Error) {
+	undecided := false
+	for _, condition := range this.conditions {
+		outcome, err := condition.(partialConditionEvaluator).evaluatePartial(beam, environment)
+		if err != nil {
+			return conditionFalse, err
+		}
+		if outcome == conditionFalse {
+			return conditionFalse, nil
+		}
+		if outcome == conditionUndecided {
+			undecided = true
+		}
+	}
+	if undecided {
+		return conditionUndecided, nil
+	}
+	return conditionTrue, nil
+}
+
 type ConditionOnAnyEvaluator struct {
 	conditions []BeamConditionEvaluator
 }
@@ -251,9 +310,6 @@ func AnyConditions(conditions []BeamConditionEvaluator) BeamConditionEvaluator {
 }
 
 func (this *ConditionOnAnyEvaluator) EvaluateBeamCondition(beam Beam, environment InitializingContext) (bool, Error) {
-	if len(this.conditions) == 0 {
-		return false, nil
-	}
 	for _, condition := range this.conditions {
 		ok, err := condition.EvaluateBeamCondition(beam, environment)
 		if err != nil {
@@ -264,4 +320,24 @@ func (this *ConditionOnAnyEvaluator) EvaluateBeamCondition(beam Beam, environmen
 		}
 	}
 	return false, nil
+}
+
+func (this *ConditionOnAnyEvaluator) evaluatePartial(beam Beam, environment InitializingContext) (conditionOutcome, Error) {
+	undecided := false
+	for _, condition := range this.conditions {
+		outcome, err := condition.(partialConditionEvaluator).evaluatePartial(beam, environment)
+		if err != nil {
+			return conditionFalse, err
+		}
+		if outcome == conditionTrue {
+			return conditionTrue, nil
+		}
+		if outcome == conditionUndecided {
+			undecided = true
+		}
+	}
+	if undecided {
+		return conditionUndecided, nil
+	}
+	return conditionFalse, nil
 }

@@ -614,21 +614,33 @@ var _ = Describe("TypeCache", func() {
 			Expect(err.Name()).To(Equal("AnnotationSchemaError"))
 
 			// Reusing the same named group struct in separate sibling branches remains valid
+			// and preserves each occurrence's Mode while memoizing empty and non-empty bodies.
 			type sharedBranch struct {
 				ConditionalOnProfile `Name:"dev"`
 			}
+			type emptyShared struct{}
 			type siblingReuseHost struct {
 				ConditionalOnAll[struct {
+					_ ConditionalOnAll[sharedBranch]
 					_ ConditionalOnAny[sharedBranch]
-					_ ConditionalOnAny[sharedBranch]
+					_ ConditionalOnAll[emptyShared]
+					_ ConditionalOnAny[emptyShared]
 				}]
 			}
+			modes := AnnotationGroupMode{}.New()
 			reused, err := tc.FindAnnotationGroups[BeamConditional](reflect.TypeFor[*siblingReuseHost]())
 			Expect(err).NotTo(HaveOccurred())
 			Expect(reused).To(HaveLen(1))
 			Expect(reused[0].Groups).To(HaveLen(2))
+			Expect(reused[0].Groups[0].Mode).To(Equal(modes.ALL))
+			Expect(reused[0].Groups[1].Mode).To(Equal(modes.ANY))
 			Expect(reused[0].Groups[0].Fields).To(HaveLen(1))
 			Expect(reused[0].Groups[1].Fields).To(HaveLen(1))
+
+			// Non-interface type parameter I returns AnnotationSchemaError instead of panicking.
+			_, err = tc.FindAnnotationGroups[int](reflect.TypeFor[*siblingReuseHost]())
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal("AnnotationSchemaError"))
 		})
 
 		It("builds and caches ScopedAnnotationType and resolves lookups against it", func() {
@@ -646,6 +658,24 @@ var _ = Describe("TypeCache", func() {
 			Expect(scoped).NotTo(BeNil())
 			// Second call hits cache and returns identical type.
 			Expect(tc.ScopedAnnotationType(field)).To(Equal(scoped))
+			// Preserves exported condition type name for raw FieldByName lookup.
+			rawByName, hasByName := scoped.Elem().FieldByName("ConditionalOnProfile")
+			Expect(hasByName).To(BeTrue())
+			Expect(rawByName.Tag).To(Equal(reflect.StructTag(`Name:"dev"`)))
+
+			// Unexported interface type falls back to "Annotation" without panicking.
+			type unexportedCond interface {
+				BeamConditional
+				_unexportedCond()
+			}
+			unexportedScoped := tc.ScopedAnnotationType(&reflect.StructField{
+				Name: "_",
+				Type: reflect.TypeFor[unexportedCond](),
+			})
+			Expect(unexportedScoped).NotTo(BeNil())
+			_, hasFallbackName := unexportedScoped.Elem().FieldByName("Annotation")
+			Expect(hasFallbackName).To(BeTrue())
+			Expect(tc.FindFieldWithAnnotation[unexportedCond](unexportedScoped)).NotTo(BeNil())
 
 			// Matching lookups
 			found := tc.FindFieldWithAnnotation[ConditionalOnProfile](scoped)
