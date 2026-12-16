@@ -2,7 +2,9 @@ package core
 
 import (
 	"context"
+	"maps"
 	"reflect"
+	"sync"
 
 	. "github.com/BeamFoundry/rays/internal/utils"
 	. "github.com/BeamFoundry/rays/pkg/lang"
@@ -57,6 +59,112 @@ func (this *DefaultBeam) Scope() BeamScope {
 type BeamBuilder struct {
 	beam     *DefaultBeam
 	instance any
+}
+
+type beamAttributeEvaluatorIndex struct {
+	evaluators map[reflect.Type][]reflect.Type
+}
+
+var (
+	attributeEvaluatorsOnce sync.Once
+	attributeEvaluators     *beamAttributeEvaluatorIndex
+)
+
+func getBeamAttributeEvaluatorIndex() *beamAttributeEvaluatorIndex {
+	attributeEvaluatorsOnce.Do(func() {
+		attributeEvaluators = buildBeamAttributeEvaluatorIndex(
+			DefaultTypeCache.FindTypesImplementing[BeamAttributeEvaluator](),
+		)
+	})
+	return attributeEvaluators
+}
+
+func buildBeamAttributeEvaluatorIndex(evalTypes []reflect.Type) *beamAttributeEvaluatorIndex {
+	idx := &beamAttributeEvaluatorIndex{
+		evaluators: map[reflect.Type][]reflect.Type{},
+	}
+	baseAttrType := reflect.TypeFor[BeamAttribute]()
+	for _, evalType := range evalTypes {
+		fields := DefaultTypeCache.FindFieldsForInterface[BeamAttribute](evalType)
+		if len(fields) != 1 || fields[0].Type == baseAttrType {
+			continue
+		}
+		attrType := fields[0].Type
+		idx.evaluators[attrType] = append(idx.evaluators[attrType], evalType)
+	}
+	return idx
+}
+
+func (this *beamAttributeEvaluatorIndex) lookup(attrType reflect.Type) (BeamAttributeEvaluator, bool, Error) {
+	evalTypes := this.evaluators[attrType]
+	if len(evalTypes) == 0 {
+		return nil, false, nil
+	}
+	if len(evalTypes) > 1 {
+		return nil, false, NewError(
+			"DuplicateBeamAttributeEvaluator",
+			"Multiple BeamAttributeEvaluator implementations found for attribute",
+			"attribute", attrType.String(),
+			"evaluators", len(evalTypes),
+		)
+	}
+	return reflect.New(evalTypes[0].Elem()).Interface().(BeamAttributeEvaluator), true, nil
+}
+
+func (this *beamAttributeEvaluatorIndex) directParent(attrType reflect.Type) (reflect.Type, Error) {
+	var ancestors []reflect.Type
+	for candidate := range this.evaluators {
+		if candidate != attrType && attrType.Implements(candidate) && !candidate.Implements(attrType) {
+			ancestors = append(ancestors, candidate)
+		}
+	}
+
+	var direct []reflect.Type
+	for _, a := range ancestors {
+		isDirect := true
+		for _, b := range ancestors {
+			if b != a && b.Implements(a) {
+				isDirect = false
+				break
+			}
+		}
+		if isDirect {
+			direct = append(direct, a)
+		}
+	}
+
+	if len(direct) == 0 {
+		return nil, NewError(
+			"InvalidDerivedBeamAttribute",
+			"DerivedBeamAttributeEvaluator has no parent BeamAttribute",
+			"attribute", attrType.String(),
+		)
+	}
+	if len(direct) > 1 {
+		return nil, NewError(
+			"AmbiguousParentBeamAttribute",
+			"DerivedBeamAttributeEvaluator has multiple direct parent BeamAttributes",
+			"attribute", attrType.String(),
+			"parents", len(direct),
+		)
+	}
+	return direct[0], nil
+}
+
+func checkConflictingAttributeFields(fields []reflect.StructField) Error {
+	for i := range fields {
+		for j := i + 1; j < len(fields); j++ {
+			if fields[i].Type.Implements(fields[j].Type) || fields[j].Type.Implements(fields[i].Type) {
+				return NewError(
+					"BeamAttributeConflict",
+					"Conflicting BeamAttribute annotations embedded on Beam",
+					"first", fields[i].Type.String(),
+					"second", fields[j].Type.String(),
+				)
+			}
+		}
+	}
+	return nil
 }
 
 // NewBeamBuilder() will return a new [BeamBuilder].
@@ -170,20 +278,104 @@ func (this *BeamBuilder) createInstance() any {
 	return v.Interface()
 }
 
-// Build() will finally return a [Beam].
-func (this *BeamBuilder) Build() (Beam, Error) {
-	reflectType := this.beam.AnnotatedType()
+func (this *BeamBuilder) evaluateAttributes(reflectType reflect.Type) Error {
+	fields := DefaultTypeCache.FindFieldsForInterface[BeamAttribute](reflectType)
+	if len(fields) == 0 {
+		return nil
+	}
 
-	for _, field := range DefaultTypeCache.FindFieldsForInterface[BeamAttribute](reflectType) {
-		if eval, ok := DefaultTypeCache.InstantiateUniqueImplementer[BeamAttributeEvaluator](field.Type); ok {
-			value, err := eval.EvaluateBeamAttribute(this.beam)
-			if err != nil {
-				return nil, err
-			}
-			if value != "" {
-				this.beam.attributes[field.Name] = value
+	if err := checkConflictingAttributeFields(fields); err != nil {
+		return err
+	}
+
+	idx := getBeamAttributeEvaluatorIndex()
+	origAttrs := maps.Clone(this.beam.attributes)
+	written := map[string]reflect.Type{}
+
+	record := func(key, value string, source reflect.Type) Error {
+		if prev, exists := written[key]; exists {
+			return NewError(
+				"BeamAttributeConflict",
+				"Conflicting BeamAttribute values for the same attribute key",
+				"attribute", key,
+				"first", prev.String(),
+				"second", source.String(),
+			)
+		}
+		written[key] = source
+		this.beam.attributes[key] = value
+		return nil
+	}
+
+	for i := range fields {
+		if err := this.applyAttributeField(fields[i].Type, idx, record); err != nil {
+			this.beam.attributes = origAttrs
+			return err
+		}
+	}
+	return nil
+}
+
+func (this *BeamBuilder) applyAttributeField(
+	fieldType reflect.Type,
+	idx *beamAttributeEvaluatorIndex,
+	record func(key, value string, source reflect.Type) Error,
+) Error {
+	eval, ok, err := idx.lookup(fieldType)
+	if err != nil || !ok {
+		return err
+	}
+
+	curType := fieldType
+	curEval := eval
+	value, err := eval.EvaluateBeamAttribute(this.beam)
+	if err != nil {
+		return err
+	}
+
+	for {
+		if value != "" {
+			if err := record(curType.Name(), value, fieldType); err != nil {
+				return err
 			}
 		}
+
+		derivedEval, isDerived := curEval.(DerivedBeamAttributeEvaluator)
+		if !isDerived {
+			return nil
+		}
+
+		parentType, err := idx.directParent(curType)
+		if err != nil {
+			return err
+		}
+		parentValue, err := derivedEval.EvaluateParentBeamAttribute(this.beam)
+		if err != nil {
+			return err
+		}
+		if parentValue == "" {
+			return NewError(
+				"EmptyParentBeamAttribute",
+				"DerivedBeamAttributeEvaluator returned an empty parent attribute value",
+				"attribute", curType.String(),
+				"parent", parentType.String(),
+			)
+		}
+
+		parentEval, _, err := idx.lookup(parentType)
+		if err != nil {
+			return err
+		}
+		curType = parentType
+		curEval = parentEval
+		value = parentValue
+	}
+}
+
+// Build() will finally return a [Beam].
+func (this *BeamBuilder) Build() (Beam, Error) {
+	if err := this.evaluateAttributes(this.beam.AnnotatedType()); err != nil {
+		return nil, err
 	}
 
 	if this.beam.foundry != nil {

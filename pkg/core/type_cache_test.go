@@ -404,7 +404,11 @@ var _ = Describe("TypeCache", func() {
 			configProviders := tc.FindTypesImplementing[Configuration](reflect.TypeFor[BeamProvider]())
 			Expect(configProviders).To(HaveLen(1))
 
-			_, ok := tc.InstantiateUniqueImplementer[Stereotype]()
+			provider, ok := tc.InstantiateUniqueImplementer[BeamProvider](reflect.TypeFor[Configuration]())
+			Expect(ok).To(BeTrue())
+			Expect(provider).NotTo(BeNil())
+
+			_, ok = tc.InstantiateUniqueImplementer[Stereotype]()
 			Expect(ok).To(BeFalse())
 		})
 	})

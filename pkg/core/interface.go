@@ -84,6 +84,32 @@ type BeamAttributeEvaluator interface {
 	EvaluateBeamAttribute(beam Beam) (string, Error)
 }
 
+// DerivedBeamAttributeEvaluator is an optional extension of [BeamAttributeEvaluator] for
+// [BeamAttribute] marker interfaces derived from a single parent [BeamAttribute] via interface
+// composition (for example, a FiberServer interface embedding [Server]).
+//
+// Each derived [BeamAttribute] interface must declare its own unexported marker method
+// (e.g., _FiberServer()) so it is a strict subtype of its parent. Wrapper interfaces without
+// a registered evaluator are not evaluated (use a Go type alias such as `type Alias = Server`
+// if an alias is desired).
+//
+// During [BeamBuilder.Build], [BeamAttributeEvaluator.EvaluateBeamAttribute] runs first to
+// compute the derived attribute's own value (if non-empty). Then EvaluateParentBeamAttribute
+// runs to compute the value for its unique direct parent [BeamAttribute] among attributes with
+// a registered [BeamAttributeEvaluator] (intermediate interfaces without an evaluator are
+// transparent), continuing upward while each parent's evaluator also implements
+// DerivedBeamAttributeEvaluator.
+type DerivedBeamAttributeEvaluator interface {
+	BeamAttributeEvaluator
+
+	// EvaluateParentBeamAttribute() returns the non-empty attribute value to register for this
+	// evaluator's unique direct parent [BeamAttribute] (resolved among [BeamAttribute] types
+	// with a registered [BeamAttributeEvaluator]).
+	//
+	// Returning a non-nil [Error] or an empty string aborts [BeamBuilder.Build] with an [Error].
+	EvaluateParentBeamAttribute(beam Beam) (string, Error)
+}
+
 // BeamConditional represents a base marker interface for a [Beam] conditional creation, like for example [ConditionalOnProfile]
 type BeamConditional interface {
 	_BeamConditional()
