@@ -162,7 +162,7 @@ func (c *CacheConfig) LocalMemoryCache(
         ConditionalOnProperty `Name:"redis.enabled" HavingValue:"false" MatchIfMissing:"true"`
     },
 ) *cache.Cache {
-    return &cache.Cache{type: "in-memory"}
+    return &cache.Cache{Kind: "in-memory"}
 }
 
 // Only loads if the YAML file contains "redis.enabled: true"
@@ -171,7 +171,7 @@ func (c *CacheConfig) RedisCache(
         ConditionalOnProperty `Name:"redis.enabled" MatchIfMissing:"false"`
     },
 ) *cache.Cache {
-    return &cache.Cache{type: "redis"}
+    return &cache.Cache{Kind: "redis"}
 }
 
 // Only loads if NO OTHER *Cache beam has been registered yet
@@ -180,9 +180,83 @@ func (c *CacheConfig) FallbackCache(
         ConditionalOnMissingBeam
     },
 ) *cache.Cache {
-    return &cache.Cache{type: "noop"}
+    return &cache.Cache{Kind: "noop"}
 }
 ```
+
+### Grouping Conditions (`ConditionalOnAll` and `ConditionalOnAny`)
+
+By default, embedding multiple `BeamConditional` markers directly on a Beam struct (or a `Configuration` factory method's anonymous struct parameter) combines them with logical **AND** — every condition must match for the Beam to be registered.
+
+When you need **OR** semantics, repeated conditions of the same type, or nested boolean expressions, use the generic group markers `ConditionalOnAll[T]` (logical **AND**) and `ConditionalOnAny[T]` (logical **OR**), passing an anonymous struct type `T` whose fields declare the member conditions:
+
+- **`ConditionalOnAll[T]`**: matches only when **all** conditions declared in `T` evaluate to `true`.
+- **`ConditionalOnAny[T]`**: matches when **at least one** condition declared in `T` evaluates to `true`.
+
+Both markers work on any `Stereotype` struct (`Component`, `Service`, `Configuration`, etc.) as well as inside `Configuration` factory method anonymous parameter structs (preserving `Configuration` parent-to-child inheritance when a method has no anonymous parameter struct).
+
+#### Repeating Conditions and Combining with Top-Level Conditionals
+
+Because Go does not allow embedding the same interface type anonymously twice in a struct, fields inside `T` may be embedded anonymously **or** declared with a blank (`_`) or custom field name. You can also combine one or more groups (using blank `_` fields if you need multiple groups of the same kind) with direct top-level `BeamConditional` markers — all top-level groups and direct conditions are combined with logical **AND**:
+
+```go
+// Loads when the "dev" profile is active AND either "app.cache.local" OR "app.cache.mock" is enabled.
+type DevCacheService struct {
+    Service
+    ConditionalOnProfile `Name:"dev"`
+    ConditionalOnAny[struct {
+        _ ConditionalOnProperty `Name:"app.cache.local"`
+        _ ConditionalOnProperty `Name:"app.cache.mock"`
+    }]
+}
+```
+
+#### Nested Boolean Expressions
+
+`ConditionalOnAll` and `ConditionalOnAny` can be nested arbitrarily to express compound conditions such as `(A OR B) AND (C OR D)`:
+
+```go
+// Loads when (app.feature.v1 OR app.feature.v2) AND (profile "eu" OR app.region.override)
+type RegionalFeatureService struct {
+    Service
+    ConditionalOnAll[struct {
+        _ ConditionalOnAny[struct {
+            _ ConditionalOnProperty `Name:"app.feature.v1"`
+            _ ConditionalOnProperty `Name:"app.feature.v2"`
+        }]
+        _ ConditionalOnAny[struct {
+            ConditionalOnProfile  `Name:"eu"`
+            ConditionalOnProperty `Name:"app.region.override"`
+        }]
+    }]
+}
+```
+
+#### Using `ConditionalOnMissingBeam` Inside Groups
+
+When a Beam combines ordinary conditions with a `PostEventFilter` condition (such as `ConditionalOnMissingBeam`) directly or inside `ConditionalOnAll` / `ConditionalOnAny`, Rays evaluates the ordinary conditions in pass 1 using three-valued logic (`true`, `false`, or `undecided` for `PostEventFilter` leaves). Any Beam whose condition tree is already definitely `false` in pass 1 is rejected immediately so it cannot disqualify other fallbacks; only Beams that remain undecided (or match) proceed to pass 2 where `ConditionalOnMissingBeam` runs against the surviving Beams:
+
+```go
+// Registers a fallback cache if no other *cache.Cache survived pass 1,
+// OR unconditionally when the "force-fallback" profile is active.
+func (c *CacheConfig) FallbackOrForcedCache(
+    _ struct {
+        ConditionalOnAny[struct {
+            ConditionalOnProfile `Name:"force-fallback"`
+            ConditionalOnMissingBeam
+        }]
+    },
+) *cache.Cache {
+    return &cache.Cache{Kind: "noop"}
+}
+```
+
+#### Validation, Empty Groups, and Custom Evaluators
+
+- **Upfront tag validation**: All struct tags on both direct and grouped conditions are validated before evaluation starts, so short-circuiting in `ConditionalOnAll` or `ConditionalOnAny` never hides malformed struct tags.
+- **Strict group schema & evaluator resolution**: Group fields themselves do not accept struct tags (`AnnotationTagError`), `T` must be a non-cyclic struct, every field inside `T` must implement `BeamConditional` or be a nested `ConditionalOnAll` / `ConditionalOnAny` group (`AnnotationSchemaError`), and every grouped `BeamConditional` must resolve to a unique registered `BeamConditionEvaluator` (`InvalidType`).
+- **Empty groups**: Empty groups (such as `ConditionalOnAll[struct{}]` or `ConditionalOnAny[struct{}]`) are ignored as if they were not declared.
+- **Custom evaluators**: Existing `BeamConditionEvaluator` implementations that read tags via `DefaultTypeCache` (`Parse`, `FindFieldWithAnnotation`, `FindFieldForInterface`) work inside `ConditionalOnAll` and `ConditionalOnAny` automatically (grouped evaluation wraps `beam` in a scoped `Beam` whose `AnnotatedType()` exposes the individual condition field). Custom evaluators that compare `beam` identity (for example against `container.FindBeams(...)`) or rely on raw `reflect` struct inspection (such as checking `reflect.StructField.Anonymous`) **must** implement `FieldBeamConditionEvaluator` (`EvaluateFieldCondition(beam Beam, field *reflect.StructField, container InitializingContext) (bool, Error)`), which receives the original `beam` unmodified along with the exact `*reflect.StructField`. Any custom `BeamConditional` that queries the live registry via `InitializingContext.FindBeams` should also embed `PostEventFilter` so it runs in pass 2 after ordinary pass-1 pruning.
 
 ## 4. The Application Entrypoint
 

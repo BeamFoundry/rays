@@ -49,6 +49,19 @@ type sampleDuplicateAlias interface {
 	_Other_Shared() string
 }
 
+type mutualGroupA struct {
+	_ ConditionalOnAny[mutualGroupB]
+}
+
+type mutualGroupB struct {
+	_ ConditionalOnAll[mutualGroupA]
+}
+
+type ExportedGenericCond[T any] interface {
+	BeamConditional
+	_ExportedGenericCond(T)
+}
+
 var _ = Describe("TypeCache", func() {
 	Describe("Schema analysis", func() {
 		It("builds and caches schemas following the annotation rules", func() {
@@ -393,6 +406,324 @@ var _ = Describe("TypeCache", func() {
 
 			_, ok := tc.InstantiateUniqueImplementer[Stereotype]()
 			Expect(ok).To(BeFalse())
+		})
+	})
+
+	Describe("Annotation groups", func() {
+		It("discovers ConditionalOnAll and ConditionalOnAny groups with repeated, blank, and nested members", func() {
+			tc := NewTypeCache()
+
+			type grouped struct {
+				Component
+				ConditionalOnAll[struct {
+					ConditionalOnProfile  `Name:"dev"`
+					ConditionalOnProperty `Name:"app.enabled"`
+				}]
+				ConditionalOnAny[struct {
+					_ ConditionalOnProperty `Name:"app.a"`
+					_ ConditionalOnProperty `Name:"app.b"`
+					_ ConditionalOnAll[struct {
+						ConditionalOnProfile  `Name:"staging"`
+						ConditionalOnProperty `Name:"app.c"`
+					}]
+				}]
+				_ ConditionalOnAny[struct {
+					ConditionalOnCGO
+					ConditionalOnNoCGO
+				}]
+			}
+
+			groups, err := tc.FindAnnotationGroups[BeamConditional](reflect.TypeFor[*grouped]())
+			Expect(err).NotTo(HaveOccurred())
+			Expect(groups).To(HaveLen(3))
+
+			modes := AnnotationGroupMode{}.New()
+			Expect(groups[0].Mode).To(Equal(modes.ALL))
+			Expect(groups[0].Fields).To(HaveLen(2))
+			Expect(groups[0].Fields[0].Type).To(Equal(reflect.TypeFor[ConditionalOnProfile]()))
+			Expect(groups[0].Fields[1].Type).To(Equal(reflect.TypeFor[ConditionalOnProperty]()))
+			Expect(groups[0].Groups).To(BeEmpty())
+
+			Expect(groups[1].Mode).To(Equal(modes.ANY))
+			Expect(groups[1].Fields).To(HaveLen(2))
+			Expect(groups[1].Fields[0].Tag).To(Equal(reflect.StructTag(`Name:"app.a"`)))
+			Expect(groups[1].Fields[1].Tag).To(Equal(reflect.StructTag(`Name:"app.b"`)))
+			Expect(groups[1].Groups).To(HaveLen(1))
+			Expect(groups[1].Groups[0].Mode).To(Equal(modes.ALL))
+			Expect(groups[1].Groups[0].Fields).To(HaveLen(2))
+
+			Expect(groups[2].Mode).To(Equal(modes.ANY))
+			Expect(groups[2].Fields).To(HaveLen(2))
+		})
+
+		It("ignores empty groups and groups containing only empty nested groups", func() {
+			tc := NewTypeCache()
+
+			type onlyEmpty struct {
+				Component
+				ConditionalOnAll[struct{}]
+				ConditionalOnAny[struct{}]
+				_ ConditionalOnAll[struct {
+					ConditionalOnAny[struct{}]
+				}]
+			}
+
+			groups, err := tc.FindAnnotationGroups[BeamConditional](reflect.TypeFor[*onlyEmpty]())
+			Expect(err).NotTo(HaveOccurred())
+			Expect(groups).To(BeEmpty())
+
+			type mixedEmptyAndReal struct {
+				Component
+				ConditionalOnAny[struct {
+					ConditionalOnAll[struct{}]
+					ConditionalOnProfile `Name:"dev"`
+				}]
+			}
+
+			groups, err = tc.FindAnnotationGroups[BeamConditional](reflect.TypeFor[*mixedEmptyAndReal]())
+			Expect(err).NotTo(HaveOccurred())
+			Expect(groups).To(HaveLen(1))
+			Expect(groups[0].Fields).To(HaveLen(1))
+			Expect(groups[0].Groups).To(BeEmpty())
+		})
+
+		It("enforces type-parameter isolation and does not treat group marker methods as tag properties", func() {
+			tc := NewTypeCache()
+
+			type otherAll[T any] interface {
+				All[BeamAttribute]
+				_Group(T)
+			}
+			type host struct {
+				otherAll[struct {
+					Primary
+				}]
+			}
+
+			condGroups, err := tc.FindAnnotationGroups[BeamConditional](reflect.TypeFor[*host]())
+			Expect(err).NotTo(HaveOccurred())
+			Expect(condGroups).To(BeEmpty())
+
+			attrGroups, err := tc.FindAnnotationGroups[BeamAttribute](reflect.TypeFor[*host]())
+			Expect(err).NotTo(HaveOccurred())
+			Expect(attrGroups).To(HaveLen(1))
+			Expect(attrGroups[0].Fields).To(HaveLen(1))
+
+			schema, err := tc.Schema[ConditionalOnAll[struct {
+				ConditionalOnProfile
+			}]]()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(schema.Properties).To(BeEmpty())
+		})
+
+		It("safely handles nil/non-struct inputs and rejects invalid group definitions", func() {
+			tc := NewTypeCache()
+
+			groups, err := tc.FindAnnotationGroups[BeamConditional](nil)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(groups).To(BeEmpty())
+
+			groups, err = tc.FindAnnotationGroups[BeamConditional](reflect.TypeFor[int]())
+			Expect(err).NotTo(HaveOccurred())
+			Expect(groups).To(BeEmpty())
+
+			// Group field with struct tag
+			type taggedGroup struct { //nolint:tagliatelle // intentional invalid tag on generic group field
+				ConditionalOnAny[struct {
+					ConditionalOnProfile `Name:"dev"`
+				}] `Name:"invalid"`
+			}
+			_, err = tc.FindAnnotationGroups[BeamConditional](reflect.TypeFor[*taggedGroup]())
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal("AnnotationTagError"))
+
+			// Non-struct type argument
+			type nonStructGroup struct {
+				ConditionalOnAll[int]
+			}
+			_, err = tc.FindAnnotationGroups[BeamConditional](reflect.TypeFor[*nonStructGroup]())
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal("AnnotationSchemaError"))
+
+			// Unsupported field inside group struct
+			type badMember struct {
+				ConditionalOnAny[struct {
+					Name string
+				}]
+			}
+			_, err = tc.FindAnnotationGroups[BeamConditional](reflect.TypeFor[*badMember]())
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal("AnnotationSchemaError"))
+
+			// Group implementing both All and Any
+			type bothAllAndAny[T any] interface {
+				All[BeamConditional]
+				Any[BeamConditional]
+				_Group(T)
+			}
+			type invalidModeHost struct {
+				bothAllAndAny[struct {
+					ConditionalOnProfile
+				}]
+			}
+			_, err = tc.FindAnnotationGroups[BeamConditional](reflect.TypeFor[*invalidModeHost]())
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal("AnnotationSchemaError"))
+
+			// Group missing _Group(T)
+			type missingGroupMethod interface {
+				All[BeamConditional]
+			}
+			type missingMethodHost struct {
+				missingGroupMethod
+			}
+			_, err = tc.FindAnnotationGroups[BeamConditional](reflect.TypeFor[*missingMethodHost]())
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal("AnnotationSchemaError"))
+
+			// Error inside nested group propagates
+			type badNestedGroup struct {
+				ConditionalOnAll[struct {
+					ConditionalOnAny[int]
+				}]
+			}
+			_, err = tc.FindAnnotationGroups[BeamConditional](reflect.TypeFor[*badNestedGroup]())
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal("AnnotationSchemaError"))
+
+			// Direct self-cycle inside group members
+			type cyclicMembers struct {
+				_ ConditionalOnAll[cyclicMembers]
+			}
+			type cyclicHost struct {
+				ConditionalOnAll[cyclicMembers]
+			}
+			_, err = tc.FindAnnotationGroups[BeamConditional](reflect.TypeFor[*cyclicHost]())
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal("AnnotationSchemaError"))
+
+			// Self-referential host
+			type selfCyclicHost struct {
+				ConditionalOnAll[selfCyclicHost]
+			}
+			_, err = tc.FindAnnotationGroups[BeamConditional](reflect.TypeFor[*selfCyclicHost]())
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal("AnnotationSchemaError"))
+
+			// Mutual recursion across two group types
+			type mutualHost struct {
+				ConditionalOnAll[mutualGroupA]
+			}
+			_, err = tc.FindAnnotationGroups[BeamConditional](reflect.TypeFor[*mutualHost]())
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal("AnnotationSchemaError"))
+
+			// Reusing the same named group struct in separate sibling branches remains valid
+			// and preserves each occurrence's Mode while memoizing empty and non-empty bodies.
+			type sharedBranch struct {
+				ConditionalOnProfile `Name:"dev"`
+			}
+			type emptyShared struct{}
+			type siblingReuseHost struct {
+				ConditionalOnAll[struct {
+					_ ConditionalOnAll[sharedBranch]
+					_ ConditionalOnAny[sharedBranch]
+					_ ConditionalOnAll[emptyShared]
+					_ ConditionalOnAny[emptyShared]
+				}]
+			}
+			modes := AnnotationGroupMode{}.New()
+			reused, err := tc.FindAnnotationGroups[BeamConditional](reflect.TypeFor[*siblingReuseHost]())
+			Expect(err).NotTo(HaveOccurred())
+			Expect(reused).To(HaveLen(1))
+			Expect(reused[0].Groups).To(HaveLen(2))
+			Expect(reused[0].Groups[0].Mode).To(Equal(modes.ALL))
+			Expect(reused[0].Groups[1].Mode).To(Equal(modes.ANY))
+			Expect(reused[0].Groups[0].Fields).To(HaveLen(1))
+			Expect(reused[0].Groups[1].Fields).To(HaveLen(1))
+
+			// Non-interface type parameter I returns AnnotationSchemaError instead of panicking.
+			_, err = tc.FindAnnotationGroups[int](reflect.TypeFor[*siblingReuseHost]())
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal("AnnotationSchemaError"))
+		})
+
+		It("builds and caches ScopedAnnotationType and resolves lookups against it", func() {
+			tc := NewTypeCache()
+
+			Expect(tc.ScopedAnnotationType(nil)).To(BeNil())
+			Expect(tc.ScopedAnnotationType(&reflect.StructField{})).To(BeNil())
+
+			field := &reflect.StructField{
+				Name: "_",
+				Type: reflect.TypeFor[ConditionalOnProfile](),
+				Tag:  `Name:"dev"`,
+			}
+			scoped := tc.ScopedAnnotationType(field)
+			Expect(scoped).NotTo(BeNil())
+			// Second call hits cache and returns identical type.
+			Expect(tc.ScopedAnnotationType(field)).To(Equal(scoped))
+			// Preserves exported condition type name for raw FieldByName lookup.
+			rawByName, hasByName := scoped.Elem().FieldByName("ConditionalOnProfile")
+			Expect(hasByName).To(BeTrue())
+			Expect(rawByName.Tag).To(Equal(reflect.StructTag(`Name:"dev"`)))
+
+			// Unexported interface type falls back to "Annotation" without panicking.
+			type unexportedCond interface {
+				BeamConditional
+				_unexportedCond()
+			}
+			unexportedScoped := tc.ScopedAnnotationType(&reflect.StructField{
+				Name: "_",
+				Type: reflect.TypeFor[unexportedCond](),
+			})
+			Expect(unexportedScoped).NotTo(BeNil())
+			_, hasFallbackName := unexportedScoped.Elem().FieldByName("Annotation")
+			Expect(hasFallbackName).To(BeTrue())
+			Expect(tc.FindFieldWithAnnotation[unexportedCond](unexportedScoped)).NotTo(BeNil())
+
+			// Exported instantiated generic interface (name contains "[" and "]") falls back
+			// to "Annotation" instead of panicking in reflect.StructOf.
+			genericScoped := tc.ScopedAnnotationType(&reflect.StructField{
+				Name: "_",
+				Type: reflect.TypeFor[ExportedGenericCond[string]](),
+			})
+			Expect(genericScoped).NotTo(BeNil())
+			_, hasGenericFallback := genericScoped.Elem().FieldByName("Annotation")
+			Expect(hasGenericFallback).To(BeTrue())
+			Expect(tc.FindFieldWithAnnotation[ExportedGenericCond[string]](genericScoped)).NotTo(BeNil())
+
+			// Unnamed interface type (empty Name) falls back to "Annotation" without panicking.
+			anonScoped := tc.ScopedAnnotationType(&reflect.StructField{
+				Name: "_",
+				Type: reflect.TypeFor[interface{ BeamConditional }](),
+			})
+			Expect(anonScoped).NotTo(BeNil())
+			_, hasAnonFallback := anonScoped.Elem().FieldByName("Annotation")
+			Expect(hasAnonFallback).To(BeTrue())
+
+			// Matching lookups
+			found := tc.FindFieldWithAnnotation[ConditionalOnProfile](scoped)
+			Expect(found).NotTo(BeNil())
+			Expect(found.Anonymous).To(BeTrue())
+			Expect(found.Tag).To(Equal(reflect.StructTag(`Name:"dev"`)))
+
+			vals, err := tc.Parse[ConditionalOnProfile](scoped)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(vals.GetOrDefault("Name", "")).To(Equal("dev"))
+
+			foundIface := tc.FindFieldForInterface[BeamConditional](scoped)
+			Expect(foundIface).NotTo(BeNil())
+			Expect(foundIface.Type).To(Equal(reflect.TypeFor[ConditionalOnProfile]()))
+
+			foundFields := tc.FindFieldsForInterface[BeamConditional](scoped)
+			Expect(foundFields).To(HaveLen(1))
+			Expect(foundFields[0].Tag).To(Equal(reflect.StructTag(`Name:"dev"`)))
+
+			// Non-matching lookups return nil / empty
+			Expect(tc.FindFieldWithAnnotation[ConditionalOnProperty](scoped)).To(BeNil())
+			Expect(tc.FindFieldForInterface[BeamAttribute](scoped)).To(BeNil())
+			Expect(tc.FindFieldsForInterface[BeamAttribute](scoped)).To(BeEmpty())
 		})
 	})
 })

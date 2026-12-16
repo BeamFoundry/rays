@@ -48,6 +48,26 @@ type AnnotationSchema struct {
 	AliasIndex map[string]string
 }
 
+// AnnotationGroupModes defines the logical combination modes for [AnnotationGroup] fields.
+type AnnotationGroupModes struct {
+	ALL,
+	ANY Enum[AnnotationGroupModes]
+}
+
+// AnnotationGroupMode is a type alias for Enum[AnnotationGroupModes].
+type AnnotationGroupMode = Enum[AnnotationGroupModes]
+
+// ParsedAnnotationGroup describes a discovered [AnnotationGroup] field on a struct
+// (such as [ConditionalOnAll] or [ConditionalOnAny]), including its direct member fields
+// and any nested annotation groups.
+type ParsedAnnotationGroup struct {
+	GroupType reflect.Type
+	Fields    []reflect.StructField
+	Groups    []ParsedAnnotationGroup
+	Field     reflect.StructField
+	Mode      AnnotationGroupMode
+}
+
 // AnnotationValues holds parsed and type-converted annotation struct-tag values,
 // keyed strictly by each property's canonical name.
 type AnnotationValues struct {
@@ -261,6 +281,78 @@ func (this *TypeCache) InstantiateUniqueImplementer[I any](extra ...reflect.Type
 	return reflect.New(types[0].Elem()).Interface().(I), true
 }
 
+type scopedAnnotationMarker struct{}
+
+type scopedAnnotationKey struct {
+	fieldType reflect.Type
+	tag       reflect.StructTag
+}
+
+var (
+	scopedAnnotationMarkerType = reflect.TypeFor[scopedAnnotationMarker]()
+	scopedAnnotationTypeCache  sync.Map // map[scopedAnnotationKey]reflect.Type
+)
+
+func isValidExportedIdentifier(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i, r := range name {
+		if i == 0 {
+			if !unicode.IsUpper(r) {
+				return false
+			}
+			continue
+		}
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+// ScopedAnnotationType returns a cached synthetic struct-pointer [reflect.Type] carrying
+// a single annotation field so legacy evaluators calling [TypeCache.Parse] or
+// [TypeCache.FindFieldWithAnnotation] on [Beam.AnnotatedType] can inspect grouped or
+// repeated condition fields without triggering reflect.StructOf embedded-interface limits.
+func (this *TypeCache) ScopedAnnotationType(field *reflect.StructField) reflect.Type {
+	if field == nil || field.Type == nil {
+		return nil
+	}
+	key := scopedAnnotationKey{fieldType: field.Type, tag: field.Tag}
+	if cached, ok := scopedAnnotationTypeCache.Load(key); ok {
+		return cached.(reflect.Type)
+	}
+	const markerFieldName = "RaysScopedMarker"
+	fieldName := "Annotation"
+	if name := field.Type.Name(); name != markerFieldName && isValidExportedIdentifier(name) {
+		fieldName = name
+	}
+	st := reflect.StructOf([]reflect.StructField{
+		{
+			Name: markerFieldName,
+			Type: scopedAnnotationMarkerType,
+		},
+		{
+			Name: fieldName,
+			Type: field.Type,
+			Tag:  field.Tag,
+		},
+	})
+	ptrType := reflect.PointerTo(st)
+	actual, _ := scopedAnnotationTypeCache.LoadOrStore(key, ptrType)
+	return actual.(reflect.Type)
+}
+
+func scopedAnnotationField(structType reflect.Type) (*reflect.StructField, bool) {
+	if structType.NumField() == 2 && structType.Field(0).Type == scopedAnnotationMarkerType {
+		f := structType.Field(1)
+		f.Anonymous = true
+		return &f, true
+	}
+	return nil, false
+}
+
 // FindFieldWithAnnotation returns the first anonymous interface field on reflectType whose exact type is A.
 func (this *TypeCache) FindFieldWithAnnotation[A any](reflectType reflect.Type) *reflect.StructField {
 	structType, ok := derefStructType(reflectType)
@@ -268,6 +360,12 @@ func (this *TypeCache) FindFieldWithAnnotation[A any](reflectType reflect.Type) 
 		return nil
 	}
 	annotation := reflect.TypeFor[A]()
+	if f, isScoped := scopedAnnotationField(structType); isScoped {
+		if f.Type == annotation {
+			return f
+		}
+		return nil
+	}
 	for field := range structType.Fields() {
 		if !field.Anonymous || field.Type.Kind() != reflect.Interface {
 			continue
@@ -291,6 +389,12 @@ func (this *TypeCache) FindFieldForInterface[I any](reflectType reflect.Type) *r
 		return nil
 	}
 	iface := reflect.TypeFor[I]()
+	if f, isScoped := scopedAnnotationField(structType); isScoped {
+		if f.Type.Kind() == reflect.Interface && f.Type.Implements(iface) {
+			return f
+		}
+		return nil
+	}
 	for field := range structType.Fields() {
 		if !field.Anonymous || field.Type.Kind() != reflect.Interface {
 			continue
@@ -309,6 +413,12 @@ func (this *TypeCache) FindFieldsForInterface[I any](reflectType reflect.Type) [
 		return nil
 	}
 	iface := reflect.TypeFor[I]()
+	if f, isScoped := scopedAnnotationField(structType); isScoped {
+		if f.Type.Kind() == reflect.Interface && f.Type.Implements(iface) {
+			return []reflect.StructField{*f}
+		}
+		return nil
+	}
 	var fields []reflect.StructField
 	for field := range structType.Fields() {
 		if !field.Anonymous || field.Type.Kind() != reflect.Interface {
@@ -319,6 +429,139 @@ func (this *TypeCache) FindFieldsForInterface[I any](reflectType reflect.Type) [
 		}
 	}
 	return fields
+}
+
+type parsedAnnotationGroupBody struct {
+	fields []reflect.StructField
+	groups []ParsedAnnotationGroup
+}
+
+// FindAnnotationGroups returns all non-empty [AnnotationGroup][I] fields (anonymous or blank "_")
+// declared on reflectType, recursively extracting their member fields implementing I and any
+// nested [AnnotationGroup][I] declarations. Empty groups are ignored as if not declared.
+func (this *TypeCache) FindAnnotationGroups[I any](reflectType reflect.Type) ([]ParsedAnnotationGroup, Error) {
+	itemIface := reflect.TypeFor[I]()
+	if itemIface.Kind() != reflect.Interface {
+		return nil, NewError("AnnotationSchemaError", "Annotation group item type must be an interface", "type", itemIface)
+	}
+	structType, ok := derefStructType(reflectType)
+	if !ok {
+		return nil, nil
+	}
+	groupIface := reflect.TypeFor[AnnotationGroup[I]]()
+	allIface := reflect.TypeFor[All[I]]()
+	anyIface := reflect.TypeFor[Any[I]]()
+
+	var groups []ParsedAnnotationGroup
+	visiting := map[reflect.Type]struct{}{structType: {}}
+	memo := map[reflect.Type]parsedAnnotationGroupBody{}
+	for field := range structType.Fields() {
+		if (!field.Anonymous && field.Name != "_") || field.Type.Kind() != reflect.Interface {
+			continue
+		}
+		if !field.Type.Implements(groupIface) {
+			continue
+		}
+		parsed, ok, err := parseAnnotationGroup(&field, groupIface, allIface, anyIface, itemIface, visiting, memo)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			groups = append(groups, *parsed)
+		}
+	}
+	return groups, nil
+}
+
+func parseAnnotationGroup(
+	field *reflect.StructField,
+	groupIface, allIface, anyIface, itemIface reflect.Type,
+	visiting map[reflect.Type]struct{},
+	memo map[reflect.Type]parsedAnnotationGroupBody,
+) (*ParsedAnnotationGroup, bool, Error) {
+	if field.Tag != "" {
+		return nil, false, NewError("AnnotationTagError", "Annotation group does not support struct tags", "annotation", field.Type.String(), "tag", string(field.Tag))
+	}
+
+	isAll := field.Type.Implements(allIface)
+	isAny := field.Type.Implements(anyIface)
+	if isAll == isAny {
+		return nil, false, NewError("AnnotationSchemaError", "Annotation group must implement exactly one of All or Any", "annotation", field.Type.String())
+	}
+
+	modes := AnnotationGroupMode{}.New()
+	mode := modes.ALL
+	if isAny {
+		mode = modes.ANY
+	}
+
+	m, ok := field.Type.MethodByName("_Group")
+	if !ok || m.Type.NumIn() != 1 || m.Type.NumOut() != 0 {
+		return nil, false, NewError("AnnotationSchemaError", "Annotation group must declare _Group(T)", "annotation", field.Type.String())
+	}
+
+	groupStruct := m.Type.In(0)
+	if groupStruct.Kind() != reflect.Struct {
+		return nil, false, NewError("AnnotationSchemaError", "Annotation group type argument must be a struct", "annotation", field.Type.String(), "type", groupStruct.String())
+	}
+
+	if _, seen := visiting[groupStruct]; seen {
+		return nil, false, NewError("AnnotationSchemaError", "Cyclic annotation group detected", "annotation", field.Type.String(), "type", groupStruct.String())
+	}
+
+	if body, cached := memo[groupStruct]; cached {
+		if len(body.fields) == 0 && len(body.groups) == 0 {
+			return nil, false, nil
+		}
+		return &ParsedAnnotationGroup{
+			Mode:      mode,
+			Field:     *field,
+			GroupType: groupStruct,
+			Fields:    body.fields,
+			Groups:    body.groups,
+		}, true, nil
+	}
+
+	visiting[groupStruct] = struct{}{}
+	defer delete(visiting, groupStruct)
+
+	var memberFields []reflect.StructField
+	var nestedGroups []ParsedAnnotationGroup
+
+	for cf := range groupStruct.Fields() {
+		if cf.Type.Kind() == reflect.Interface && cf.Type.Implements(groupIface) {
+			nested, nonEmpty, err := parseAnnotationGroup(&cf, groupIface, allIface, anyIface, itemIface, visiting, memo)
+			if err != nil {
+				return nil, false, err
+			}
+			if nonEmpty {
+				nestedGroups = append(nestedGroups, *nested)
+			}
+			continue
+		}
+		if cf.Type.Kind() == reflect.Interface && cf.Type.Implements(itemIface) {
+			memberFields = append(memberFields, cf)
+			continue
+		}
+		return nil, false, NewError("AnnotationSchemaError", "Unsupported field in annotation group", "annotation", field.Type.String(), "field", cf.Name, "type", cf.Type.String())
+	}
+
+	memo[groupStruct] = parsedAnnotationGroupBody{
+		fields: memberFields,
+		groups: nestedGroups,
+	}
+
+	if len(memberFields) == 0 && len(nestedGroups) == 0 {
+		return nil, false, nil
+	}
+
+	return &ParsedAnnotationGroup{
+		Mode:      mode,
+		Field:     *field,
+		GroupType: groupStruct,
+		Fields:    memberFields,
+		Groups:    nestedGroups,
+	}, true, nil
 }
 
 // Schema returns the cached [AnnotationSchema] for annotation interface A.

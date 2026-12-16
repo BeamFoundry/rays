@@ -436,7 +436,12 @@ func (this *Container) filterConditionalBeams() Error {
 			if this.IsChildBeam(beam) {
 				continue
 			}
-			if condition := this.GetBeamCondition(beam, includePostEvent); condition != nil {
+			condition, hasCondition, err := this.GetBeamCondition(beam, includePostEvent)
+			if err != nil {
+				err.LogError("beam", beam.Type())
+				return err
+			}
+			if hasCondition {
 				ok, err := condition.EvaluateBeamCondition(beam, this)
 				if err != nil {
 					err.LogError("beam", beam.Type())
@@ -458,7 +463,12 @@ func (this *Container) filterConditionalBeams() Error {
 			if !this.IsChildBeam(beam) {
 				continue
 			}
-			if condition := this.GetBeamCondition(beam, includePostEvent); condition != nil {
+			condition, hasCondition, err := this.GetBeamCondition(beam, includePostEvent)
+			if err != nil {
+				err.LogError("beam", beam.Type())
+				return err
+			}
+			if hasCondition {
 				ok, err := condition.EvaluateBeamCondition(beam, this)
 				if err != nil {
 					err.LogError("beam", beam.Type())

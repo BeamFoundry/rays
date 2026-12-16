@@ -1,6 +1,7 @@
 package container
 
 import (
+	"reflect"
 	"runtime/debug"
 	"slices"
 	"strconv"
@@ -19,18 +20,25 @@ type ConditionalOnProfileEvaluator struct {
 
 var _, _ = any(&ConditionalOnProfileEvaluator{}).(BeamConditionEvaluator)
 
-var _ BeamConditionEvaluator = &ConditionalOnProfileEvaluator{}
+var (
+	_ BeamConditionEvaluator      = &ConditionalOnProfileEvaluator{}
+	_ FieldBeamConditionEvaluator = &ConditionalOnProfileEvaluator{}
+)
 
 func (this *ConditionalOnProfileEvaluator) EvaluateBeamCondition(beam Beam, environment InitializingContext) (bool, Error) {
-	reflectType := beam.AnnotatedType()
-	vals, err := DefaultTypeCache.Parse[ConditionalOnProfile](reflectType)
+	field := DefaultTypeCache.FindFieldWithAnnotation[ConditionalOnProfile](beam.AnnotatedType())
+	return this.EvaluateFieldCondition(beam, field, environment)
+}
+
+func (this *ConditionalOnProfileEvaluator) EvaluateFieldCondition(beam Beam, field *reflect.StructField, environment InitializingContext) (bool, Error) {
+	vals, err := DefaultTypeCache.ParseField(field)
 	if err != nil {
 		return false, err
 	}
 
 	rawProfiles := strings.TrimSpace(vals.GetOrDefault(NameAttribute, ""))
 	if rawProfiles == "" {
-		services.Get().Logger.Trace("Empty profile name, assuming true", "type", reflectType.Elem().Name())
+		services.Get().Logger.Trace("Empty profile name, assuming true", "type", beam.Type())
 		return true, nil
 	}
 	activeProfiles := environment.ActiveProfiles()
@@ -45,17 +53,17 @@ func (this *ConditionalOnProfileEvaluator) EvaluateBeamCondition(beam Beam, envi
 				continue
 			}
 			if !slices.Contains(activeProfiles, negatedProfile) {
-				services.Get().Logger.Trace("Negated profile not active", "type", reflectType.Name(), "profile", negatedProfile)
+				services.Get().Logger.Trace("Negated profile not active", "type", beam.Type(), "profile", negatedProfile)
 				return true, nil
 			}
-			services.Get().Logger.Trace("Negated profile is active", "type", reflectType.Name(), "profile", negatedProfile)
+			services.Get().Logger.Trace("Negated profile is active", "type", beam.Type(), "profile", negatedProfile)
 			continue
 		}
 		if slices.Contains(activeProfiles, profile) {
-			services.Get().Logger.Trace("Profile found", "type", reflectType.Name(), "profile", profile)
+			services.Get().Logger.Trace("Profile found", "type", beam.Type(), "profile", profile)
 			return true, nil
 		}
-		services.Get().Logger.Trace("Profile not found", "type", reflectType.Name(), "profile", profile)
+		services.Get().Logger.Trace("Profile not found", "type", beam.Type(), "profile", profile)
 	}
 	return false, nil
 }
@@ -68,11 +76,18 @@ type ConditionalOnPropertyEvaluator struct {
 
 var _, _ = any(&ConditionalOnPropertyEvaluator{}).(BeamConditionEvaluator)
 
-var _ BeamConditionEvaluator = &ConditionalOnPropertyEvaluator{}
+var (
+	_ BeamConditionEvaluator      = &ConditionalOnPropertyEvaluator{}
+	_ FieldBeamConditionEvaluator = &ConditionalOnPropertyEvaluator{}
+)
 
 func (this *ConditionalOnPropertyEvaluator) EvaluateBeamCondition(beam Beam, container InitializingContext) (bool, Error) {
-	reflectType := beam.AnnotatedType()
-	vals, err := DefaultTypeCache.Parse[ConditionalOnProperty](reflectType)
+	field := DefaultTypeCache.FindFieldWithAnnotation[ConditionalOnProperty](beam.AnnotatedType())
+	return this.EvaluateFieldCondition(beam, field, container)
+}
+
+func (this *ConditionalOnPropertyEvaluator) EvaluateFieldCondition(beam Beam, field *reflect.StructField, container InitializingContext) (bool, Error) {
+	vals, err := DefaultTypeCache.ParseField(field)
 	if err != nil {
 		return false, err
 	}
@@ -172,21 +187,88 @@ func (this *ConditionalOnCGOEvaluator) EvaluateBeamCondition(_ Beam, _ Initializ
 }
 
 // ---
+
+type conditionScopedBeam struct {
+	Beam
+	annotatedType reflect.Type
+}
+
+func (this *conditionScopedBeam) AnnotatedType() reflect.Type {
+	return this.annotatedType
+}
+
+func scopedBeamForField(beam Beam, field *reflect.StructField, groupType reflect.Type) Beam {
+	if groupType == nil {
+		return beam
+	}
+	return &conditionScopedBeam{
+		Beam:          beam,
+		annotatedType: DefaultTypeCache.ScopedAnnotationType(field),
+	}
+}
+
+type conditionOutcome uint8
+
+const (
+	conditionFalse conditionOutcome = iota
+	conditionTrue
+	conditionUndecided
+)
+
+type partialConditionEvaluator interface {
+	evaluatePartial(beam Beam, environment InitializingContext) (conditionOutcome, Error)
+}
+
+type fieldConditionEvaluator struct {
+	groupType   reflect.Type
+	evaluator   BeamConditionEvaluator
+	field       reflect.StructField
+	isPostEvent bool
+}
+
+func (this *fieldConditionEvaluator) EvaluateBeamCondition(beam Beam, environment InitializingContext) (bool, Error) {
+	if fieldEval, ok := this.evaluator.(FieldBeamConditionEvaluator); ok {
+		return fieldEval.EvaluateFieldCondition(beam, &this.field, environment)
+	}
+	targetBeam := scopedBeamForField(beam, &this.field, this.groupType)
+	return this.evaluator.EvaluateBeamCondition(targetBeam, environment)
+}
+
+func (this *fieldConditionEvaluator) evaluatePartial(beam Beam, environment InitializingContext) (conditionOutcome, Error) {
+	if this.isPostEvent {
+		return conditionUndecided, nil
+	}
+	ok, err := this.EvaluateBeamCondition(beam, environment)
+	if err != nil {
+		return conditionFalse, err
+	}
+	if ok {
+		return conditionTrue, nil
+	}
+	return conditionFalse, nil
+}
+
+type passOneConditionEvaluator struct {
+	root partialConditionEvaluator
+}
+
+func (this *passOneConditionEvaluator) EvaluateBeamCondition(beam Beam, environment InitializingContext) (bool, Error) {
+	outcome, err := this.root.evaluatePartial(beam, environment)
+	if err != nil {
+		return false, err
+	}
+	return outcome != conditionFalse, nil
+}
+
 type ConditionOnAllEvaluator struct {
-	BeamConditional
 	conditions []BeamConditionEvaluator
 }
 
-func AllCondition(conditions []BeamConditionEvaluator) BeamConditionEvaluator {
+func AllConditions(conditions []BeamConditionEvaluator) BeamConditionEvaluator {
 	return &ConditionOnAllEvaluator{conditions: conditions}
 }
 
 func (this *ConditionOnAllEvaluator) EvaluateBeamCondition(beam Beam, environment InitializingContext) (bool, Error) {
-	for _, field := range DefaultTypeCache.FindFieldsForInterface[BeamConditional](beam.AnnotatedType()) {
-		if _, err := DefaultTypeCache.ParseField(&field); err != nil {
-			return false, err
-		}
-	}
 	for _, condition := range this.conditions {
 		ok, err := condition.EvaluateBeamCondition(beam, environment)
 		if err != nil {
@@ -196,6 +278,66 @@ func (this *ConditionOnAllEvaluator) EvaluateBeamCondition(beam Beam, environmen
 			return false, nil
 		}
 	}
-
 	return true, nil
+}
+
+func (this *ConditionOnAllEvaluator) evaluatePartial(beam Beam, environment InitializingContext) (conditionOutcome, Error) {
+	undecided := false
+	for _, condition := range this.conditions {
+		outcome, err := condition.(partialConditionEvaluator).evaluatePartial(beam, environment)
+		if err != nil {
+			return conditionFalse, err
+		}
+		if outcome == conditionFalse {
+			return conditionFalse, nil
+		}
+		if outcome == conditionUndecided {
+			undecided = true
+		}
+	}
+	if undecided {
+		return conditionUndecided, nil
+	}
+	return conditionTrue, nil
+}
+
+type ConditionOnAnyEvaluator struct {
+	conditions []BeamConditionEvaluator
+}
+
+func AnyConditions(conditions []BeamConditionEvaluator) BeamConditionEvaluator {
+	return &ConditionOnAnyEvaluator{conditions: conditions}
+}
+
+func (this *ConditionOnAnyEvaluator) EvaluateBeamCondition(beam Beam, environment InitializingContext) (bool, Error) {
+	for _, condition := range this.conditions {
+		ok, err := condition.EvaluateBeamCondition(beam, environment)
+		if err != nil {
+			return false, err
+		}
+		if ok {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (this *ConditionOnAnyEvaluator) evaluatePartial(beam Beam, environment InitializingContext) (conditionOutcome, Error) {
+	undecided := false
+	for _, condition := range this.conditions {
+		outcome, err := condition.(partialConditionEvaluator).evaluatePartial(beam, environment)
+		if err != nil {
+			return conditionFalse, err
+		}
+		if outcome == conditionTrue {
+			return conditionTrue, nil
+		}
+		if outcome == conditionUndecided {
+			undecided = true
+		}
+	}
+	if undecided {
+		return conditionUndecided, nil
+	}
+	return conditionFalse, nil
 }

@@ -174,3 +174,43 @@ type ConditionalOnCGO interface {
 	BeamConditional
 	_ConditionalOnCGO()
 }
+
+// ConditionalOnAll groups multiple [BeamConditional] markers (and/or nested [ConditionalOnAll] /
+// [ConditionalOnAny] groups) inside struct type T and matches only when ALL members evaluate to true.
+//
+// Fields inside T may be embedded anonymously or declared with a blank ("_") or custom field name
+// to allow repeating the same condition type multiple times:
+//
+//	type MyService struct {
+//	    Service
+//	    ConditionalOnAll[struct {
+//	        _ ConditionalOnProperty `Name:"app.featureA"`
+//	        _ ConditionalOnProperty `Name:"app.featureB"`
+//	    }]
+//	}
+//
+// Empty groups (e.g. ConditionalOnAll[struct{}]) are ignored as if not declared.
+type ConditionalOnAll[T any] interface {
+	All[BeamConditional]
+	_Group(T)
+}
+
+// ConditionalOnAny groups multiple [BeamConditional] markers (and/or nested [ConditionalOnAll] /
+// [ConditionalOnAny] groups) inside struct type T and matches when ANY member evaluates to true.
+//
+// Fields inside T may be embedded anonymously or declared with a blank ("_") or custom field name
+// to allow repeating the same condition type multiple times:
+//
+//	type MyService struct {
+//	    Service
+//	    ConditionalOnAny[struct {
+//	        ConditionalOnProfile  `Name:"dev"`
+//	        ConditionalOnProperty `Name:"app.mock.enabled"`
+//	    }]
+//	}
+//
+// Empty groups (e.g. ConditionalOnAny[struct{}]) are ignored as if not declared.
+type ConditionalOnAny[T any] interface {
+	Any[BeamConditional]
+	_Group(T)
+}
