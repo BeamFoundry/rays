@@ -584,6 +584,13 @@ var _ = Describe("Errors", func() {
 		Expect(err).To(HaveOccurred())
 		Expect(err.Name()).To(Equal("AnnotationTagError"))
 	})
+	It("will fail Initialize when automatic scanning encounters a BeamAttributeConflict", func() {
+		GetContainer().SetScanFor(reflect.TypeFor[scannedBadAttrMarker]())
+		GetContainer().EnableScanning()
+		err := GetContainer().Initialize()
+		Expect(err).To(HaveOccurred())
+		Expect(err.Name()).To(Equal("BeamAttributeConflict"))
+	})
 })
 
 type badParentAttrConfig struct {
@@ -676,3 +683,15 @@ type ScannedBadTagBeam struct {
 }
 
 var _, _ = any(&ScannedBadTagBeam{}).(scannedBadTagMarker)
+
+type scannedBadAttrMarker interface {
+	_ScannedBadAttrMarker()
+}
+
+type ScannedBadAttrBeam struct {
+	scannedBadAttrMarker
+	Server      `Name:"api"`
+	FiberServer `Name:"primary"`
+}
+
+var _, _ = any(&ScannedBadAttrBeam{}).(scannedBadAttrMarker)
