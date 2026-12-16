@@ -78,37 +78,40 @@ type ImageService struct {
 
 ### BeamAttributes
 
-Other attributes can be defined. Those are easily extendable.
+Other attributes can be defined and are easily extendable.
 
-For example the `Server` `BeamAttribute`, defined in the `core` package, with a corresponding
-`BeamAttributeEvaluator` implementation (hidden in an internal package), lets you another attribute
-in the injection tag.
+For example, the `Server` `BeamAttribute`, defined in the `core` package, with a corresponding
+`BeamAttributeEvaluator` implementation (hidden in an internal package), lets you add another attribute
+to injection tags:
 
 ```go
 type Server interface {
-	  BeamAttribute
-	  _Server()
+	BeamAttribute
+	_Server()
+	_Name_Server() string
 }
 
 type ServerEvaluator struct {
-	  Server
+	Server
 }
 
-// Ensute type is compiled in.
+// Ensure type is compiled in.
 var _, _ = any(&ServerEvaluator{}).(BeamAttributeEvaluator)
 
-// Ensure interface
+// Ensure interface implementation.
 var _ BeamAttributeEvaluator = &ServerEvaluator{}
 
 // EvaluateBeamAttribute implements [BeamAttributeEvaluator].
-func (q *ServerEvaluator) EvaluateBeamAttribute(beam Beam) string {
-    // FindFieldForInterface() and GetFieldFirstTag() are defined in the [core] package.
-    field := FindFieldForInterface[Server](beam.AnnotatedType())
-    return GetFieldFirstTag(field, []string{"_", "Name", "Server"})
+func (q *ServerEvaluator) EvaluateBeamAttribute(beam Beam) (string, Error) {
+	vals, err := DefaultTypeCache.ParseForInterface[Server](beam.AnnotatedType())
+	if err != nil {
+		return "", err
+	}
+	return vals.GetOrDefault("Name", ""), nil
 }
 ```
 
-So example your could wire on the `Server` attribute :
+For example, you can wire on the `Server` attribute:
 
 ```go
 import . "github.com/BeamFoundry/rays/pkg/core"
@@ -143,6 +146,65 @@ type ImageService struct {
     store *Storage `@:"Inject"`
 }
 ```
+
+#### Deriving BeamAttributes (`DerivedBeamAttributeEvaluator`)
+
+You can specialize an existing `BeamAttribute` using single-parent interface composition — for example,
+deriving `FiberServer` from `Server` so Fiber-specific modules can group by `FiberServer` while
+framework-agnostic modules (such as a shared security module) continue grouping by a namespaced `Server`
+value without `"primary"` collisions across server stacks.
+
+Declare a unique unexported marker method (e.g., `_FiberServer()`) on the derived interface, and
+implement `DerivedBeamAttributeEvaluator` on its evaluator:
+
+```go
+type FiberServer interface {
+	Server
+	_FiberServer()
+}
+
+type FiberServerEvaluator struct {
+	FiberServer
+}
+
+var _, _ = any(&FiberServerEvaluator{}).(DerivedBeamAttributeEvaluator)
+
+func (e *FiberServerEvaluator) EvaluateBeamAttribute(beam Beam) (string, Error) {
+	vals, err := DefaultTypeCache.ParseForInterface[FiberServer](beam.AnnotatedType())
+	if err != nil {
+		return "", err
+	}
+	return vals.GetOrDefault("Name", "primary"), nil
+}
+
+func (e *FiberServerEvaluator) EvaluateParentBeamAttribute(beam Beam) (string, Error) {
+	return "rays.fiber." + beam.Attributes()["FiberServer"], nil
+}
+```
+
+When a Beam embeds `FiberServer` (untagged or with `Name:"admin"`), `BeamBuilder.Build()` runs
+`EvaluateBeamAttribute` first (registering `FiberServer="primary"` or `"admin"`), then runs
+`EvaluateParentBeamAttribute` to register the direct parent attribute (`Server="rays.fiber.primary"` or
+`"rays.fiber.admin"`):
+
+- **Single-parent chaining**: The direct parent is resolved among `BeamAttribute` types that have a
+  registered `BeamAttributeEvaluator` (intermediate interfaces without an evaluator are transparent).
+  If that parent attribute's evaluator also implements `DerivedBeamAttributeEvaluator`, evaluation
+  continues upward along the single-parent chain. Multi-parent (diamond) derived attributes fail with
+  `AmbiguousParentBeamAttribute`, and a root attribute evaluator implementing
+  `DerivedBeamAttributeEvaluator` fails with `InvalidDerivedBeamAttribute`.
+- **Optional child, required parent**: `EvaluateBeamAttribute` may return `""` if you only want to
+  register the specialized parent attribute. Returning `""` or an `Error` from
+  `EvaluateParentBeamAttribute` aborts `BeamBuilder.Build()` (`EmptyParentBeamAttribute` on empty
+  string) without defining any attributes. If you only want to register the child attribute, implement
+  `BeamAttributeEvaluator` without `DerivedBeamAttributeEvaluator`.
+- **No evaluator, no evaluation**: A derived or wrapper `BeamAttribute` without its own evaluator is
+  skipped (no attribute is defined; use a Go type alias such as `type CustomServer = Server` if you
+  only want an alias).
+- **Conflict detection**: Embedding both a parent and derived attribute on the same Beam (e.g. `Server`
+  and `FiberServer`), or two sibling derived attributes that write the same parent key (e.g.
+  `FiberServer` and `EchoServer` both writing `"Server"`), fails `BeamBuilder.Build()` with
+  `BeamAttributeConflict`.
 
 ## Optional Injection (`Optional[T]`)
 
