@@ -11,6 +11,13 @@ import (
 	. "github.com/BeamFoundry/rays/pkg/lang"
 )
 
+type textLabelMap map[string]string
+
+func (m *textLabelMap) UnmarshalText(text []byte) error {
+	(*m)["raw"] = string(text)
+	return nil
+}
+
 var _ = Describe("ConvertFromString", func() {
 	type TextEnum struct {
 		Enum[TextEnum]
@@ -46,6 +53,14 @@ var _ = Describe("ConvertFromString", func() {
 
 		_, err = ConvertFromString("INVALID", reflect.TypeFor[TextEnum]())
 		Expect(err).To(HaveOccurred())
+
+		vm, err := ConvertFromString("eu-west", reflect.TypeFor[textLabelMap]())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(vm.Interface().(textLabelMap)).To(Equal(textLabelMap{"raw": "eu-west"}))
+
+		vmp, err := ConvertFromString("us-east", reflect.TypeFor[*textLabelMap]())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(*vmp.Interface().(*textLabelMap)).To(Equal(textLabelMap{"raw": "us-east"}))
 	})
 
 	It("converts string to string, bool, signed/unsigned ints, and floats", func() {
@@ -80,6 +95,12 @@ var _ = Describe("ConvertFromString", func() {
 		Expect(err).To(HaveOccurred())
 
 		_, err = ConvertFromString("nope", reflect.TypeFor[int]())
+		Expect(err).To(HaveOccurred())
+
+		_, err = ConvertFromString("nope", reflect.TypeFor[uint]())
+		Expect(err).To(HaveOccurred())
+
+		_, err = ConvertFromString("nope", reflect.TypeFor[float64]())
 		Expect(err).To(HaveOccurred())
 
 		_, err = ConvertFromString("nope", reflect.TypeFor[[]string]())

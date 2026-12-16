@@ -3,6 +3,7 @@ package core
 import (
 	"maps"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -257,11 +258,7 @@ func (this *TypeCache) InstantiateUniqueImplementer[I any](extra ...reflect.Type
 	if len(types) != 1 {
 		return zero, false
 	}
-	inst, ok := reflect.New(types[0].Elem()).Interface().(I)
-	if !ok {
-		return zero, false
-	}
-	return inst, true
+	return reflect.New(types[0].Elem()).Interface().(I), true
 }
 
 // FindFieldWithAnnotation returns the first anonymous interface field on reflectType whose exact type is A.
@@ -439,10 +436,8 @@ func buildAnnotationSchema(annotationType reflect.Type) (*AnnotationSchema, Erro
 		}
 
 		parts := strings.Split(strings.TrimPrefix(m.Name, "_"), "_")
-		for _, part := range parts {
-			if part == "" {
-				return nil, NewError("AnnotationSchemaError", "Invalid annotation property method name", "annotation", annotationType.Name(), "method", m.Name)
-			}
+		if slices.Contains(parts, "") {
+			return nil, NewError("AnnotationSchemaError", "Invalid annotation property method name", "annotation", annotationType.Name(), "method", m.Name)
 		}
 
 		canonical := parts[0]

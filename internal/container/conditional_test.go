@@ -71,22 +71,30 @@ var _ = Describe("Conditional", func() {
 			Expect(beams).To(HaveLen(1))
 		})
 
-		It("accepts ConditionalOnProfile with '_' shorthand and rejects invalid tags", func() {
+		It("accepts ConditionalOnProfile with '_' shorthand and fails initialization on invalid tags", func() {
 			type BeamProfileShorthand struct {
 				Component
 				ConditionalOnProfile `_:"accepted"`
+			}
+			type BeamProfileProdShorthand struct {
+				Component
+				ConditionalOnProfile `_:"prod"`
 			}
 			type BeamProfileInvalidTag struct {
 				Component
 				ConditionalOnProfile `InvalidTag:"accepted"`
 			}
 			AddBeamFor(&BeamProfileShorthand{})
-			AddBeamFor(&BeamProfileInvalidTag{})
+			AddBeamFor(&BeamProfileProdShorthand{})
 			Expect(GetContainer().SetActiveProfiles([]string{"accepted"})).NotTo(HaveOccurred())
 			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
 
 			Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamProfileShorthand]())).To(HaveLen(1))
-			Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamProfileInvalidTag]())).To(BeEmpty())
+			Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamProfileProdShorthand]())).To(BeEmpty())
+
+			GetContainer().Reset()
+			AddBeamFor(&BeamProfileInvalidTag{})
+			Expect(GetContainer().Initialize()).To(HaveOccurred())
 		})
 
 		It("can reject Beam with Conditional annotation", func() {
@@ -345,7 +353,7 @@ var _ = Describe("Conditional", func() {
 				Expect(beams).To(BeEmpty())
 			})
 
-			It("rejects Beam PropertyCondition when annotation tags are invalid", func() {
+			It("fails initialization when PropertyCondition annotation tags are invalid", func() {
 				type BeamPropertyUnknownTag struct {
 					Component
 					ConditionalOnProperty `Name:"true" BadTag:"nope"`
@@ -356,11 +364,12 @@ var _ = Describe("Conditional", func() {
 				}
 				Expect(GetContainer().LoadConfig(config)).NotTo(HaveOccurred())
 				AddBeamFor(&BeamPropertyUnknownTag{})
-				AddBeamFor(&BeamPropertyInvalidBool{})
-				Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+				Expect(GetContainer().Initialize()).To(HaveOccurred())
 
-				Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamPropertyUnknownTag]())).To(BeEmpty())
-				Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamPropertyInvalidBool]())).To(BeEmpty())
+				GetContainer().Reset()
+				Expect(GetContainer().LoadConfig(config)).NotTo(HaveOccurred())
+				AddBeamFor(&BeamPropertyInvalidBool{})
+				Expect(GetContainer().Initialize()).To(HaveOccurred())
 			})
 		})
 	})

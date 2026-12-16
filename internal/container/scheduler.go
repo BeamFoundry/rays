@@ -43,13 +43,11 @@ func (this *Container) registerSchedulerTasks() Error {
 	var initTasks []pendingInitializingTask
 	var scheduledTasks []pendingScheduledTask
 
-	tc := this.TypeCache()
-
 	for _, beam := range this.GetAllBeams() {
 		t := beam.Type()
 		if this.IsChildBeam(beam) || beam.Scope() != singleton ||
 			(t.Kind() != reflect.Struct && (t.Kind() != reflect.Pointer || t.Elem().Kind() != reflect.Struct)) ||
-			tc.FindFieldForInterface[Stereotype](t) == nil {
+			DefaultTypeCache.FindFieldForInterface[Stereotype](t) == nil {
 			continue
 		}
 
@@ -62,8 +60,8 @@ func (this *Container) registerSchedulerTasks() Error {
 				continue
 			}
 
-			scheduledField := tc.FindFieldWithAnnotation[ScheduledTask](aType)
-			initField := tc.FindFieldWithAnnotation[InitializingTask](aType)
+			scheduledField := DefaultTypeCache.FindFieldWithAnnotation[ScheduledTask](aType)
+			initField := DefaultTypeCache.FindFieldWithAnnotation[InitializingTask](aType)
 			if scheduledField == nil && initField == nil {
 				continue
 			}
@@ -75,7 +73,7 @@ func (this *Container) registerSchedulerTasks() Error {
 				if mt.Type.NumOut() > 1 || (mt.Type.NumOut() == 1 && !mt.Type.Out(0).Implements(errType)) {
 					return NewError("InitializationError", "InitializingTask method must return nothing, error, or Error", "beam", beam.Type(), "method", mt.Name)
 				}
-				if _, err := tc.ParseField(initField); err != nil {
+				if _, err := DefaultTypeCache.ParseField(initField); err != nil {
 					return NewError("InitializationError", "InitializingTask annotation does not support struct tags", "beam", beam.Type(), "method", mt.Name, "tag", string(initField.Tag), "cause", err.Error())
 				}
 				if !this.launchTasksEnabled() {
@@ -109,7 +107,7 @@ func (this *Container) registerSchedulerTasks() Error {
 				continue
 			}
 
-			spec, err := parseScheduledTag(tc, scheduledField.Tag)
+			spec, err := parseScheduledTag(DefaultTypeCache, scheduledField.Tag)
 			if err != nil {
 				return err
 			}

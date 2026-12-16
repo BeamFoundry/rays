@@ -527,4 +527,113 @@ var _ = Describe("Errors", func() {
 		_, err := GetContainer().AddBeamFor(&BeamWithStringInject{})
 		Expect(err).To(HaveOccurred())
 	})
+	It("will error on invalid Qualifier and Server annotation tags", func() {
+		type badQualifierBeam struct {
+			Component
+			IgnoreScanning
+			Qualifier `Name:"a" Qualifier:"b"`
+		}
+		type badServerBeam struct {
+			Component
+			IgnoreScanning
+			Server `Name:"a" Server:"b"`
+		}
+		_, err := GetContainer().AddBeamFor(&badQualifierBeam{})
+		Expect(err).To(HaveOccurred())
+
+		_, err = GetContainer().AddBeamFor(&badServerBeam{})
+		Expect(err).To(HaveOccurred())
+	})
+	It("will error when Configuration parent or child beam annotations are invalid", func() {
+		_, err := GetContainer().AddBeamFor(&badParentAttrConfig{})
+		Expect(err).To(HaveOccurred())
+
+		_, err = GetContainer().AddBeamFor(&badChildScopeConfig{})
+		Expect(err).To(HaveOccurred())
+
+		_, err = GetContainer().AddBeamFor(&badChildAttrConfig{})
+		Expect(err).To(HaveOccurred())
+	})
+	It("will error on injecting a method annotated value with invalid attribute tags", func() {
+		parent := &BeamWithValue{}
+		val := &struct {
+			Qualifier `Name:"a" Qualifier:"b"`
+		}{}
+		err := GetContainer().InjectMethodAnnotedValue(reflect.ValueOf(val), parent)
+		Expect(err).To(HaveOccurred())
+	})
+	It("will error when a child beam has invalid conditional annotation tags", func() {
+		AddBeamFor(&badChildConditionalConfig{})
+		Expect(GetContainer().Initialize()).To(HaveOccurred())
+	})
+	It("will error when a BeamProvider returns a nil parent without error", func() {
+		_, err := GetContainer().AddBeamFor(&nilParentProvidedBeam{})
+		Expect(err).To(HaveOccurred())
+		Expect(err.Name()).To(Equal("InvalidType"))
+	})
 })
+
+type badParentAttrConfig struct {
+	Configuration
+	IgnoreScanning
+	Qualifier `Name:"a" Qualifier:"b"`
+}
+
+type badScopeReturnedBeam struct {
+	BeamScopeAnnotation `Bad:"x"`
+}
+
+type badChildScopeConfig struct {
+	Configuration
+	IgnoreScanning
+}
+
+func (this *badChildScopeConfig) Provide() *badScopeReturnedBeam {
+	return &badScopeReturnedBeam{}
+}
+
+type badChildAttrConfig struct {
+	Configuration
+	IgnoreScanning
+}
+
+func (this *badChildAttrConfig) Provide(
+	_ struct {
+		Qualifier `Name:"a" Qualifier:"b"`
+	},
+) *BeamWithValue {
+	return &BeamWithValue{}
+}
+
+type badChildConditionalConfig struct {
+	Configuration
+	IgnoreScanning
+}
+
+func (this *badChildConditionalConfig) Provide(
+	_ struct {
+		ConditionalOnProfile `InvalidTag:"dev"`
+	},
+) *BeamWithValue {
+	return &BeamWithValue{}
+}
+
+type nilParentStereotype interface {
+	Stereotype
+	_NilParentStereotype()
+}
+
+type NilParentBeamProvider struct {
+	nilParentStereotype
+}
+
+var _, _ = any(&NilParentBeamProvider{}).(BeamProvider)
+
+func (this *NilParentBeamProvider) ProvideBeam(reflect.Type, InitializingContext) (parent Beam, children []Beam, err Error) {
+	return nil, nil, nil
+}
+
+type nilParentProvidedBeam struct {
+	nilParentStereotype
+	IgnoreScanning
+}

@@ -59,7 +59,11 @@ func (this *Registry) AddBeamFor(ptr any) (Beam, Error) {
 		err.LogError()
 		return nil, err
 	}
-	beam := builder.Build()
+	beam, err := builder.Build()
+	if err != nil {
+		err.LogError()
+		return nil, err
+	}
 	if err := this.register(beam); err != nil {
 		err.LogError()
 		return nil, err
@@ -481,7 +485,10 @@ func (this *Registry) register(beam Beam) Error {
 }
 
 func (this *Registry) registerProvider(reflectType reflect.Type, provider BeamProvider) (Beam, Error) {
-	parent, beams := provider.ProvideBeam(reflectType, GetContainer())
+	parent, beams, err := provider.ProvideBeam(reflectType, GetContainer())
+	if err != nil {
+		return nil, err
+	}
 
 	if parent == nil {
 		return nil, NewError("InvalidType", "Bean must be a pointer to a struct")

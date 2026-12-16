@@ -122,7 +122,9 @@ func AddBeamFor(ptr any) Beam {
 func NewBeamFor(ptr any) Beam {
 	builder, err := NewBeamBuilder(ptr)
 	Expect(err).ToNot(HaveOccurred())
-	return builder.Build()
+	beam, err := builder.Build()
+	Expect(err).ToNot(HaveOccurred())
+	return beam
 }
 
 type TestValuer interface {

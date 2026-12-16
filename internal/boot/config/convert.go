@@ -34,14 +34,6 @@ func (this *Config) convert(value any, t reflect.Type) (reflect.Value, Error) {
 	return reflect.Value{}, NewError(conversionErrorName, "Not a valid Type Conversion")
 }
 
-// pointerTo returns t if it is already a pointer type, or reflect.PointerTo(t) otherwise.
-func (this *Config) pointerTo(t reflect.Type) reflect.Type {
-	if t.Kind() != reflect.Pointer {
-		return reflect.PointerTo(t)
-	}
-	return t
-}
-
 // convertFromString converts a string value into target type t, handling time.Duration,
 // []byte, encoding.TextUnmarshaler, booleans, and numeric types.
 func (this *Config) convertFromString(val string, t reflect.Type) (reflect.Value, Error) {
@@ -66,7 +58,7 @@ func (this *Config) convertToString(value any, t reflect.Type) (reflect.Value, E
 	default:
 		return reflect.Value{}, NewError(conversionErrorName, "Unable to convert to string")
 	}
-	if this.pointerTo(t).Implements(textUnmarshalerType) {
+	if reflect.PointerTo(t).Implements(textUnmarshalerType) {
 		return this.convertFromString(str, t)
 	}
 	return reflect.ValueOf(str).Convert(t), nil

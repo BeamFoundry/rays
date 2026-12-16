@@ -106,7 +106,7 @@ func NewBeamBuilder(ptr any) (*BeamBuilder, Error) {
 	if DefaultTypeCache.HasAnnotation[Prototype](reflectType) {
 		builder.beam.scope = BeamScope{}.New().PROTOTYPE
 	} else if vals, err := DefaultTypeCache.Parse[BeamScopeAnnotation](reflectType); err != nil {
-		err.LogError("beam", reflectType)
+		return nil, err
 	} else if vals.Present() {
 		if vals.GetOrDefault[string]("Name", "") == "Prototype" {
 			builder.beam.scope = BeamScope{}.New().PROTOTYPE
@@ -171,12 +171,15 @@ func (this *BeamBuilder) createInstance() any {
 }
 
 // Build() will finally return a [Beam].
-func (this *BeamBuilder) Build() Beam {
+func (this *BeamBuilder) Build() (Beam, Error) {
 	reflectType := this.beam.AnnotatedType()
 
 	for _, field := range DefaultTypeCache.FindFieldsForInterface[BeamAttribute](reflectType) {
 		if eval, ok := DefaultTypeCache.InstantiateUniqueImplementer[BeamAttributeEvaluator](field.Type); ok {
-			value := eval.EvaluateBeamAttribute(this.beam)
+			value, err := eval.EvaluateBeamAttribute(this.beam)
+			if err != nil {
+				return nil, err
+			}
 			if value != "" {
 				this.beam.attributes[field.Name] = value
 			}
@@ -184,7 +187,7 @@ func (this *BeamBuilder) Build() Beam {
 	}
 
 	if this.beam.foundry != nil {
-		return this.beam
+		return this.beam, nil
 	}
 
 	if this.beam.scope == (BeamScope{}.New().PROTOTYPE) {
@@ -196,5 +199,5 @@ func (this *BeamBuilder) Build() Beam {
 		this.beam.foundry = func(context.Context) (any, Error) { return this.instance, nil }
 	}
 
-	return this.beam
+	return this.beam, nil
 }

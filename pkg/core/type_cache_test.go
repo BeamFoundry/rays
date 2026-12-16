@@ -140,7 +140,7 @@ var _ = Describe("TypeCache", func() {
 				sampleSingleAnnotation `Val:"v2"`
 			}
 			type byUnderscore struct {
-				sampleSingleAnnotation `_:"v3"`
+				sampleSingleAnnotation `_:"v3"   `
 			}
 
 			for _, tcCase := range []struct {
@@ -216,12 +216,22 @@ var _ = Describe("TypeCache", func() {
 
 			var nilVals *AnnotationValues
 			Expect(nilVals.Present()).To(BeFalse())
+			Expect(nilVals.Schema()).To(BeNil())
+			Expect(nilVals.Has("Name")).To(BeFalse())
+			_, nilRawOk := nilVals.Raw("Name")
+			Expect(nilRawOk).To(BeFalse())
 			Expect(nilVals.GetOrDefault[string]("Name", "fallback")).To(Equal("fallback"))
 			Expect(nilVals.All()).To(BeEmpty())
 
 			fvals, ferr := tc.ParseField(nil)
 			Expect(ferr).NotTo(HaveOccurred())
 			Expect(fvals.Present()).To(BeFalse())
+
+			_, invalidFieldErr := tc.ParseField(&reflect.StructField{
+				Name: "Bad",
+				Type: reflect.TypeFor[int](),
+			})
+			Expect(invalidFieldErr).To(HaveOccurred())
 		})
 
 		It("supports ParseForInterface", func() {
@@ -233,10 +243,17 @@ var _ = Describe("TypeCache", func() {
 			type host struct {
 				customServer `_:"management"`
 			}
+			type plain struct {
+				Component
+			}
 
 			vals, err := tc.ParseForInterface[Server](reflect.TypeFor[*host]())
 			Expect(err).NotTo(HaveOccurred())
 			Expect(vals.GetOrDefault[string]("Name", "")).To(Equal("management"))
+
+			absent, err := tc.ParseForInterface[Server](reflect.TypeFor[*plain]())
+			Expect(err).NotTo(HaveOccurred())
+			Expect(absent.Present()).To(BeFalse())
 		})
 
 		It("returns an error on unknown tags, conflicting aliases, malformed syntax, and conversion failures", func() {
@@ -339,6 +356,16 @@ var _ = Describe("TypeCache", func() {
 			_, err = tc.Parse[sampleMultiAnnotation](reflect.TypeFor[*missingPlaceholder]())
 			Expect(err).To(HaveOccurred())
 			Expect(err.Name()).To(Equal("UnresolvedPlaceholder"))
+
+			derived := NewTypeCache().WithResolver(func(raw string) (string, Error) {
+				return "derived:" + raw, nil
+			})
+			type simple struct {
+				sampleSingleAnnotation `_:"val"`
+			}
+			dvals, derr := derived.Parse[sampleSingleAnnotation](reflect.TypeFor[*simple]())
+			Expect(derr).NotTo(HaveOccurred())
+			Expect(dvals.GetOrDefault[string]("Value", "")).To(Equal("derived:val"))
 		})
 	})
 
@@ -363,6 +390,9 @@ var _ = Describe("TypeCache", func() {
 
 			configProviders := tc.FindTypesImplementing[Configuration](reflect.TypeFor[BeamProvider]())
 			Expect(configProviders).To(HaveLen(1))
+
+			_, ok := tc.InstantiateUniqueImplementer[Stereotype]()
+			Expect(ok).To(BeFalse())
 		})
 	})
 })
