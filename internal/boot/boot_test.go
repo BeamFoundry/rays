@@ -843,6 +843,7 @@ var _ = Describe("BootLoader", func() {
 			restoreMsgs := boot.SetLoadLocalizedMessages(func(_ i18n.LocaleMessageBundle, _ i18n.LocalizedMessages) error {
 				return errors.New("message registration failed")
 			})
+			DeferCleanup(restoreMsgs)
 			Expect(bl.Boot()).To(HaveOccurred())
 			restoreMsgs()
 
