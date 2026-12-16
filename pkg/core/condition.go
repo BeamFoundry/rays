@@ -4,7 +4,7 @@ package core
 //
 // This marker interface indicates if a [Beam] should be eligible for registration based on [InitializingContext] ActiveProfiles().
 //
-// Profile(s) should be specified as a comma-separated StructTag using either the tag "Name", "Profile" or "Profiles".
+// Profile(s) should be specified as a comma-separated StructTag using either the tag "Name", "Profile", "Profiles", or "_".
 // Prefix a profile name with "!" to negate it (matches when that profile is NOT active). Multiple entries are
 // evaluated with OR semantics: e.g. `Name:"p1,!p2"` matches if "p1" is active OR "p2" is not active.
 //
@@ -16,7 +16,7 @@ package core
 type ConditionalOnProfile interface {
 	BeamConditional
 	_ConditionalOnProfile()
-	_Profile() string // Alias for rag: Name or Profiles
+	_Name_Profile_Profiles() string
 }
 
 // ConditionalOnMissingBeam [BeamConditional] marker interface.
@@ -54,7 +54,6 @@ type ConditionalOnMissingBeam interface {
 	BeamConditional
 	PostEventFilter
 	_ConditionalOnMissingBeam()
-	_MissingBeam() any
 }
 
 // ConditionaOnProperty [BeamConditional] marker interface.

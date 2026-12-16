@@ -2,6 +2,7 @@ package container
 
 import (
 	. "github.com/BeamFoundry/rays/pkg/core"
+	. "github.com/BeamFoundry/rays/pkg/lang"
 )
 
 // QualifierAttribute represents the attribute key used to identify a beam's qualifier.
@@ -18,8 +19,8 @@ var _, _ = any(&PrimaryEvaluator{}).(BeamAttributeEvaluator)
 var _ BeamAttributeEvaluator = &PrimaryEvaluator{}
 
 // EvaluateBeamAttribute implements [BeamAttributeEvaluator].
-func (this *PrimaryEvaluator) EvaluateBeamAttribute(_ Beam) string {
-	return "primary"
+func (this *PrimaryEvaluator) EvaluateBeamAttribute(_ Beam) (string, Error) {
+	return "primary", nil
 }
 
 type QualifierEvaluator struct {
@@ -31,9 +32,12 @@ var _, _ = any(&QualifierEvaluator{}).(BeamAttributeEvaluator)
 var _ BeamAttributeEvaluator = &QualifierEvaluator{}
 
 // EvaluateBeamAttribute implements [BeamAttributeEvaluator].
-func (q *QualifierEvaluator) EvaluateBeamAttribute(beam Beam) string {
-	field := FindFieldWithAnnotation[Qualifier](beam.AnnotatedType())
-	return GetFieldFirstTag(field, []string{"_", NameAttribute, QualifierAttribute})
+func (q *QualifierEvaluator) EvaluateBeamAttribute(beam Beam) (string, Error) {
+	vals, err := DefaultTypeCache.Parse[Qualifier](beam.AnnotatedType())
+	if err != nil {
+		return "", err
+	}
+	return vals.GetOrDefault(NameAttribute, ""), nil
 }
 
 type ServerEvaluator struct {
@@ -45,11 +49,10 @@ var _, _ = any(&ServerEvaluator{}).(BeamAttributeEvaluator)
 var _ BeamAttributeEvaluator = &ServerEvaluator{}
 
 // EvaluateBeamAttribute implements [BeamAttributeEvaluator].
-func (q *ServerEvaluator) EvaluateBeamAttribute(beam Beam) string {
-	// TODO: Validate / Explain why use FindFieldForInterface instead of
-	// FindFieldWithAnnotation
-	field := FindFieldForInterface[Server](beam.AnnotatedType())
-	return GetFieldFirstTag(field, []string{"_", "Name", "Server"})
+func (q *ServerEvaluator) EvaluateBeamAttribute(beam Beam) (string, Error) {
+	vals, err := DefaultTypeCache.ParseForInterface[Server](beam.AnnotatedType())
+	if err != nil {
+		return "", err
+	}
+	return vals.GetOrDefault(NameAttribute, ""), nil
 }
-
-// TODO: Create a generic implementation

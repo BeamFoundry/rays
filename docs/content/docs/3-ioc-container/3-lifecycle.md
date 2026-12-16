@@ -148,7 +148,7 @@ func (m *DbMigrator) Migrate(
 When `ctx.Run()` is called in `main.go`:
 
 1. If `rays.scheduler.init.exitAfter` is `true`, `ctx.Run()` skips starting the scheduler and all `BeamRunner`s, performs container teardown, and returns immediately (ideal for one-shot Kubernetes migration Jobs).
-2. Otherwise, if `rays.scheduler.enabled` is `true`, Rays starts the task scheduler and starts all `ScheduledTask` methods (recurring `cron`, `fixedRate`, `fixedDelay`, or one-shot untagged `ScheduledTask`, each with optional `initialDelay`).
+2. Otherwise, if `rays.scheduler.enabled` is `true`, Rays starts the task scheduler and starts all `ScheduledTask` methods (recurring `Cron`, `FixedRate`, `FixedDelay`, or one-shot untagged `ScheduledTask`, each with optional `InitialDelay`).
 3. Finally, all Beams implementing `BeamRunner` have their `Run(wg *sync.WaitGroup)` method invoked.
 
 ### Scheduler & Init Configuration
@@ -169,7 +169,7 @@ For example, in Kubernetes you can run the same binary as a pre-deploy migration
 
 ### Scheduled Tasks (`ScheduledTask`)
 
-Embed `ScheduledTask` in an anonymous struct as the sole argument of a void method on a singleton `Stereotype` Beam to register recurring (`cron`, `fixedRate`, `fixedDelay`) or one-shot (untagged) background tasks, optionally delayed by `initialDelay`:
+Embed `ScheduledTask` in an anonymous struct as the sole argument of a void method on a singleton `Stereotype` Beam to register recurring (`Cron`, `FixedRate`, `FixedDelay`) or one-shot (untagged) background tasks, optionally delayed by `InitialDelay`:
 
 ```go
 type CleanupService struct {
@@ -178,7 +178,7 @@ type CleanupService struct {
 
 func (s *CleanupService) PurgeExpired(
     _ struct {
-        ScheduledTask `fixedDelay:"5m" initialDelay:"10s"`
+        ScheduledTask `FixedDelay:"5m" InitialDelay:"10s"`
     },
 ) {
     // Runs periodically inside the scheduler pool once ctx.Run() starts
@@ -187,12 +187,12 @@ func (s *CleanupService) PurgeExpired(
 
 #### Untagged `ScheduledTask` (One-Shot Background Task)
 
-When `ScheduledTask` has **no scheduling tag** (`cron`, `fixedRate`, or `fixedDelay`) — either completely untagged or with only `initialDelay` — Rays registers it as a **one-shot background task** that executes once inside the scheduler worker pool after `ctx.Run()` starts the scheduler:
+When `ScheduledTask` has **no scheduling tag** (`Cron`, `FixedRate`, or `FixedDelay`) — either completely untagged or with only `InitialDelay` — Rays registers it as a **one-shot background task** that executes once inside the scheduler worker pool after `ctx.Run()` starts the scheduler:
 
 ```go
 func (s *CacheService) WarmInBackground(
     _ struct {
-        ScheduledTask `initialDelay:"2s"` // Or bare `ScheduledTask` to run immediately on Run()
+        ScheduledTask `InitialDelay:"2s"` // Or bare `ScheduledTask` to run immediately on Run()
     },
 ) {
     // Runs once asynchronously in the scheduler pool alongside BeamRunners
@@ -204,7 +204,7 @@ How an untagged `ScheduledTask` differs from `InitializingTask`:
 * **Non-blocking & asynchronous:** It starts during `ctx.Run()` (concurrently with `BeamRunner`s and other `ScheduledTask`s) rather than blocking `ctx.Initialize()`.
 * **Fire-and-forget:** It must have no return value; panics are recovered and logged without aborting container startup.
 * **Scheduler-gated:** It is controlled by `rays.scheduler.enabled` (not `rays.scheduler.init.enabled`) and is skipped when `rays.scheduler.init.exitAfter` is `true`.
-* **Runtime lifetime & shutdown:** Because it is registered with the scheduler, it keeps `ctx.Run()` alive until a termination signal or shutdown occurs. If shutdown occurs before `initialDelay` elapses, the task is canceled before starting; if it is already running, shutdown waits for it to finish before running `PreDestroy()` and `Shutdown()`.
+* **Runtime lifetime & shutdown:** Because it is registered with the scheduler, it keeps `ctx.Run()` alive until a termination signal or shutdown occurs. If shutdown occurs before `InitialDelay` elapses, the task is canceled before starting; if it is already running, shutdown waits for it to finish before running `PreDestroy()` and `Shutdown()`.
 
 ### Long-Running Workers (`BeamRunner`)
 

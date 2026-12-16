@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"time"
 
+	. "github.com/BeamFoundry/rays/pkg/core"
 	. "github.com/BeamFoundry/rays/pkg/lang"
 )
 
@@ -30,7 +31,7 @@ func SetShutdownTimeout(d time.Duration) func() {
 
 // ParseScheduledTag exposes parseScheduledTag for unit testing malformed tag syntax.
 func ParseScheduledTag(tag reflect.StructTag) Error {
-	_, err := parseScheduledTag(tag)
+	_, err := parseScheduledTag(DefaultTypeCache, tag)
 	return err
 }
 

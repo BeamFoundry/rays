@@ -451,8 +451,8 @@ Use `Prototype` when a fresh instance is needed per injection or per request/ope
      default `true`; `rays.scheduler.init.exitAfter: true` exits cleanly in `Run()` for migration jobs).
 3. **Phase 3 — Runtime (`ctx.Run()`)**:
    - **Scheduled Tasks (`ScheduledTask`)**: Void methods on singleton `Stereotype` Beams taking `_ struct{ ScheduledTask
-     ... }` run when `rays.scheduler.enabled` is `true`. Supports `cron` (6-field with leading seconds), `fixedRate`,
-     `fixedDelay`, `initialDelay`, or untagged/delay-only one-shot background execution.
+     ... }` run when `rays.scheduler.enabled` is `true`. Supports `Cron` (6-field with leading seconds), `FixedRate`,
+     `FixedDelay`, `InitialDelay`, or untagged/delay-only one-shot background execution.
    - **Long-Running Workers (`BeamRunner`)**: Beams implementing `Run(wg *sync.WaitGroup)` are invoked (call `wg.Add(1)`
      and `defer wg.Done()` inside goroutines).
 4. **Phase 4 — Graceful Shutdown** (on `SIGINT`/`SIGTERM`, `BeamRunner` completion, `exitAfter`, `InitializingTask`

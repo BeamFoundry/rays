@@ -157,4 +157,29 @@ var _ = Describe("Config", func() {
 		err := GetContainer().Initialize()
 		Expect(err).To(HaveOccurred())
 	})
+	It("will fail registration if ConfigurationProperties tags, scope, or attributes are invalid", func() {
+		type badConfigPropsTag struct {
+			IgnoreScanning
+			ConfigurationProperties `BadTag:"test.cfg"`
+		}
+		type badConfigPropsScope struct {
+			IgnoreScanning
+			ConfigurationProperties `Name:"test.cfg"`
+			BeamScopeAnnotation     `Bad:"x"`
+		}
+		type badConfigPropsQualifier struct {
+			IgnoreScanning
+			ConfigurationProperties `Name:"test.cfg"`
+			Qualifier               `Name:"a" Qualifier:"b"`
+		}
+
+		_, err := GetContainer().AddBeamFor(&badConfigPropsTag{})
+		Expect(err).To(HaveOccurred())
+
+		_, err = GetContainer().AddBeamFor(&badConfigPropsScope{})
+		Expect(err).To(HaveOccurred())
+
+		_, err = GetContainer().AddBeamFor(&badConfigPropsQualifier{})
+		Expect(err).To(HaveOccurred())
+	})
 })

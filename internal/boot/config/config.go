@@ -982,7 +982,7 @@ func (this *Config) InitConfig() Error {
 	defer this.lock.Unlock()
 	// 1. Loading default [core.ConfigurationParser]
 	// configLoaders := []reflect.Type{reflect.TypeFor[*YamlConfigFSLoader]()}
-	configLoaders := FindTypesImplementingInterface(reflect.TypeFor[ConfigurationParser]())
+	configLoaders := DefaultTypeCache.FindTypesImplementing[ConfigurationParser]()
 	defaultFSConfig := NewHashMap[string, any]()
 	for _, l := range configLoaders {
 		if loader, ok := reflect.New(l.Elem()).Interface().(ConfigurationParser); ok {

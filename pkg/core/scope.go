@@ -13,21 +13,29 @@ type BeamScopes struct {
 // BeamScope is a type alias for Enum[BeamScopes].
 type BeamScope = Enum[BeamScopes]
 
+// BeamScopeMarker is the base marker interface shared by scope annotations.
+type BeamScopeMarker interface {
+	_BeamScopeMarker()
+}
+
+// BeamScopeAnnotation lets a Beam specify its scope via a struct tag (`Name:"Prototype"` or `_:"Prototype"`).
 type BeamScopeAnnotation interface {
-	_BeamScopeAnnotation() string
+	BeamScopeMarker
+	_BeamScopeAnnotation()
+	_Name() string
 }
 
 // Singleton is a marker interface to be used to identify a singleton [Beam].
 //
 // Completely optional, as it's the default scope of a [Beam].
 type Singleton interface {
-	BeamScopeAnnotation
+	BeamScopeMarker
 	_Singleton()
 }
 
 // Prototype is a marker interface to be used to identify a prototype [Beam].
 type Prototype interface {
-	BeamScopeAnnotation
+	BeamScopeMarker
 	_Prototype()
 }
 

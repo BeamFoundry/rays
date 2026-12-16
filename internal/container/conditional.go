@@ -1,39 +1,37 @@
 package container
 
 import (
-	"reflect"
 	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
 
-	"github.com/BeamFoundry/rays/internal/boot/logger"
 	"github.com/BeamFoundry/rays/internal/services"
 	. "github.com/BeamFoundry/rays/pkg/core"
+	. "github.com/BeamFoundry/rays/pkg/lang"
 )
 
 //---
 
 type ConditionalOnProfileEvaluator struct {
 	ConditionalOnProfile
-	reflectType reflect.Type
 }
 
 var _, _ = any(&ConditionalOnProfileEvaluator{}).(BeamConditionEvaluator)
 
 var _ BeamConditionEvaluator = &ConditionalOnProfileEvaluator{}
 
-func (this *ConditionalOnProfileEvaluator) Profile() string {
-	field := FindFieldWithAnnotation[ConditionalOnProfile](this.reflectType)
-	return GetFieldFirstTag(field, []string{NameAttribute, "Profile", "Profiles"})
-}
+func (this *ConditionalOnProfileEvaluator) EvaluateBeamCondition(beam Beam, environment InitializingContext) (bool, Error) {
+	reflectType := beam.AnnotatedType()
+	vals, err := DefaultTypeCache.Parse[ConditionalOnProfile](reflectType)
+	if err != nil {
+		return false, err
+	}
 
-func (this *ConditionalOnProfileEvaluator) EvaluateBeamCondition(beam Beam, environment InitializingContext) bool {
-	this.reflectType = beam.AnnotatedType()
-	rawProfiles := strings.TrimSpace(this.Profile())
+	rawProfiles := strings.TrimSpace(vals.GetOrDefault(NameAttribute, ""))
 	if rawProfiles == "" {
-		services.Get().Logger.Trace("Empty profile name, assuming true", "type", this.reflectType.Elem().Name())
-		return true
+		services.Get().Logger.Trace("Empty profile name, assuming true", "type", reflectType.Elem().Name())
+		return true, nil
 	}
 	activeProfiles := environment.ActiveProfiles()
 	for profile := range strings.SplitSeq(rawProfiles, ",") {
@@ -47,124 +45,88 @@ func (this *ConditionalOnProfileEvaluator) EvaluateBeamCondition(beam Beam, envi
 				continue
 			}
 			if !slices.Contains(activeProfiles, negatedProfile) {
-				services.Get().Logger.Trace("Negated profile not active", "type", this.reflectType.Name(), "profile", negatedProfile)
-				return true
+				services.Get().Logger.Trace("Negated profile not active", "type", reflectType.Name(), "profile", negatedProfile)
+				return true, nil
 			}
-			services.Get().Logger.Trace("Negated profile is active", "type", this.reflectType.Name(), "profile", negatedProfile)
+			services.Get().Logger.Trace("Negated profile is active", "type", reflectType.Name(), "profile", negatedProfile)
 			continue
 		}
 		if slices.Contains(activeProfiles, profile) {
-			services.Get().Logger.Trace("Profile found", "type", this.reflectType.Name(), "profile", profile)
-			return true
+			services.Get().Logger.Trace("Profile found", "type", reflectType.Name(), "profile", profile)
+			return true, nil
 		}
-		services.Get().Logger.Trace("Profile not found", "type", this.reflectType.Name(), "profile", profile)
+		services.Get().Logger.Trace("Profile not found", "type", reflectType.Name(), "profile", profile)
 	}
-	return false
+	return false, nil
 }
 
 //---
 
 type ConditionalOnPropertyEvaluator struct {
 	ConditionalOnProperty
-	reflectType reflect.Type
-	log         *logger.Logger
 }
 
 var _, _ = any(&ConditionalOnPropertyEvaluator{}).(BeamConditionEvaluator)
 
 var _ BeamConditionEvaluator = &ConditionalOnPropertyEvaluator{}
 
-func (this *ConditionalOnPropertyEvaluator) Name() string {
-	if field := FindFieldWithAnnotation[ConditionalOnProperty](this.reflectType); field != nil {
-		if name, ok := field.Tag.Lookup(NameAttribute); ok {
-			return name
-		}
+func (this *ConditionalOnPropertyEvaluator) EvaluateBeamCondition(beam Beam, container InitializingContext) (bool, Error) {
+	reflectType := beam.AnnotatedType()
+	vals, err := DefaultTypeCache.Parse[ConditionalOnProperty](reflectType)
+	if err != nil {
+		return false, err
 	}
-	return ""
-}
 
-func (this *ConditionalOnPropertyEvaluator) HavingValue() string {
-	if field := FindFieldWithAnnotation[ConditionalOnProperty](this.reflectType); field != nil {
-		if having, ok := field.Tag.Lookup("HavingValue"); ok {
-			return having
-		}
-	}
-	return ""
-}
+	name := vals.GetOrDefault(NameAttribute, "")
+	having := vals.GetOrDefault("HavingValue", "")
+	matchIfMissing := vals.GetOrDefault("MatchIfMissing", false)
 
-func (this *ConditionalOnPropertyEvaluator) MatchIfMissing() bool {
-	if field := FindFieldWithAnnotation[ConditionalOnProperty](this.reflectType); field != nil {
-		if matchIfMissing, ok := field.Tag.Lookup("MatchIfMissing"); ok {
-			if boolValue, err := strconv.ParseBool(matchIfMissing); err == nil {
-				this.log.Trace("Evaluating MatchIfMissing", "matchIfMissing", matchIfMissing)
-				return boolValue
-			}
-		}
-	}
-	this.log.Trace("Evaluating MatchIfMissing tag not found")
-	return false
-}
-
-func (this *ConditionalOnPropertyEvaluator) EvaluateBeamCondition(beam Beam, container InitializingContext) bool {
-	this.reflectType = beam.AnnotatedType()
-	name := this.Name()
-
-	this.log = services.Get().Logger.With(
-		"beam", beam.Type(),
-		"tag", FindFieldWithAnnotation[ConditionalOnProperty](this.reflectType).Tag,
-	)
+	log := services.Get().Logger.With("beam", beam.Type(), "name", name)
 	if name == "" {
-		this.log.Trace("Name not found")
-		return true
+		log.Trace("Name not found")
+		return true, nil
 	}
 
 	if value, ok := container.ConfigValue(name); ok {
-		this.log.Trace("Config value found", "beam", beam.Type())
-		if having := this.HavingValue(); having != "" {
-			this.log.Trace("Evaluating having value", "having", having, "value", value)
-			return having == value
+		log.Trace("Config value found", "beam", beam.Type())
+		if having != "" {
+			log.Trace("Evaluating having value", "having", having, "value", value)
+			return having == value, nil
 		}
 
-		boolValue, err := strconv.ParseBool(value)
-		if err != nil {
-			this.log.Trace("ParseBool failed, returning true", "value", value)
-			return true
+		if boolValue, parseErr := strconv.ParseBool(value); parseErr == nil {
+			log.Trace("Returning ParseBool", "boolValue", boolValue)
+			return boolValue, nil
 		}
-		this.log.Trace("Returning ParseBool", "boolValue", boolValue)
-		return boolValue
+		log.Trace("ParseBool failed, returning true", "value", value)
+		return true, nil
 	}
 
-	matchIfMissing := this.MatchIfMissing()
-	this.log.Trace("Returning MatchIfMissing", "matchIfMissing", matchIfMissing)
-	return matchIfMissing
+	log.Trace("Returning MatchIfMissing", "matchIfMissing", matchIfMissing)
+	return matchIfMissing, nil
 }
 
 //---
 
 type ConditionalOnMissingBeamEvaluator struct {
 	ConditionalOnMissingBeam
-	reflectType reflect.Type
 }
 
 var _, _ = any(&ConditionalOnMissingBeamEvaluator{}).(BeamConditionEvaluator)
 
 var _ BeamConditionEvaluator = &ConditionalOnMissingBeamEvaluator{}
 
-func (this *ConditionalOnMissingBeamEvaluator) MissingBeam() any {
-	return this.reflectType
-}
-
-func (this *ConditionalOnMissingBeamEvaluator) EvaluateBeamCondition(beam Beam, container InitializingContext) bool {
-	this.reflectType = beam.Type()
-	beams := container.FindBeams(this.MissingBeam().(reflect.Type))
-	services.Get().Logger.Trace("Evaluating beam", "type", this.reflectType, "quantity", len(beams))
+func (this *ConditionalOnMissingBeamEvaluator) EvaluateBeamCondition(beam Beam, container InitializingContext) (bool, Error) {
+	reflectType := beam.Type()
+	beams := container.FindBeams(reflectType)
+	services.Get().Logger.Trace("Evaluating beam", "type", reflectType, "quantity", len(beams))
 
 	if len(beams) > 1 {
-		services.Get().Logger.Trace("Found different beam, returning false", "type", this.reflectType)
-		return false
+		services.Get().Logger.Trace("Found different beam, returning false", "type", reflectType)
+		return false, nil
 	}
-	services.Get().Logger.Trace("Returning true", "type", this.reflectType)
-	return true
+	services.Get().Logger.Trace("Returning true", "type", reflectType)
+	return true, nil
 }
 
 //---
@@ -192,8 +154,8 @@ var _, _ = any(&ConditionalOnNoCGOEvaluator{}).(BeamConditionEvaluator)
 
 var _ BeamConditionEvaluator = &ConditionalOnNoCGOEvaluator{}
 
-func (this *ConditionalOnNoCGOEvaluator) EvaluateBeamCondition(_ Beam, _ InitializingContext) bool {
-	return !this.IsCGOEnabled()
+func (this *ConditionalOnNoCGOEvaluator) EvaluateBeamCondition(_ Beam, _ InitializingContext) (bool, Error) {
+	return !this.IsCGOEnabled(), nil
 }
 
 type ConditionalOnCGOEvaluator struct {
@@ -205,8 +167,8 @@ var _, _ = any(&ConditionalOnCGOEvaluator{}).(BeamConditionEvaluator)
 
 var _ BeamConditionEvaluator = &ConditionalOnCGOEvaluator{}
 
-func (this *ConditionalOnCGOEvaluator) EvaluateBeamCondition(_ Beam, _ InitializingContext) bool {
-	return this.IsCGOEnabled()
+func (this *ConditionalOnCGOEvaluator) EvaluateBeamCondition(_ Beam, _ InitializingContext) (bool, Error) {
+	return this.IsCGOEnabled(), nil
 }
 
 // ---
@@ -219,35 +181,21 @@ func AllCondition(conditions []BeamConditionEvaluator) BeamConditionEvaluator {
 	return &ConditionOnAllEvaluator{conditions: conditions}
 }
 
-func (this *ConditionOnAllEvaluator) EvaluateBeamCondition(beam Beam, environment InitializingContext) bool {
+func (this *ConditionOnAllEvaluator) EvaluateBeamCondition(beam Beam, environment InitializingContext) (bool, Error) {
+	for _, field := range DefaultTypeCache.FindFieldsForInterface[BeamConditional](beam.AnnotatedType()) {
+		if _, err := DefaultTypeCache.ParseField(&field); err != nil {
+			return false, err
+		}
+	}
 	for _, condition := range this.conditions {
-		if !condition.EvaluateBeamCondition(beam, environment) {
-			return false
+		ok, err := condition.EvaluateBeamCondition(beam, environment)
+		if err != nil {
+			return false, err
+		}
+		if !ok {
+			return false, nil
 		}
 	}
 
-	return true
+	return true, nil
 }
-
-//---
-
-/*
-type ConditionalOnAnyEvaluator struct {
-	Conditional
-	conditions []Condition
-}
-
-func AnyCondition(conditions []Condition) Condition {
-	return &ConditionalOnAnyEvaluator{conditions: conditions}
-}
-
-func (this *ConditionalOnAnyEvaluator) Evaluate(reflectType reflect.Type, environment Environment) bool {
-	for _, condition := range this.conditions {
-		if condition.Evaluate(reflectType, environment) {
-			return true
-		}
-	}
-
-	return false
-}
-*/
