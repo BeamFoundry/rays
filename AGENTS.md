@@ -351,9 +351,20 @@ not embed a Rays `Stereotype`.
         return NewAWSStorage()
     }
     ```
-  - **Custom `BeamAttribute`**: Define a marker interface embedding `BeamAttribute` and an evaluator struct embedding
-    that interface and implementing `BeamAttributeEvaluator` (`EvaluateBeamAttribute(beam Beam) string`), retained with
+  - **Custom & Derived `BeamAttribute`**: Define a marker interface embedding `BeamAttribute` and an evaluator struct
+    embedding that interface and implementing `BeamAttributeEvaluator`
+    (`EvaluateBeamAttribute(beam Beam) (string, Error)`), retained with
     `var _, _ = any(&MyEvaluator{}).(BeamAttributeEvaluator)`.
+    - To derive a specialized attribute from an existing `BeamAttribute` (single-parent chain only, e.g. `FiberServer`
+      embedding `Server`), declare a distinct unexported marker method (e.g. `_FiberServer()`) and optionally implement
+      `DerivedBeamAttributeEvaluator` (`EvaluateParentBeamAttribute(beam Beam) (string, Error)`). `BeamBuilder.Build()`
+      evaluates the derived attribute first, then its unique direct parent resolved among `BeamAttribute`s with a
+      registered `BeamAttributeEvaluator` (intermediate interfaces without an evaluator are transparent), chaining
+      upward while parent evaluators also implement `DerivedBeamAttributeEvaluator`. Returning `""` or an `Error` from
+      `EvaluateParentBeamAttribute`, embedding conflicting hierarchy or sibling attributes (e.g. `Server` +
+      `FiberServer`, or `FiberServer` + `EchoServer` both writing `"Server"`), or deriving from multiple direct parent
+      `BeamAttribute`s fails `BeamBuilder.Build()` with an `Error`. Derived or wrapper attributes without their own
+      evaluator are skipped (use a Go type alias if an alias is desired).
 - **Method-Level `Inject` Support**:
   - The anonymous first-parameter struct can also declare `@:"Inject"` fields (and embed inner structs with
     `InnerBeamPostConstruct`). Rays creates and injects this struct before invoking the factory method:

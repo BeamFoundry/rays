@@ -186,7 +186,7 @@ func (this *Container) Initialize() Error {
 			services.Get().Logger.Debug("Beam scanning found beam", "type", t.String())
 			if _, err := this.AddBeamFor(t); err != nil {
 				err.LogError()
-				if err.Name() == "AnnotationTagError" || err.Name() == "AnnotationSchemaError" {
+				if isFatalScanError(err) {
 					return err
 				}
 			}
@@ -768,4 +768,19 @@ func (this *Container) cleanup() Error {
 	}
 
 	return firstErr
+}
+
+func isFatalScanError(err Error) bool {
+	switch err.Name() {
+	case "AnnotationTagError",
+		"AnnotationSchemaError",
+		"BeamAttributeConflict",
+		"EmptyParentBeamAttribute",
+		"AmbiguousParentBeamAttribute",
+		"InvalidDerivedBeamAttribute",
+		"DuplicateBeamAttributeEvaluator":
+		return true
+	default:
+		return false
+	}
 }

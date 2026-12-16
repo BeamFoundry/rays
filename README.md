@@ -287,37 +287,46 @@ type ImageService struct {
 
 #### BeamAttributes
 
-Other attributes can be defined. Those are easily extendable.
+Other attributes can be defined and are easily extendable.
 
-For example the `Server` `BeamAttribute`, defined in the `core` package, with a corresponding
-`BeamAttributeEvaluator` implementation (hidden in an internal package), lets you another attribute
-in the injection tag.
+For example, the `Server` `BeamAttribute`, defined in the `core` package, with a corresponding
+`BeamAttributeEvaluator` implementation (hidden in an internal package), lets you add another attribute
+to injection tags:
 
 ```go
 type Server interface {
-	  BeamAttribute
-	  _Server()
+	BeamAttribute
+	_Server()
+	_Name_Server() string
 }
 
 type ServerEvaluator struct {
-	  Server
+	Server
 }
 
-// Ensute type is compiled in.
-var _, _ = any(andServerEvaluator{}).(BeamAttributeEvaluator)
+// Ensure type is compiled in.
+var _, _ = any(&ServerEvaluator{}).(BeamAttributeEvaluator)
 
-// Ensure interface
+// Ensure interface implementation.
 var _ BeamAttributeEvaluator = &ServerEvaluator{}
 
 // EvaluateBeamAttribute implements [BeamAttributeEvaluator].
-func (q *ServerEvaluator) EvaluateBeamAttribute(beam Beam) string {
-    // FindFieldForInterface() and GetFieldFirstTag() are defined in the [core] package.
-    field := FindFieldForInterface[Server](beam.AnnotatedType())
-    return GetFieldFirstTag(field, []string{"_", "Name", "Server"})
+func (q *ServerEvaluator) EvaluateBeamAttribute(beam Beam) (string, Error) {
+	vals, err := DefaultTypeCache.ParseForInterface[Server](beam.AnnotatedType())
+	if err != nil {
+		return "", err
+	}
+	return vals.GetOrDefault("Name", ""), nil
 }
 ```
 
-So example your could wire on the `Server` attribute :
+You can also derive a specialized `BeamAttribute` via single-parent interface composition (with its own
+unexported marker method, e.g. `_FiberServer()`) and implement `DerivedBeamAttributeEvaluator`
+(`EvaluateParentBeamAttribute(beam Beam) (string, Error)`) to register a specialized value for its
+direct parent attribute as well (chaining upward along single-parent hierarchies and reporting
+`BeamAttributeConflict` if conflicting attributes are embedded on the same Beam).
+
+For example, you can wire on the `Server` attribute:
 
 ```go
 import . "github.com/BeamFoundry/rays/pkg/core"
