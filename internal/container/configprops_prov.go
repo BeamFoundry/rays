@@ -22,14 +22,16 @@ func (this *ConfigurationPropertiesBeamProvider) ProvideBeam(reflectType reflect
 
 	foundry := func(context.Context) (any, Error) {
 		ptr := reflect.New(reflectType.Elem()).Interface()
-		if field := FindFieldWithAnnotation[ConfigurationProperties](reflectType); field != nil {
-			if path, ok := field.Tag.Lookup(NameAttribute); ok && path != "" {
-				if err := container.ConfigUnmarshall(path, ptr); err != nil {
-					if err.Name() == "KeyNotFoundError" {
-						return ptr, nil
-					}
-					return nil, err
+		vals, err := container.TypeCache().Parse[ConfigurationProperties](reflectType)
+		if err != nil {
+			return nil, err
+		}
+		if path := vals.GetOrDefault[string](NameAttribute, ""); path != "" {
+			if err := container.ConfigUnmarshall(path, ptr); err != nil {
+				if err.Name() == "KeyNotFoundError" {
+					return ptr, nil
 				}
+				return nil, err
 			}
 		}
 		return ptr, nil

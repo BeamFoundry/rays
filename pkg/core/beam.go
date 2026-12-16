@@ -103,13 +103,13 @@ func NewBeamBuilder(ptr any) (*BeamBuilder, Error) {
 
 	builder.beam.attributes["Qualifier"] = Uncapitalize(reflectType.Elem().Name())
 
-	if field := FindFieldWithAnnotation[Prototype](reflectType); field != nil {
+	if DefaultTypeCache.HasAnnotation[Prototype](reflectType) {
 		builder.beam.scope = BeamScope{}.New().PROTOTYPE
-	} else if field := FindFieldWithAnnotation[BeamScopeAnnotation](reflectType); field != nil {
-		if name, ok := field.Tag.Lookup("Name"); ok {
-			if name == "Prototype" {
-				builder.beam.scope = BeamScope{}.New().PROTOTYPE
-			}
+	} else if vals, err := DefaultTypeCache.Parse[BeamScopeAnnotation](reflectType); err != nil {
+		err.LogError("beam", reflectType)
+	} else if vals.Present() {
+		if vals.GetOrDefault[string]("Name", "") == "Prototype" {
+			builder.beam.scope = BeamScope{}.New().PROTOTYPE
 		}
 	}
 
@@ -172,35 +172,16 @@ func (this *BeamBuilder) createInstance() any {
 
 // Build() will finally return a [Beam].
 func (this *BeamBuilder) Build() Beam {
-	attribute := reflect.TypeFor[BeamAttribute]()
-	evaluator := reflect.TypeFor[BeamAttributeEvaluator]()
 	reflectType := this.beam.AnnotatedType()
 
-	// var findAttributes func(reflectType reflect.Type)
-	// findAttributes = func(reflectType reflect.Type) {
-	for field := range reflectType.Elem().Fields() {
-		if !field.Anonymous {
-			continue
-		}
-		//nolint:gocritic // Keeping it for now
-		/*
-			if field.Type.Kind() == reflect.Struct {
-				findAttributes(reflect.PointerTo(field.Type))
-			}
-		*/
-		if field.Type.Implements(attribute) && field.Type.Kind() == reflect.Interface {
-			if evaluators := FindTypesImplementingInterface(evaluator, field.Type); len(evaluators) == 1 {
-				if eval, ok := reflect.New(evaluators[0].Elem()).Interface().(BeamAttributeEvaluator); ok {
-					value := eval.EvaluateBeamAttribute(this.beam)
-					if value != "" {
-						this.beam.attributes[field.Name] = eval.EvaluateBeamAttribute(this.beam)
-					}
-				}
+	for _, field := range DefaultTypeCache.FindFieldsForInterface[BeamAttribute](reflectType) {
+		if eval, ok := DefaultTypeCache.InstantiateUniqueImplementer[BeamAttributeEvaluator](field.Type); ok {
+			value := eval.EvaluateBeamAttribute(this.beam)
+			if value != "" {
+				this.beam.attributes[field.Name] = value
 			}
 		}
 	}
-	// }
-	// findAttributes(reflectType)
 
 	if this.beam.foundry != nil {
 		return this.beam

@@ -221,6 +221,10 @@ type InitializingContext interface {
 	// Mainly used by [BeamProvider] implementing struct.
 	GetMethodAnnotedType(method *reflect.Method) (reflect.Type, reflect.Value)
 
+	// TypeCache returns the container's [TypeCache] for runtime type lookup and centralized
+	// annotation struct-tag parsing.
+	TypeCache() *TypeCache
+
 	// InjectMethodAnnotedValue() will inject fields on a [reflect.Value].
 	// For this to work, it should be done from the Beam foundry method.
 	//

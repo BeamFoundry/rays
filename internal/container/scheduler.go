@@ -3,7 +3,6 @@ package container
 import (
 	"fmt"
 	"reflect"
-	"strings"
 
 	"github.com/BeamFoundry/rays/internal/boot"
 	"github.com/BeamFoundry/rays/internal/services"
@@ -44,11 +43,13 @@ func (this *Container) registerSchedulerTasks() Error {
 	var initTasks []pendingInitializingTask
 	var scheduledTasks []pendingScheduledTask
 
+	tc := this.TypeCache()
+
 	for _, beam := range this.GetAllBeams() {
 		t := beam.Type()
 		if this.IsChildBeam(beam) || beam.Scope() != singleton ||
 			(t.Kind() != reflect.Struct && (t.Kind() != reflect.Pointer || t.Elem().Kind() != reflect.Struct)) ||
-			FindFieldForInterface[Stereotype](t) == nil {
+			tc.FindFieldForInterface[Stereotype](t) == nil {
 			continue
 		}
 
@@ -61,8 +62,8 @@ func (this *Container) registerSchedulerTasks() Error {
 				continue
 			}
 
-			scheduledField := FindFieldWithAnnotation[ScheduledTask](aType)
-			initField := FindFieldWithAnnotation[InitializingTask](aType)
+			scheduledField := tc.FindFieldWithAnnotation[ScheduledTask](aType)
+			initField := tc.FindFieldWithAnnotation[InitializingTask](aType)
 			if scheduledField == nil && initField == nil {
 				continue
 			}
@@ -74,8 +75,8 @@ func (this *Container) registerSchedulerTasks() Error {
 				if mt.Type.NumOut() > 1 || (mt.Type.NumOut() == 1 && !mt.Type.Out(0).Implements(errType)) {
 					return NewError("InitializationError", "InitializingTask method must return nothing, error, or Error", "beam", beam.Type(), "method", mt.Name)
 				}
-				if initField.Tag != "" {
-					return NewError("InitializationError", "InitializingTask annotation does not support struct tags", "beam", beam.Type(), "method", mt.Name, "tag", string(initField.Tag))
+				if _, err := tc.ParseField(initField); err != nil {
+					return NewError("InitializationError", "InitializingTask annotation does not support struct tags", "beam", beam.Type(), "method", mt.Name, "tag", string(initField.Tag), "cause", err.Error())
 				}
 				if !this.launchTasksEnabled() {
 					continue
@@ -108,7 +109,7 @@ func (this *Container) registerSchedulerTasks() Error {
 				continue
 			}
 
-			spec, err := parseScheduledTag(scheduledField.Tag)
+			spec, err := parseScheduledTag(tc, scheduledField.Tag)
 			if err != nil {
 				return err
 			}
@@ -192,52 +193,47 @@ func extractInitializingTaskError(ret []reflect.Value) Error {
 	return NewErrorFrom(raw.(error))
 }
 
-func parseScheduledTag(tag reflect.StructTag) (scheduledSpec, Error) {
+func parseScheduledTag(tc *TypeCache, tag reflect.StructTag) (scheduledSpec, Error) {
+	field := reflect.StructField{
+		Name:      "ScheduledTask",
+		Type:      reflect.TypeFor[ScheduledTask](),
+		Tag:       tag,
+		Anonymous: true,
+	}
+	vals, err := tc.ParseField(&field)
+	if err != nil {
+		return scheduledSpec{}, NewError("InitializationError", err.Message(), "tag", string(tag))
+	}
+
 	var (
 		spec    scheduledSpec
 		matched int
 	)
 
-	remaining := strings.TrimSpace(string(tag))
-	for remaining != "" {
-		colonIdx := strings.IndexByte(remaining, ':')
-		if colonIdx <= 0 || colonIdx+1 >= len(remaining) || remaining[colonIdx+1] != '"' {
-			return scheduledSpec{}, NewError("InitializationError", "Invalid ScheduledTask struct tag syntax", "tag", string(tag))
-		}
-		key := remaining[:colonIdx]
-		rest := remaining[colonIdx+2:]
-		before, after, ok := strings.Cut(rest, "\"")
-		if !ok {
-			return scheduledSpec{}, NewError("InitializationError", "Invalid ScheduledTask struct tag syntax", "tag", string(tag))
-		}
-		val := before
-		remaining = strings.TrimSpace(after)
-
-		switch key {
-		case "cron":
-			spec.scheduleType = boot.ScheduleTypes.CRON
-			spec.param = val
-			spec.scheduled = true
-			matched++
-		case "fixedRate":
-			spec.scheduleType = boot.ScheduleTypes.FIXED_RATE
-			spec.param = val
-			spec.scheduled = true
-			matched++
-		case "fixedDelay":
-			spec.scheduleType = boot.ScheduleTypes.FIXED_DELAY
-			spec.param = val
-			spec.scheduled = true
-			matched++
-		case "initialDelay":
-			spec.initialDelay = val
-		default:
-			return scheduledSpec{}, NewError("InitializationError", "Unsupported struct tag on ScheduledTask annotation", "key", key)
-		}
+	if cronExpr, ok := vals.Get[string]("Cron"); ok {
+		spec.scheduleType = boot.ScheduleTypes.CRON
+		spec.param = cronExpr
+		spec.scheduled = true
+		matched++
+	}
+	if fixedRate, ok := vals.Get[string]("FixedRate"); ok {
+		spec.scheduleType = boot.ScheduleTypes.FIXED_RATE
+		spec.param = fixedRate
+		spec.scheduled = true
+		matched++
+	}
+	if fixedDelay, ok := vals.Get[string]("FixedDelay"); ok {
+		spec.scheduleType = boot.ScheduleTypes.FIXED_DELAY
+		spec.param = fixedDelay
+		spec.scheduled = true
+		matched++
+	}
+	if initialDelay, ok := vals.Get[string]("InitialDelay"); ok {
+		spec.initialDelay = initialDelay
 	}
 
 	if matched > 1 {
-		return scheduledSpec{}, NewError("InitializationError", "ScheduledTask annotation must specify at most one of cron, fixedRate, or fixedDelay")
+		return scheduledSpec{}, NewError("InitializationError", "ScheduledTask annotation must specify at most one of Cron, FixedRate, or FixedDelay")
 	}
 
 	return spec, nil

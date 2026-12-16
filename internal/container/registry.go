@@ -35,15 +35,14 @@ func (this *Registry) AddBeamFor(ptr any) (Beam, Error) {
 		reflectType = reflect.TypeOf(ptr)
 	}
 
-	if field := FindFieldForInterface[Stereotype](reflectType); field != nil {
-		bpi := reflect.TypeFor[BeamProvider]()
+	if field := DefaultTypeCache.FindFieldForInterface[Stereotype](reflectType); field != nil {
 		if bp, ok := this.providers[field.Type]; ok {
 			services.Get().Logger.Trace("Cached provider", "stereotype", field.Type.Name(), "provider", bp)
 			if provider, ok := reflect.New(bp.Elem()).Interface().(BeamProvider); ok {
 				return this.registerProvider(reflectType, provider)
 			}
 		}
-		if providers := FindTypesImplementingInterface(bpi, field.Type); len(providers) == 1 {
+		if providers := DefaultTypeCache.FindTypesImplementing[BeamProvider](field.Type); len(providers) == 1 {
 			if provider, ok := reflect.New(providers[0].Elem()).Interface().(BeamProvider); ok {
 				services.Get().Logger.Trace("Found a provider", "stereotype", field.Type.Name(), "provider", providers[0])
 				this.providers[field.Type] = providers[0]
@@ -275,23 +274,18 @@ func (this *Registry) GetBeamChildren(beam Beam) []Beam {
 func (this *Registry) GetBeamCondition(beam Beam, includePost bool) BeamConditionEvaluator {
 	reflectType := beam.AnnotatedType()
 
-	conditional := reflect.TypeFor[BeamConditional]()
-	evaluator := reflect.TypeFor[BeamConditionEvaluator]()
 	conditions := []BeamConditionEvaluator{}
 	postevent := reflect.TypeFor[PostEventFilter]()
-	for field := range reflectType.Elem().Fields() {
-		if field.Type.Implements(conditional) {
-			if !includePost && field.Type.Implements(postevent) {
-				return nil
-			}
-			if evaluators := FindTypesImplementingInterface(evaluator, field.Type); len(evaluators) == 1 {
-				if eval, ok := reflect.New(evaluators[0].Elem()).Interface().(BeamConditionEvaluator); ok {
-					conditions = append(conditions, eval)
-				}
-			} else {
-				err := NewError("InvalidType", "Unable to find a Condition Evaluator", "evaluators", len(evaluators), "type", field.Type)
-				err.LogError()
-			}
+	for _, field := range DefaultTypeCache.FindFieldsForInterface[BeamConditional](reflectType) {
+		if !includePost && field.Type.Implements(postevent) {
+			return nil
+		}
+		if eval, ok := DefaultTypeCache.InstantiateUniqueImplementer[BeamConditionEvaluator](field.Type); ok {
+			conditions = append(conditions, eval)
+		} else {
+			evaluators := DefaultTypeCache.FindTypesImplementing[BeamConditionEvaluator](field.Type)
+			err := NewError("InvalidType", "Unable to find a Condition Evaluator", "evaluators", len(evaluators), "type", field.Type)
+			err.LogError()
 		}
 	}
 

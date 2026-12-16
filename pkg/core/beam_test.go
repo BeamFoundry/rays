@@ -48,9 +48,17 @@ var _ = Describe("BeamBuilder", func() {
 		type Foo struct {
 			BeamScopeAnnotation `Name:"Prototype"`
 		}
+		type FooShorthand struct {
+			BeamScopeAnnotation `_:"Prototype"`
+		}
 
-		_, err := NewBeamBuilder((*Foo)(nil))
+		b, err := NewBeamBuilder((*Foo)(nil))
 		Expect(err).NotTo(HaveOccurred())
+		Expect(b.Build().Scope()).To(Equal(BeamScope{}.New().PROTOTYPE))
+
+		b2, err := NewBeamBuilder((*FooShorthand)(nil))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(b2.Build().Scope()).To(Equal(BeamScope{}.New().PROTOTYPE))
 	})
 
 	It("can create Prototype beam using WithScope", func() {

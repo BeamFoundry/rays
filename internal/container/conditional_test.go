@@ -71,6 +71,24 @@ var _ = Describe("Conditional", func() {
 			Expect(beams).To(HaveLen(1))
 		})
 
+		It("accepts ConditionalOnProfile with '_' shorthand and rejects invalid tags", func() {
+			type BeamProfileShorthand struct {
+				Component
+				ConditionalOnProfile `_:"accepted"`
+			}
+			type BeamProfileInvalidTag struct {
+				Component
+				ConditionalOnProfile `InvalidTag:"accepted"`
+			}
+			AddBeamFor(&BeamProfileShorthand{})
+			AddBeamFor(&BeamProfileInvalidTag{})
+			Expect(GetContainer().SetActiveProfiles([]string{"accepted"})).NotTo(HaveOccurred())
+			Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+
+			Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamProfileShorthand]())).To(HaveLen(1))
+			Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamProfileInvalidTag]())).To(BeEmpty())
+		})
+
 		It("can reject Beam with Conditional annotation", func() {
 			AddBeamFor(&BeamProfileCondition{})
 			Expect(GetContainer().SetActiveProfiles([]string{"refused"})).NotTo(HaveOccurred())
@@ -325,6 +343,24 @@ var _ = Describe("Conditional", func() {
 
 				beams := GetContainer().FindBeams(reflect.TypeFor[*BeamPropertyCondition]())
 				Expect(beams).To(BeEmpty())
+			})
+
+			It("rejects Beam PropertyCondition when annotation tags are invalid", func() {
+				type BeamPropertyUnknownTag struct {
+					Component
+					ConditionalOnProperty `Name:"true" BadTag:"nope"`
+				}
+				type BeamPropertyInvalidBool struct {
+					Component
+					ConditionalOnProperty `Name:"missing" MatchIfMissing:"not-a-bool"`
+				}
+				Expect(GetContainer().LoadConfig(config)).NotTo(HaveOccurred())
+				AddBeamFor(&BeamPropertyUnknownTag{})
+				AddBeamFor(&BeamPropertyInvalidBool{})
+				Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+
+				Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamPropertyUnknownTag]())).To(BeEmpty())
+				Expect(GetContainer().FindBeams(reflect.TypeFor[*BeamPropertyInvalidBool]())).To(BeEmpty())
 			})
 		})
 	})

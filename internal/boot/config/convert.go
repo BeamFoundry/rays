@@ -1,17 +1,16 @@
 package config
 
 import (
-	"encoding"
 	"fmt"
 	"math"
 	"reflect"
 	"strconv"
-	"time"
 
+	"github.com/BeamFoundry/rays/internal/utils"
 	. "github.com/BeamFoundry/rays/pkg/lang"
 )
 
-const conversionErrorName = "ConvertionError"
+const conversionErrorName = utils.ConversionErrorName
 
 // convert converts a source value of any type into a reflect.Value matching target type t.
 // It supports direct assignment, time.Duration strings, []byte, encoding.TextUnmarshaler,
@@ -46,67 +45,7 @@ func (this *Config) pointerTo(t reflect.Type) reflect.Type {
 // convertFromString converts a string value into target type t, handling time.Duration,
 // []byte, encoding.TextUnmarshaler, booleans, and numeric types.
 func (this *Config) convertFromString(val string, t reflect.Type) (reflect.Value, Error) {
-	if t == reflect.TypeFor[time.Duration]() {
-		d, err := time.ParseDuration(val)
-		if err != nil {
-			return reflect.Value{}, NewErrorFrom(err)
-		}
-		return reflect.ValueOf(d), nil
-	}
-	if t == reflect.TypeFor[[]byte]() {
-		return reflect.ValueOf([]byte(val)), nil
-	}
-	elemType := this.pointerTo(t).Elem()
-	target := reflect.New(elemType)
-	if unmarshaler, ok := target.Interface().(encoding.TextUnmarshaler); ok {
-		if elemType.Kind() == reflect.Map {
-			target.Elem().Set(reflect.MakeMap(elemType))
-		}
-		if err := unmarshaler.UnmarshalText([]byte(val)); err != nil {
-			return reflect.Value{}, NewErrorFrom(err)
-		}
-		if t.Kind() == reflect.Pointer {
-			return target, nil
-		}
-		return target.Elem(), nil
-	}
-	if t.Kind() == reflect.String {
-		return reflect.ValueOf(val).Convert(t), nil
-	}
-	if t.Kind() == reflect.Bool {
-		b, err := strconv.ParseBool(val)
-		if err != nil {
-			return reflect.Value{}, NewErrorFrom(err)
-		}
-		return reflect.ValueOf(b).Convert(t), nil
-	}
-	return this.convertStringToNumeric(val, t)
-}
-
-// convertStringToNumeric parses a numeric string into a reflect.Value of target integer or float type t.
-func (this *Config) convertStringToNumeric(val string, t reflect.Type) (reflect.Value, Error) {
-	switch t.Kind() {
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		integer, err := strconv.ParseInt(val, 10, t.Bits())
-		if err != nil {
-			return reflect.Value{}, NewErrorFrom(err)
-		}
-		return reflect.ValueOf(integer).Convert(t), nil
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		integer, err := strconv.ParseUint(val, 10, t.Bits())
-		if err != nil {
-			return reflect.Value{}, NewErrorFrom(err)
-		}
-		return reflect.ValueOf(integer).Convert(t), nil
-	case reflect.Float32, reflect.Float64:
-		floatVal, err := strconv.ParseFloat(val, t.Bits())
-		if err != nil {
-			return reflect.Value{}, NewErrorFrom(err)
-		}
-		return reflect.ValueOf(floatVal).Convert(t), nil
-	default:
-		return reflect.Value{}, NewError(conversionErrorName, "Unable to convert from string")
-	}
+	return utils.ConvertFromString(val, t)
 }
 
 // convertToString formats a boolean or numeric value into a reflect.Value of string-kind type t.

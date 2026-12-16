@@ -32,6 +32,7 @@ type bootState struct {
 type Container struct {
 	*boot.BootLoader
 	*Registry
+	typeCache   *TypeCache
 	scanfor     reflect.Type
 	shutdownErr Error
 	runLocal    routine.ThreadLocal[bool]
@@ -54,12 +55,21 @@ var (
 var _container = &Container{
 	BootLoader: boot.NewBootLoader(),
 	Registry:   NewRegistry(),
+	typeCache:  NewTypeCache(),
 	scanfor:    reflect.TypeFor[Stereotype](),
 	runLocal:   routine.NewThreadLocal[bool](),
 }
 
 func GetContainer() *Container {
 	return _container
+}
+
+// TypeCache implements [core.InitializingContext].
+func (this *Container) TypeCache() *TypeCache {
+	if this.typeCache == nil {
+		return DefaultTypeCache
+	}
+	return this.typeCache
 }
 
 func (this *Container) EnableScanning() {
@@ -166,7 +176,7 @@ func (this *Container) Initialize() Error {
 	if this.scanning || flag.Lookup("test.v") == nil {
 		bp := reflect.TypeFor[BeamProvider]()
 		filterScan := func(t reflect.Type) bool {
-			if t.Kind() == reflect.Struct && FindFieldWithAnnotation[IgnoreScanning](t) != nil {
+			if t.Kind() == reflect.Struct && this.TypeCache().HasAnnotation[IgnoreScanning](t) {
 				return true
 			}
 			if String(t.PkgPath()).Contains("test") {
@@ -174,7 +184,7 @@ func (this *Container) Initialize() Error {
 			}
 			return false
 		}
-		for _, t := range FindTypesImplementingInterface(this.scanfor) {
+		for _, t := range this.TypeCache().FindTypesImplementingInterface(this.scanfor) {
 			if t.Implements(bp) {
 				services.Get().Logger.Debug("Beam scanning skipping provider beam", "type", t.String())
 				continue
@@ -285,8 +295,9 @@ func (this *Container) Initialize() Error {
 	*/
 	services.Get().Logger.Info("All beam injected")
 
+	tc := this.TypeCache()
 	this.initializeBeams(func(beam Beam) bool {
-		if beam.Type().Kind() != reflect.Interface && FindFieldWithAnnotation[ConfigurationProperties](beam.Type()) != nil {
+		if beam.Type().Kind() != reflect.Interface && tc.HasAnnotation[ConfigurationProperties](beam.Type()) {
 			services.Get().Logger.Debug("Initializing ConfigurationProperties beam", "type", beam.Type())
 			return true
 		}
@@ -294,11 +305,11 @@ func (this *Container) Initialize() Error {
 	})
 	this.initializeBeams(func(beam Beam) bool {
 		init := false
-		if this.IsChildBeam(beam) && FindFieldWithAnnotation[Configuration](this.GetBeamParent(beam).Type()) != nil {
+		if this.IsChildBeam(beam) && tc.HasAnnotation[Configuration](this.GetBeamParent(beam).Type()) {
 			if beam.Type().Kind() == reflect.Interface {
 				init = true
 			} else if beam.Type().Kind() == reflect.Pointer && beam.Type().Elem().Kind() == reflect.Struct {
-				if FindFieldWithAnnotation[Stereotype](beam.Type().Elem()) == nil {
+				if !tc.HasAnnotation[Stereotype](beam.Type().Elem()) {
 					init = true
 				}
 			}
@@ -310,35 +321,35 @@ func (this *Container) Initialize() Error {
 		return false
 	})
 	this.initializeBeams(func(beam Beam) bool {
-		if FindFieldForInterface[Component](beam.Type()) != nil {
+		if tc.FindFieldForInterface[Component](beam.Type()) != nil {
 			services.Get().Logger.Debug("Initializing Component beam", "type", beam.Type())
 			return true
 		}
 		return false
 	})
 	this.initializeBeams(func(beam Beam) bool {
-		if FindFieldForInterface[Repository](beam.Type()) != nil {
+		if tc.FindFieldForInterface[Repository](beam.Type()) != nil {
 			services.Get().Logger.Debug("Initializing Repository beam", "type", beam.Type())
 			return true
 		}
 		return false
 	})
 	this.initializeBeams(func(beam Beam) bool {
-		if FindFieldForInterface[Service](beam.Type()) != nil {
+		if tc.FindFieldForInterface[Service](beam.Type()) != nil {
 			services.Get().Logger.Debug("Initializing Service beam", "type", beam.Type())
 			return true
 		}
 		return false
 	})
 	this.initializeBeams(func(beam Beam) bool {
-		if FindFieldForInterface[Controller](beam.Type()) != nil {
+		if tc.FindFieldForInterface[Controller](beam.Type()) != nil {
 			services.Get().Logger.Debug("Initializing Controller beam", "type", beam.Type())
 			return true
 		}
 		return false
 	})
 	this.initializeBeams(func(beam Beam) bool {
-		if FindFieldForInterface[Stereotype](beam.Type()) != nil {
+		if tc.FindFieldForInterface[Stereotype](beam.Type()) != nil {
 			services.Get().Logger.Debug("Initializing Stereotype beam", "type", beam.Type())
 			return true
 		}

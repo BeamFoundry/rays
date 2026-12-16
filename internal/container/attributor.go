@@ -32,8 +32,12 @@ var _ BeamAttributeEvaluator = &QualifierEvaluator{}
 
 // EvaluateBeamAttribute implements [BeamAttributeEvaluator].
 func (q *QualifierEvaluator) EvaluateBeamAttribute(beam Beam) string {
-	field := FindFieldWithAnnotation[Qualifier](beam.AnnotatedType())
-	return GetFieldFirstTag(field, []string{"_", NameAttribute, QualifierAttribute})
+	vals, err := DefaultTypeCache.Parse[Qualifier](beam.AnnotatedType())
+	if err != nil {
+		err.LogError("beam", beam.Type())
+		return ""
+	}
+	return vals.GetOrDefault[string](NameAttribute, "")
 }
 
 type ServerEvaluator struct {
@@ -46,10 +50,10 @@ var _ BeamAttributeEvaluator = &ServerEvaluator{}
 
 // EvaluateBeamAttribute implements [BeamAttributeEvaluator].
 func (q *ServerEvaluator) EvaluateBeamAttribute(beam Beam) string {
-	// TODO: Validate / Explain why use FindFieldForInterface instead of
-	// FindFieldWithAnnotation
-	field := FindFieldForInterface[Server](beam.AnnotatedType())
-	return GetFieldFirstTag(field, []string{"_", "Name", "Server"})
+	vals, err := DefaultTypeCache.ParseForInterface[Server](beam.AnnotatedType())
+	if err != nil {
+		err.LogError("beam", beam.Type())
+		return ""
+	}
+	return vals.GetOrDefault[string](NameAttribute, "")
 }
-
-// TODO: Create a generic implementation
