@@ -299,9 +299,7 @@ var _ = Describe("Composite Beam", func() {
 	It("can handle an embedded struct in a Configuration annoted method error", func() {
 		AddBeamFor(&BeamWithAnnotedCompositeError{})
 		err := GetContainer().Initialize()
-		Expect(err).NotTo(HaveOccurred())
-		beam := GetBeamDefaultInstance[*BeamWithValue]()
-		Expect(beam.GetValue()).To(Equal("beam"))
+		Expect(err).To(HaveOccurred())
 	})
 	It("can handle an embedded struct error", func() {
 		AddBeamFor(&BeamCompositeError{})

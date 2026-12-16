@@ -135,19 +135,20 @@ func (this *Container) InjectMethodAnnotedValue(value reflect.Value, parent any)
 		}
 		value = value.Addr()
 	}
-	var beam Beam
-	if beamBuilder, err := NewBeamBuilder(value.Interface()); err != nil {
+	beamBuilder, err := NewBeamBuilder(value.Interface())
+	if err != nil {
 		return err
-	} else {
-		beam = beamBuilder.Build()
 	}
-	err := Try(func() {
+	beam, err := beamBuilder.Build()
+	if err != nil {
+		return err
+	}
+	return Try(func() {
 		instance := NewInstance(beam)
 		RaiseErr(instance.Create(context.Background()))
 		RaiseErr(instance.Inject())
 		RaiseErr(instance.InitializeWithParent(parent))
 	})
-	return err
 }
 
 func (this *Container) Initialize() Error {
@@ -166,7 +167,7 @@ func (this *Container) Initialize() Error {
 	if this.scanning || flag.Lookup("test.v") == nil {
 		bp := reflect.TypeFor[BeamProvider]()
 		filterScan := func(t reflect.Type) bool {
-			if t.Kind() == reflect.Struct && FindFieldWithAnnotation[IgnoreScanning](t) != nil {
+			if t.Kind() == reflect.Struct && DefaultTypeCache.HasAnnotation[IgnoreScanning](t) {
 				return true
 			}
 			if String(t.PkgPath()).Contains("test") {
@@ -174,7 +175,7 @@ func (this *Container) Initialize() Error {
 			}
 			return false
 		}
-		for _, t := range FindTypesImplementingInterface(this.scanfor) {
+		for _, t := range DefaultTypeCache.FindTypesImplementingInterface(this.scanfor) {
 			if t.Implements(bp) {
 				services.Get().Logger.Debug("Beam scanning skipping provider beam", "type", t.String())
 				continue
@@ -185,12 +186,17 @@ func (this *Container) Initialize() Error {
 			services.Get().Logger.Debug("Beam scanning found beam", "type", t.String())
 			if _, err := this.AddBeamFor(t); err != nil {
 				err.LogError()
+				if err.Name() == "AnnotationTagError" || err.Name() == "AnnotationSchemaError" {
+					return err
+				}
 			}
 		}
 	}
 
 	// 3. Filter Conditional Beams
-	this.filterConditionalBeams()
+	if err := this.filterConditionalBeams(); err != nil {
+		return err
+	}
 
 	// 4. Run Beam Initialization loop
 	creatableBeams := this.GetAllCreateableBeams()
@@ -286,7 +292,7 @@ func (this *Container) Initialize() Error {
 	services.Get().Logger.Info("All beam injected")
 
 	this.initializeBeams(func(beam Beam) bool {
-		if beam.Type().Kind() != reflect.Interface && FindFieldWithAnnotation[ConfigurationProperties](beam.Type()) != nil {
+		if beam.Type().Kind() != reflect.Interface && DefaultTypeCache.HasAnnotation[ConfigurationProperties](beam.Type()) {
 			services.Get().Logger.Debug("Initializing ConfigurationProperties beam", "type", beam.Type())
 			return true
 		}
@@ -294,11 +300,11 @@ func (this *Container) Initialize() Error {
 	})
 	this.initializeBeams(func(beam Beam) bool {
 		init := false
-		if this.IsChildBeam(beam) && FindFieldWithAnnotation[Configuration](this.GetBeamParent(beam).Type()) != nil {
+		if this.IsChildBeam(beam) && DefaultTypeCache.HasAnnotation[Configuration](this.GetBeamParent(beam).Type()) {
 			if beam.Type().Kind() == reflect.Interface {
 				init = true
 			} else if beam.Type().Kind() == reflect.Pointer && beam.Type().Elem().Kind() == reflect.Struct {
-				if FindFieldWithAnnotation[Stereotype](beam.Type().Elem()) == nil {
+				if !DefaultTypeCache.HasAnnotation[Stereotype](beam.Type().Elem()) {
 					init = true
 				}
 			}
@@ -310,35 +316,35 @@ func (this *Container) Initialize() Error {
 		return false
 	})
 	this.initializeBeams(func(beam Beam) bool {
-		if FindFieldForInterface[Component](beam.Type()) != nil {
+		if DefaultTypeCache.FindFieldForInterface[Component](beam.Type()) != nil {
 			services.Get().Logger.Debug("Initializing Component beam", "type", beam.Type())
 			return true
 		}
 		return false
 	})
 	this.initializeBeams(func(beam Beam) bool {
-		if FindFieldForInterface[Repository](beam.Type()) != nil {
+		if DefaultTypeCache.FindFieldForInterface[Repository](beam.Type()) != nil {
 			services.Get().Logger.Debug("Initializing Repository beam", "type", beam.Type())
 			return true
 		}
 		return false
 	})
 	this.initializeBeams(func(beam Beam) bool {
-		if FindFieldForInterface[Service](beam.Type()) != nil {
+		if DefaultTypeCache.FindFieldForInterface[Service](beam.Type()) != nil {
 			services.Get().Logger.Debug("Initializing Service beam", "type", beam.Type())
 			return true
 		}
 		return false
 	})
 	this.initializeBeams(func(beam Beam) bool {
-		if FindFieldForInterface[Controller](beam.Type()) != nil {
+		if DefaultTypeCache.FindFieldForInterface[Controller](beam.Type()) != nil {
 			services.Get().Logger.Debug("Initializing Controller beam", "type", beam.Type())
 			return true
 		}
 		return false
 	})
 	this.initializeBeams(func(beam Beam) bool {
-		if FindFieldForInterface[Stereotype](beam.Type()) != nil {
+		if DefaultTypeCache.FindFieldForInterface[Stereotype](beam.Type()) != nil {
 			services.Get().Logger.Debug("Initializing Stereotype beam", "type", beam.Type())
 			return true
 		}
@@ -423,19 +429,26 @@ func (this *Container) exitAfterLaunchTasks() bool {
 	return this.SchedulerProperties().Init().ExitAfter()
 }
 
-func (this *Container) filterConditionalBeams() {
-	filterConditionalBeams := func(includePostEvent bool) {
+func (this *Container) filterConditionalBeams() Error {
+	filterConditionalBeams := func(includePostEvent bool) Error {
 		// Remove "parent" beam if it does not evaluate his condition
 		for _, beam := range this.GetAllBeams() {
 			if this.IsChildBeam(beam) {
 				continue
 			}
-			if condition := this.GetBeamCondition(beam, includePostEvent); condition != nil && !condition.EvaluateBeamCondition(beam, this) {
-				services.Get().Logger.Debug("Removing (parent) beam has its condition evaluates to false", "type", beam.Type(), "qualifier", beam.Attributes()[QualifierAttribute])
-				this.UnregisterBeam(beam)
-				for _, child := range this.GetBeamChildren(beam) {
-					services.Get().Logger.Debug("Removing (child) beam has its condition evaluates to false", "type", child.Type(), "qualifier", child.Attributes()[QualifierAttribute])
-					this.UnregisterBeam(child)
+			if condition := this.GetBeamCondition(beam, includePostEvent); condition != nil {
+				ok, err := condition.EvaluateBeamCondition(beam, this)
+				if err != nil {
+					err.LogError("beam", beam.Type())
+					return err
+				}
+				if !ok {
+					services.Get().Logger.Debug("Removing (parent) beam has its condition evaluates to false", "type", beam.Type(), "qualifier", beam.Attributes()[QualifierAttribute])
+					this.UnregisterBeam(beam)
+					for _, child := range this.GetBeamChildren(beam) {
+						services.Get().Logger.Debug("Removing (child) beam has its condition evaluates to false", "type", child.Type(), "qualifier", child.Attributes()[QualifierAttribute])
+						this.UnregisterBeam(child)
+					}
 				}
 			}
 		}
@@ -445,14 +458,24 @@ func (this *Container) filterConditionalBeams() {
 			if !this.IsChildBeam(beam) {
 				continue
 			}
-			if condition := this.GetBeamCondition(beam, includePostEvent); condition != nil && !condition.EvaluateBeamCondition(beam, this) {
-				services.Get().Logger.Debug("Removing child beam has its condition evaluates to false", "type", beam.Type(), "qualifier", beam.Attributes()[QualifierAttribute])
-				this.UnregisterBeam(beam)
+			if condition := this.GetBeamCondition(beam, includePostEvent); condition != nil {
+				ok, err := condition.EvaluateBeamCondition(beam, this)
+				if err != nil {
+					err.LogError("beam", beam.Type())
+					return err
+				}
+				if !ok {
+					services.Get().Logger.Debug("Removing child beam has its condition evaluates to false", "type", beam.Type(), "qualifier", beam.Attributes()[QualifierAttribute])
+					this.UnregisterBeam(beam)
+				}
 			}
 		}
+		return nil
 	}
-	filterConditionalBeams(false)
-	filterConditionalBeams(true)
+	if err := filterConditionalBeams(false); err != nil {
+		return err
+	}
+	return filterConditionalBeams(true)
 }
 
 func (this *Container) initializeBeams(filter func(Beam) bool) {

@@ -48,9 +48,30 @@ var _ = Describe("BeamBuilder", func() {
 		type Foo struct {
 			BeamScopeAnnotation `Name:"Prototype"`
 		}
+		type FooShorthand struct {
+			BeamScopeAnnotation `_:"Prototype"`
+		}
 
-		_, err := NewBeamBuilder((*Foo)(nil))
+		b, err := NewBeamBuilder((*Foo)(nil))
 		Expect(err).NotTo(HaveOccurred())
+		beam, err := b.Build()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(beam.Scope()).To(Equal(BeamScope{}.New().PROTOTYPE))
+
+		b2, err := NewBeamBuilder((*FooShorthand)(nil))
+		Expect(err).NotTo(HaveOccurred())
+		beam2, err := b2.Build()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(beam2.Scope()).To(Equal(BeamScope{}.New().PROTOTYPE))
+	})
+
+	It("rejects beam with invalid Scope annotation tags", func() {
+		type FooInvalidScope struct {
+			BeamScopeAnnotation `Name:"Prototype" Extra:"invalid"`
+		}
+
+		_, err := NewBeamBuilder((*FooInvalidScope)(nil))
+		Expect(err).To(HaveOccurred())
 	})
 
 	It("can create Prototype beam using WithScope", func() {
@@ -59,7 +80,9 @@ var _ = Describe("BeamBuilder", func() {
 		}
 		b, err := NewBeamBuilder(reflect.TypeFor[*Foo]())
 		Expect(err).NotTo(HaveOccurred())
-		err = GetContainer().Register(b.WithScope(BeamScope{}.New().PROTOTYPE).Build())
+		beam, err := b.WithScope(BeamScope{}.New().PROTOTYPE).Build()
+		Expect(err).NotTo(HaveOccurred())
+		err = GetContainer().Register(beam)
 		Expect(err).NotTo(HaveOccurred())
 		err = GetContainer().Initialize()
 		Expect(err).NotTo(HaveOccurred())
@@ -73,23 +96,36 @@ var _ = Describe("BeamBuilder", func() {
 			Component
 			Qualifier `Name:"bar"`
 		}
+		type FooInvalidQualifier struct {
+			Component
+			Qualifier `Name:"bar" Qualifier:"baz"`
+		}
 		It("auto generated", func() {
 			builder, err := NewBeamBuilder(reflect.TypeFor[*Foo]())
 			Expect(err).NotTo(HaveOccurred())
-			beam := builder.Build()
+			beam, err := builder.Build()
+			Expect(err).NotTo(HaveOccurred())
 			Expect(beam.Attributes()["Qualifier"]).To(Equal("foo"))
 		})
 		It("using WithQualifier", func() {
 			builder, err := NewBeamBuilder(reflect.TypeFor[*Foo]())
 			Expect(err).NotTo(HaveOccurred())
-			beam := builder.WithQualifier("bar").Build()
+			beam, err := builder.WithQualifier("bar").Build()
+			Expect(err).NotTo(HaveOccurred())
 			Expect(beam.Attributes()["Qualifier"]).To(Equal("bar"))
 		})
-		It("using WithQualifier", func() {
+		It("using Qualifier annotation", func() {
 			builder, err := NewBeamBuilder(reflect.TypeFor[*FooBar]())
 			Expect(err).NotTo(HaveOccurred())
-			beam := builder.Build()
+			beam, err := builder.Build()
+			Expect(err).NotTo(HaveOccurred())
 			Expect(beam.Attributes()["Qualifier"]).To(Equal("bar"))
+		})
+		It("returns an error on invalid Qualifier annotation", func() {
+			builder, err := NewBeamBuilder(reflect.TypeFor[*FooInvalidQualifier]())
+			Expect(err).NotTo(HaveOccurred())
+			_, err = builder.Build()
+			Expect(err).To(HaveOccurred())
 		})
 	})
 })

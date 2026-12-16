@@ -246,7 +246,7 @@ type taggedLaunchBeam struct {
 
 func (this *taggedLaunchBeam) BadBoot(
 	_ struct {
-		InitializingTask `initialDelay:"10ms"`
+		InitializingTask `InitialDelay:"10ms"`
 	},
 ) {
 }

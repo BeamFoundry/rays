@@ -73,14 +73,15 @@ type BeamAttribute interface {
 //		Primary
 //	}
 //
-//	func (this *PrimaryEvaluator) EvaluateBeamAttribute(_ Beam) string {
-//		return "primary"
+//	func (this *PrimaryEvaluator) EvaluateBeamAttribute(_ Beam) (string, Error) {
+//		return "primary", nil
 //	}
 type BeamAttributeEvaluator interface {
 	// EvaluateBeamAttribute() must return a value for that specific attribute, mostly taken from a struct tag.
 	//
-	// The returned string must not be empty, as it will indicate that Beam does not have that attribute.
-	EvaluateBeamAttribute(beam Beam) string
+	// Returning a non-nil [Error] aborts Beam building (e.g., on invalid struct tags).
+	// Returning an empty string with a nil error indicates that Beam does not have that attribute.
+	EvaluateBeamAttribute(beam Beam) (string, Error)
 }
 
 // BeamConditional represents a base marker interface for a [Beam] conditional creation, like for example [ConditionalOnProfile]
@@ -93,8 +94,9 @@ type BeamConditional interface {
 //
 // That struct must contain that [BeamConditional] marker interface.
 type BeamConditionEvaluator interface {
-	// EvaluateBeamCondition() must return true if a [Beam] satisfy that condition.
-	EvaluateBeamCondition(beam Beam, container InitializingContext) bool
+	// EvaluateBeamCondition() must return true if a [Beam] satisfies that condition,
+	// or a non-nil [Error] if condition metadata cannot be parsed.
+	EvaluateBeamCondition(beam Beam, container InitializingContext) (bool, Error)
 }
 
 // BeamPostConstruct represents an interface with a PostConstruct function for a [Beam].
@@ -169,7 +171,7 @@ type BeamShutdown interface {
 //
 // Those two marker interfaces are used by a struct implements [BeamProvider] and those stereotypes to have specialized [Beam].
 type BeamProvider interface {
-	ProvideBeam(reflect.Type, InitializingContext) (Beam, []Beam)
+	ProvideBeam(reflect.Type, InitializingContext) (Beam, []Beam, Error)
 	// ParentBeam must return a [Beam] for the struct implementing that Stereotype.
 	//
 	// For example for [ConfigurationProperties], this function create a [Beam] with a specific foundry,

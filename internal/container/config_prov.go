@@ -20,14 +20,18 @@ var _ BeamProvider = &ConfigurationBeamProvider{}
 var _, _ = any(&ConfigurationBeamProvider{}).(BeamProvider)
 
 // ProvideBeam implements [core.BeamProvider].
-func (this *ConfigurationBeamProvider) ProvideBeam(reflectType reflect.Type, container InitializingContext) (parent Beam, beams []Beam) {
+func (this *ConfigurationBeamProvider) ProvideBeam(reflectType reflect.Type, container InitializingContext) (parent Beam, beams []Beam, err Error) {
 	beams = []Beam{}
 	builder, err := NewBeamBuilder(reflectType)
 	if err != nil {
 		err.LogError()
-		return nil, beams
+		return nil, beams, err
 	}
-	parent = builder.Build()
+	parent, err = builder.Build()
+	if err != nil {
+		err.LogError()
+		return nil, beams, err
+	}
 
 	services.Get().Logger.Debug("Evaluating registration beam with Configuration Stereotype", "beam", parent.Attributes()[QualifierAttribute], "methods", parent.Type().NumMethod())
 	for mt := range parent.Type().Methods() {
@@ -80,9 +84,9 @@ func (this *ConfigurationBeamProvider) ProvideBeam(reflectType reflect.Type, con
 			md := reflect.ValueOf(instance).Method(mt.Index)
 			in := []reflect.Value{}
 			if aValue.IsValid() {
-				//nolint:errcheck // Error may be not checked as "aValue" is created by GetMethodAnnotedType
-				// and we are inside a foundry method. Injection impossibility will be detected before.
-				container.InjectMethodAnnotedValue(aValue, instance)
+				if injectErr := container.InjectMethodAnnotedValue(aValue, instance); injectErr != nil {
+					return nil, injectErr
+				}
 				in = append(in, aValue)
 			}
 			if scope == (BeamScope{}.New().PROTOTYPE) {
@@ -98,11 +102,17 @@ func (this *ConfigurationBeamProvider) ProvideBeam(reflectType reflect.Type, con
 			}
 			return ret[0].Interface(), nil
 		}
-		if builder, err := NewBeamBuilder(mt.Type.Out(0)); err == nil {
-			builder.WithQualifier(qualifier).WithFoundry(foundry).WithScope(scope)
-			builder.WithAnnotatedType(annotatedType)
-			beams = append(beams, builder.Build())
+		childBuilder, buildErr := NewBeamBuilder(mt.Type.Out(0))
+		if buildErr != nil {
+			return nil, nil, buildErr
 		}
+		childBuilder.WithQualifier(qualifier).WithFoundry(foundry).WithScope(scope)
+		childBuilder.WithAnnotatedType(annotatedType)
+		child, buildErr := childBuilder.Build()
+		if buildErr != nil {
+			return nil, nil, buildErr
+		}
+		beams = append(beams, child)
 	}
-	return parent, beams
+	return parent, beams, nil
 }

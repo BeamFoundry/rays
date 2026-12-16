@@ -202,7 +202,8 @@ type Configuration interface {
 //	var _, _ = any(&KafkaServer{}).(Stereotype)
 type ConfigurationProperties interface {
 	Component
-	_Property() string
+	_ConfigurationProperties()
+	_Name_Property() string
 }
 
 // EventFilter is a base marker interface representing a filter for an event.
@@ -240,6 +241,7 @@ type Primary interface {
 type Qualifier interface {
 	BeamAttribute
 	_Qualifier()
+	_Name_Qualifier() string
 }
 
 // Server is a [BeamAttribute] used to indiquates for which "server" (in a multi server environment), this [Beam] belongs to.
@@ -252,6 +254,7 @@ type Qualifier interface {
 type Server interface {
 	BeamAttribute
 	_Server()
+	_Name_Server() string
 }
 
 // ScheduledTask is a marker interface for scheduling background tasks in the container's task scheduler.
@@ -260,11 +263,11 @@ type Server interface {
 // with no return value. Registered tasks are started only when [ContainerConfiguration.Run] starts the scheduler
 // (when "rays.scheduler.enabled" is true and "rays.scheduler.init.exitAfter" is false).
 //
-// When used, it may be tagged with at most one schedule tag: "fixedRate", "fixedDelay", or "cron".
+// When used, it may be tagged with at most one schedule tag: "FixedRate", "FixedDelay", or "Cron".
 //
-// For "fixedRate" or "fixedDelay", a [time.ParseDuration] compatible duration string must be provided.
+// For "FixedRate" or "FixedDelay", a [time.ParseDuration] compatible duration string must be provided.
 //
-// For "cron", a 6-field cron expression with a leading "second" field is expected:
+// For "Cron", a 6-field cron expression with a leading "second" field is expected:
 //   - second
 //   - minute
 //   - hour
@@ -274,13 +277,13 @@ type Server interface {
 //
 // Ranges, steps, lists, named months/weekdays, ?, Sunday as 7, and calendar-date are supported.
 //
-// It can also have an "initialDelay" tag containing a [time.ParseDuration] compatible duration specifying how long
+// It can also have an "InitialDelay" tag containing a [time.ParseDuration] compatible duration specifying how long
 // to wait after the scheduler starts before the first execution. No other struct tags are permitted on [ScheduledTask].
 //
 // # Untagged ScheduledTask (one-shot background task)
 //
-// If none of "fixedRate", "fixedDelay", or "cron" is specified (whether [ScheduledTask] has no struct tag at all
-// or only "initialDelay"), the method is registered as a one-shot background task launched once in the scheduler
+// If none of "FixedRate", "FixedDelay", or "Cron" is specified (whether [ScheduledTask] has no struct tag at all
+// or only "InitialDelay"), the method is registered as a one-shot background task launched once in the scheduler
 // worker pool when [ContainerConfiguration.Run] starts the scheduler:
 //   - Unlike [InitializingTask], it does not block [ContainerConfiguration.Initialize] or [BeamRunner] startup;
 //     it runs asynchronously alongside [BeamRunner]s and other [ScheduledTask]s, returns no error, and any panic is
@@ -288,11 +291,15 @@ type Server interface {
 //   - It is controlled by "rays.scheduler.enabled" (not "rays.scheduler.init.enabled") and is skipped when
 //     "rays.scheduler.init.exitAfter" is true.
 //   - Because it is registered with the scheduler, it keeps [ContainerConfiguration.Run] alive until a termination
-//     signal (SIGINT/SIGTERM) or container shutdown occurs. If shutdown occurs before its "initialDelay" elapses,
+//     signal (SIGINT/SIGTERM) or container shutdown occurs. If shutdown occurs before its "InitialDelay" elapses,
 //     the task is canceled before starting; if already running, shutdown waits for it to finish before invoking
 //     [BeamPreDestroy] and [BeamShutdown].
 type ScheduledTask interface {
 	_ScheduledTask()
+	_Cron() string
+	_FixedRate() string
+	_FixedDelay() string
+	_InitialDelay() string
 }
 
 // InitializingTask is a marker interface for startup tasks executed at the end of [ContainerConfiguration.Initialize],
@@ -302,7 +309,7 @@ type ScheduledTask interface {
 // It must be placed in an anonymous struct as the first and only argument of a [Stereotype]d [Singleton] Beam method.
 // The method may return nothing, a standard Go error, or a [github.com/BeamFoundry/rays/pkg/lang.Error].
 //
-// Unlike [ScheduledTask], [InitializingTask] does not accept any struct tags (no "fixedRate", "fixedDelay", "cron", or "initialDelay").
+// Unlike [ScheduledTask], [InitializingTask] does not accept any struct tags (no "FixedRate", "FixedDelay", "Cron", or "InitialDelay").
 // Defining any struct tag on [InitializingTask], or combining [InitializingTask] with [ScheduledTask] on the same method, fails container initialization.
 //
 // When enabled via "rays.scheduler.init.enabled" (default: true), all discovered [InitializingTask] methods execute concurrently

@@ -31,7 +31,7 @@ type scheduledService struct {
 
 func (this *scheduledService) RateJob(
 	args struct {
-		ScheduledTask `fixedRate:"20ms"`
+		ScheduledTask `FixedRate:"20ms"`
 		dep           *scheduledDep `@:"Inject"`
 	},
 ) {
@@ -41,7 +41,7 @@ func (this *scheduledService) RateJob(
 
 func (this *scheduledService) DelayJob(
 	_ *struct {
-		ScheduledTask `initialDelay:"15ms" fixedDelay:"20ms"`
+		ScheduledTask `InitialDelay:"15ms" FixedDelay:"20ms"`
 	},
 ) {
 	this.delayCount.Add(1)
@@ -49,7 +49,7 @@ func (this *scheduledService) DelayJob(
 
 func (this *scheduledService) CronJob(
 	_ struct {
-		ScheduledTask `cron:"0 0 0 1 1 *"`
+		ScheduledTask `Cron:"0 0 0 1 1 *"`
 	},
 ) {
 	this.cronCount.Add(1)
@@ -65,7 +65,7 @@ func (this *scheduledService) LaunchJob(
 
 func (this *scheduledService) LaunchDelayedJob(
 	_ struct {
-		ScheduledTask `initialDelay:"15ms"`
+		ScheduledTask `InitialDelay:"15ms"`
 	},
 ) {
 	this.launchDelCount.Add(1)
@@ -76,7 +76,7 @@ func (this *scheduledService) IgnoredNoArgs() {}
 
 func (this *scheduledService) IgnoredWithReturn(
 	_ struct {
-		ScheduledTask `fixedRate:"10ms"`
+		ScheduledTask `FixedRate:"10ms"`
 	},
 ) int {
 	return 1
@@ -95,7 +95,7 @@ type scheduledPrototypeBeam struct {
 
 func (this *scheduledPrototypeBeam) ProtoJob(
 	_ struct {
-		ScheduledTask `fixedRate:"10ms"`
+		ScheduledTask `FixedRate:"10ms"`
 	},
 ) {
 	this.ran.Store(true)
@@ -107,7 +107,7 @@ type plainNonStereotypeBeam struct {
 
 func (this *plainNonStereotypeBeam) Job(
 	_ struct {
-		ScheduledTask `fixedRate:"10ms"`
+		ScheduledTask `FixedRate:"10ms"`
 	},
 ) {
 	this.ran.Store(true)
@@ -129,7 +129,7 @@ type unsupportedTagScheduledBeam struct {
 
 func (this *unsupportedTagScheduledBeam) BadJob(
 	_ struct {
-		ScheduledTask `fixedRate:"10ms" extra:"nope"`
+		ScheduledTask `FixedRate:"10ms" extra:"nope"`
 	},
 ) {
 }
@@ -141,7 +141,7 @@ type multipleTagScheduledBeam struct {
 
 func (this *multipleTagScheduledBeam) BadJob(
 	_ struct {
-		ScheduledTask `fixedRate:"10ms" cron:"* * * * * *"`
+		ScheduledTask `FixedRate:"10ms" Cron:"* * * * * *"`
 	},
 ) {
 }
@@ -158,7 +158,7 @@ type invalidInjectScheduledBeam struct {
 
 func (this *invalidInjectScheduledBeam) BadJob(
 	_ struct {
-		ScheduledTask `fixedRate:"10ms"`
+		ScheduledTask `FixedRate:"10ms"`
 		missing       *missingDep `@:"Inject"`
 	},
 ) {
@@ -171,7 +171,7 @@ type invalidParamScheduledBeam struct {
 
 func (this *invalidParamScheduledBeam) BadJob(
 	_ struct {
-		ScheduledTask `fixedRate:"not-a-duration"`
+		ScheduledTask `FixedRate:"not-a-duration"`
 	},
 ) {
 }
@@ -183,7 +183,7 @@ type invalidInitialDelayScheduledBeam struct {
 
 func (this *invalidInitialDelayScheduledBeam) BadJob(
 	_ struct {
-		ScheduledTask `fixedRate:"10ms" initialDelay:"not-a-duration"`
+		ScheduledTask `FixedRate:"10ms" InitialDelay:"not-a-duration"`
 	},
 ) {
 }
@@ -195,7 +195,7 @@ type invalidLaunchDelayScheduledBeam struct {
 
 func (this *invalidLaunchDelayScheduledBeam) BadJob(
 	_ struct {
-		ScheduledTask `initialDelay:"not-a-duration"`
+		ScheduledTask `InitialDelay:"not-a-duration"`
 	},
 ) {
 }
@@ -252,8 +252,8 @@ var _ = Describe("Container ScheduledTask", func() {
 	})
 
 	It("returns an error on malformed ScheduledTask struct tag syntax", func() {
-		Expect(container.ParseScheduledTag(reflect.StructTag("fixedRate"))).To(HaveOccurred())
-		Expect(container.ParseScheduledTag(reflect.StructTag(`fixedRate:"unclosed`))).To(HaveOccurred())
+		Expect(container.ParseScheduledTag(reflect.StructTag("FixedRate"))).To(HaveOccurred())
+		Expect(container.ParseScheduledTag(reflect.StructTag(`FixedRate:"unclosed`))).To(HaveOccurred())
 	})
 
 	It("returns an error when ScheduledTask tag specifies multiple schedule types", func() {
@@ -274,13 +274,13 @@ var _ = Describe("Container ScheduledTask", func() {
 		Expect(GetContainer().Initialize()).To(HaveOccurred())
 	})
 
-	It("returns an error when ScheduledTask initialDelay is invalid", func() {
+	It("returns an error when ScheduledTask InitialDelay is invalid", func() {
 		_, err := GetContainer().AddBeamFor(&invalidInitialDelayScheduledBeam{})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(GetContainer().Initialize()).To(HaveOccurred())
 	})
 
-	It("returns an error when untagged ScheduledTask initialDelay is invalid", func() {
+	It("returns an error when untagged ScheduledTask InitialDelay is invalid", func() {
 		_, err := GetContainer().AddBeamFor(&invalidLaunchDelayScheduledBeam{})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(GetContainer().Initialize()).To(HaveOccurred())
