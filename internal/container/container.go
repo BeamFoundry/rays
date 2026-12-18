@@ -221,9 +221,9 @@ func (this *Container) Initialize() Error {
 				if err := this.InjectBeam(beam); err == nil {
 					if err := this.InitializeBeam(beam); err != nil {
 						err.LogError()
-					} else {
-						services.Get().Logger.Debug("Initializing parent beam", "type", beam.Type())
+						return err
 					}
+					services.Get().Logger.Debug("Initializing parent beam", "type", beam.Type())
 				}
 			}
 		}

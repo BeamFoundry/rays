@@ -37,7 +37,7 @@ Depending on the Beam scope, hooks execute in a strict deterministic order:
   2. `InnerBeamPostConstruct.PostConstruct(parent any) Error` on any embedded structs (if defined).
   3. `BeamPostConstruct.PostConstruct() Error` on the Beam itself (if defined).
 
-If any hook returns an `Error`, initialization stops immediately and subsequent hooks are not called.
+If any hook returns an `Error`, initialization stops immediately and subsequent hooks are not called. During `ctx.Initialize()`, a `PostConstruct` failure aborts initialization and returns the hook error without running `BeamPreDestroy` or `BeamShutdown` teardown, so hooks should clean up any partial resources they acquired before returning an error.
 
 ### Standard Hooks vs Hierarchical Hooks
 
