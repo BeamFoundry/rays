@@ -210,6 +210,8 @@ How an untagged `ScheduledTask` differs from `InitializingTask`:
 
 Beams that embed the `Application` stereotype (or a stereotype derived from `Application`) and implement the `BeamRunner` interface will have their `Run(wg *sync.WaitGroup)` method executed when `ctx.Run()` starts (unless `rays.scheduler.init.exitAfter` is `true`). Beams with other stereotypes (such as `Component` or `Service`) do not qualify as `BeamRunner`s even if they define a `Run(wg *sync.WaitGroup)` method.
 
+When publishing a runner from a `Configuration` factory method, the method's **declared return type** must itself satisfy `BeamRunner` (for example, `BeamRunner`, an interface embedding `Application` and `Run(*sync.WaitGroup)`, or a concrete `*Struct` pointer embedding `Application`). Returning a qualifying concrete value behind a narrower interface that does not embed `Application` registers the Beam under that narrower interface, so `ctx.Run()` will not treat it as a `BeamRunner`.
+
 This hook is specifically designed for long-running processes (like HTTP servers or Kafka consumers). The WaitGroup keeps the main application thread alive while your background workers execute.
 
 ```go
