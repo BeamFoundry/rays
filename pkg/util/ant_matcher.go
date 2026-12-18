@@ -170,13 +170,14 @@ func compileAntRegexp(pattern string) (*regexp.Regexp, Error) {
 		b = b[size:]
 	}
 	body := buf.String()
-	// Use (?s) so "." ("?" and "**") matches newlines consistently with "[^/]" ("*") and the fast paths,
-	// and wrap the body in a non-capturing group so top-level "|" stays anchored at both ends.
-	p, err := regexp.Compile("(?s)^(?:" + body + ")$")
+	// Parse and normalize the ungrouped body with DotNL ((?s)) so "." ("?" and "**")
+	// matches newlines consistently with "[^/]" ("*") and the fast paths, unbalanced
+	// parentheses like "a)(b" are rejected, and open-ended "\Q" quotations cannot
+	// swallow the enclosing "(?:...)" group.
+	var p *regexp.Regexp
+	re, err := syntax.Parse(body, syntax.Perl|syntax.DotNL)
 	if err == nil {
-		// Validate the ungrouped body so unbalanced parentheses like "a)(b"
-		// cannot pair with the enclosing "(?:...)" group.
-		_, err = syntax.Parse(body, syntax.Perl)
+		p, err = regexp.Compile("^(?:" + re.String() + ")$")
 	}
 	if err != nil {
 		return nil, NewPatternSyntaxError(err.Error())

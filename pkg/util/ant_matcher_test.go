@@ -74,6 +74,25 @@ var _ = Describe("AntMatcher", func() {
 		Expect(grouped.MatchString("/api/v3")).To(BeFalse())
 	})
 
+	It("preserves open-ended \\Q quotations in fallback regex patterns", func() {
+		p, err := AntMatcher{}.New(`\Qabc`)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(p.MatchString("abc")).To(BeTrue())
+		Expect(p.Match([]byte("abc"))).To(BeTrue())
+		Expect(p.MatchString("xabc")).To(BeFalse())
+		Expect(p.MatchString("abcx")).To(BeFalse())
+
+		quotedBracket, err := AntMatcher{}.New(`\Q[a`)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(quotedBracket.MatchString("[a")).To(BeTrue())
+		Expect(quotedBracket.MatchString("a")).To(BeFalse())
+
+		escapedBackslash, err := AntMatcher{}.New(`\\Qabc`)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(escapedBackslash.MatchString(`\Qabc`)).To(BeTrue())
+		Expect(escapedBackslash.MatchString("abc")).To(BeFalse())
+	})
+
 	It("classifies common patterns into fast paths and complex patterns into regexp fallback", func() {
 		tests := []struct {
 			pattern    string
