@@ -149,7 +149,7 @@ When `ctx.Run()` is called in `main.go`:
 
 1. If `rays.scheduler.init.exitAfter` is `true`, `ctx.Run()` skips starting the scheduler and all `BeamRunner`s, performs container teardown, and returns immediately (ideal for one-shot Kubernetes migration Jobs).
 2. Otherwise, if `rays.scheduler.enabled` is `true`, Rays starts the task scheduler and starts all `ScheduledTask` methods (recurring `Cron`, `FixedRate`, `FixedDelay`, or one-shot untagged `ScheduledTask`, each with optional `InitialDelay`).
-3. Finally, all Beams implementing `BeamRunner` have their `Run(wg *sync.WaitGroup)` method invoked.
+3. Finally, all `Application` Beams implementing `BeamRunner` have their `Run(wg *sync.WaitGroup)` method invoked.
 
 ### Scheduler & Init Configuration
 
@@ -208,7 +208,7 @@ How an untagged `ScheduledTask` differs from `InitializingTask`:
 
 ### Long-Running Workers (`BeamRunner`)
 
-Beams that implement the `BeamRunner` interface will have their `Run(wg *sync.WaitGroup)` method executed when `ctx.Run()` starts (unless `rays.scheduler.init.exitAfter` is `true`).
+Beams that embed the `Application` stereotype (or a stereotype derived from `Application`) and implement the `BeamRunner` interface will have their `Run(wg *sync.WaitGroup)` method executed when `ctx.Run()` starts (unless `rays.scheduler.init.exitAfter` is `true`). Beams with other stereotypes (such as `Component` or `Service`) do not qualify as `BeamRunner`s even if they define a `Run(wg *sync.WaitGroup)` method.
 
 This hook is specifically designed for long-running processes (like HTTP servers or Kafka consumers). The WaitGroup keeps the main application thread alive while your background workers execute.
 
@@ -220,7 +220,7 @@ import (
 )
 
 type MetricsWorker struct {
-    Component
+    Application
     logger Logging `@:"Inject"`
 }
 

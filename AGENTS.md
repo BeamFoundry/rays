@@ -252,7 +252,7 @@ are singletons by default and have their `PostConstruct` hooks invoked in this d
 4. `Repository` — data access object (used by persistence connectors).
 5. `Service` — business logic layer.
 6. `Controller` — web handler/controller (used by web connectors).
-7. `Application` — application entrypoint stereotype (typically hosting a `Run` method).
+7. `Application` — application entrypoint stereotype (required by `BeamRunner`).
 8. Any other custom `Stereotype` Beams, followed by any remaining Beams.
 
 Embed `IgnoreScanning` to exclude a stereotyped struct from automatic scanning.
@@ -476,8 +476,8 @@ Use `Prototype` when a fresh instance is needed per injection or per request/ope
    - **Scheduled Tasks (`ScheduledTask`)**: Void methods on singleton `Stereotype` Beams taking `_ struct{ ScheduledTask
      ... }` run when `rays.scheduler.enabled` is `true`. Supports `Cron` (6-field with leading seconds), `FixedRate`,
      `FixedDelay`, `InitialDelay`, or untagged/delay-only one-shot background execution.
-   - **Long-Running Workers (`BeamRunner`)**: Beams implementing `Run(wg *sync.WaitGroup)` are invoked (call `wg.Add(1)`
-     and `defer wg.Done()` inside goroutines).
+   - **Long-Running Workers (`BeamRunner`)**: `Application` Beams (embedding `Application` or a stereotype derived from it) implementing `Run(wg *sync.WaitGroup)` are invoked (call `wg.Add(1)`
+     and `defer wg.Done()` inside goroutines). Non-`Application` Beams defining `Run(wg *sync.WaitGroup)` are not `BeamRunner`s and are not invoked.
 4. **Phase 4 — Graceful Shutdown** (on `SIGINT`/`SIGTERM`, `BeamRunner` completion, `exitAfter`, `InitializingTask`
    failure, or `TestingContext.Shutdown()`):
    1. Task scheduler stops and waits for in-flight tasks.

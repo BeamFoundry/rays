@@ -310,16 +310,190 @@ var _ = Describe("Composite Beam", func() {
 })
 
 type BeamWithRunner struct {
-	Component
+	Application
+	ran bool
 }
 
-func (this *BeamWithRunner) Run(*sync.WaitGroup) {}
+var _ BeamRunner = &BeamWithRunner{}
+
+func (this *BeamWithRunner) Run(*sync.WaitGroup) {
+	this.ran = true
+}
+
+type DerivedApplication interface {
+	Application
+	_DerivedApplication()
+}
+
+type BeamWithDerivedApplicationRunner struct {
+	DerivedApplication
+	IgnoreScanning
+	ran bool
+}
+
+var _ BeamRunner = &BeamWithDerivedApplicationRunner{}
+
+func (this *BeamWithDerivedApplicationRunner) Run(*sync.WaitGroup) {
+	this.ran = true
+}
+
+type NonApplicationComponentRunner struct {
+	Component
+	IgnoreScanning
+	ran bool
+}
+
+func (this *NonApplicationComponentRunner) Run(*sync.WaitGroup) {
+	this.ran = true
+}
+
+type NonApplicationServiceRunner struct {
+	Service
+	IgnoreScanning
+	ran bool
+}
+
+func (this *NonApplicationServiceRunner) Run(*sync.WaitGroup) {
+	this.ran = true
+}
+
+type PlainNonApplicationRunner struct {
+	ran bool
+}
+
+func (this *PlainNonApplicationRunner) Run(*sync.WaitGroup) {
+	this.ran = true
+}
+
+type ApplicationWithoutRun struct {
+	Application
+	IgnoreScanning
+	initialized bool
+}
+
+func (this *ApplicationWithoutRun) PostConstruct() Error {
+	this.initialized = true
+	return nil
+}
+
+type RunnerFactoryConfiguration struct {
+	Configuration
+	IgnoreScanning
+	appStruct   BeamWithRunner
+	appIface    BeamWithDerivedApplicationRunner
+	plainStruct PlainNonApplicationRunner
+}
+
+func (this *RunnerFactoryConfiguration) ProvideAppStruct() *BeamWithRunner {
+	return &this.appStruct
+}
+
+func (this *RunnerFactoryConfiguration) ProvideRunnerInterface() BeamRunner {
+	return &this.appIface
+}
+
+func (this *RunnerFactoryConfiguration) ProvidePlainStruct() *PlainNonApplicationRunner {
+	return &this.plainStruct
+}
+
+type orderedPostConstructController struct {
+	Controller
+	IgnoreScanning
+	events *[]string
+}
+
+func (this *orderedPostConstructController) PostConstruct() Error {
+	*this.events = append(*this.events, "Controller")
+	return nil
+}
+
+type orderedPostConstructApplication struct {
+	Application
+	IgnoreScanning
+	events *[]string
+}
+
+func (this *orderedPostConstructApplication) PostConstruct() Error {
+	*this.events = append(*this.events, "Application")
+	return nil
+}
+
+type orderedPostConstructCustomStereotype struct {
+	TestingComponent
+	IgnoreScanning
+	events *[]string
+}
+
+func (this *orderedPostConstructCustomStereotype) PostConstruct() Error {
+	*this.events = append(*this.events, "Stereotype")
+	return nil
+}
 
 var _ = Describe("Beam With Runner", func() {
-	It("can run", func() {
-		AddBeamFor(&BeamWithRunner{})
+	It("runs Application Beams implementing BeamRunner", func() {
+		app := &BeamWithRunner{}
+		AddBeamFor(app)
 		err := GetContainer().Initialize()
 		Expect(err).NotTo(HaveOccurred())
+		GetContainer().Run()
+		Expect(app.ran).To(BeTrue())
+	})
+
+	It("runs Beams embedding a Stereotype derived from Application", func() {
+		derived := &BeamWithDerivedApplicationRunner{}
+		AddBeamFor(derived)
+		err := GetContainer().Initialize()
+		Expect(err).NotTo(HaveOccurred())
+		GetContainer().Run()
+		Expect(derived.ran).To(BeTrue())
+	})
+
+	It("ignores non-Application Beams that define a Run method", func() {
+		runnerType := reflect.TypeFor[BeamRunner]()
+		Expect(reflect.TypeFor[*NonApplicationComponentRunner]().Implements(runnerType)).To(BeFalse())
+		Expect(reflect.TypeFor[*NonApplicationServiceRunner]().Implements(runnerType)).To(BeFalse())
+		Expect(reflect.TypeFor[*PlainNonApplicationRunner]().Implements(runnerType)).To(BeFalse())
+
+		comp := &NonApplicationComponentRunner{}
+		svc := &NonApplicationServiceRunner{}
+		AddBeamFor(comp)
+		AddBeamFor(svc)
+		err := GetContainer().Initialize()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(GetContainer().FindBeams(runnerType)).To(BeEmpty())
+
+		GetContainer().Run()
+		Expect(comp.ran).To(BeFalse())
+		Expect(svc.ran).To(BeFalse())
+	})
+
+	It("runs Application and BeamRunner child beams from Configuration while skipping plain structs with Run", func() {
+		AddBeamFor(&RunnerFactoryConfiguration{})
+		err := GetContainer().Initialize()
+		Expect(err).NotTo(HaveOccurred())
+
+		cfg := GetBeamDefaultInstance[*RunnerFactoryConfiguration]()
+		GetContainer().Run()
+		Expect(cfg.appStruct.ran).To(BeTrue())
+		Expect(cfg.appIface.ran).To(BeTrue())
+		Expect(cfg.plainStruct.ran).To(BeFalse())
+	})
+
+	It("initializes Application Beams without Run cleanly and in documented stereotype order", func() {
+		var events []string
+		appNoRun := &ApplicationWithoutRun{}
+		ctrl := &orderedPostConstructController{events: &events}
+		appOrdered := &orderedPostConstructApplication{events: &events}
+		custom := &orderedPostConstructCustomStereotype{events: &events}
+
+		AddBeamFor(custom)
+		AddBeamFor(appOrdered)
+		AddBeamFor(ctrl)
+		AddBeamFor(appNoRun)
+		Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+		Expect(appNoRun.initialized).To(BeTrue())
+		Expect(events).To(Equal([]string{"Controller", "Application", "Stereotype"}))
+
 		GetContainer().Run()
 	})
 })

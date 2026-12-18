@@ -344,6 +344,13 @@ func (this *Container) Initialize() Error {
 		return false
 	})
 	this.initializeBeams(func(beam Beam) bool {
+		if DefaultTypeCache.FindFieldForInterface[Application](beam.Type()) != nil {
+			services.Get().Logger.Debug("Initializing Application beam", "type", beam.Type())
+			return true
+		}
+		return false
+	})
+	this.initializeBeams(func(beam Beam) bool {
 		if DefaultTypeCache.FindFieldForInterface[Stereotype](beam.Type()) != nil {
 			services.Get().Logger.Debug("Initializing Stereotype beam", "type", beam.Type())
 			return true

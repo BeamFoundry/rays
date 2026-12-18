@@ -19,7 +19,7 @@ Here is a complete example of a Rays application. It's not really functional but
 - Dependency injection is done via struct tag.
 - A `PostConstruct` method can be defined on any `Beam`. They will be called once an instance is injected.
 - A custom `Error` type.
-- A `Run` method can be defined on any `Beam`. It does not need to be on an `Application`.
+- A `Run` method (`BeamRunner`) requires the `Application` stereotype (or a stereotype derived from `Application`).
 
 Notice how `UserService` does not need a constructor taking `*Database` as an argument.
 

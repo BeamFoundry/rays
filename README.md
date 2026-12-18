@@ -42,7 +42,7 @@ Here is a complete example of a Rays application. It's not really functional but
 - Dependency injection is done via struct tag.
 - A `PostConstruct` method can be defined on any `Beam`. They will be called once an instance is injected.
 - A custom `Error` type.
-- A `Run` method can be defined on any `Beam`. It does not need to be on an `Application`.
+- A `Run` method (`BeamRunner`) requires the `Application` stereotype (or a stereotype derived from `Application`).
 
 Notice how `UserService` does not need a constructor taking `*Database` as an argument.
 
@@ -153,7 +153,7 @@ non-testing `Stereotype`. Testing `Stereotype` beams must be added manually. See
 * **`Controller`**: Indicates a web controller.
 * **`Service`**: Indicates a class holding business logic. Semantically identical to Component,
   but useful for architectural clarity.
-* **`Application`**: Indicates an application, holding a `Run` method.
+* **`Application`**: Indicates an application entrypoint, required for any `BeamRunner` holding a `Run` method.
 
 **NOTE**: *Rays will not provide its own web framework, but will provide existing web framework
 connectors to use the `Controller` `Stereotype`. Similarly, there will be connectors for the `Repository` `Stereotype`.*
