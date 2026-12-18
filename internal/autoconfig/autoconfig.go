@@ -1,6 +1,10 @@
+// Package autoconfig provides Rays's built-in auto-configuration Beams and
+// embedded default YAML configuration files for bootstrap subsystems.
 package autoconfig
 
 import (
+	"embed"
+
 	. "github.com/BeamFoundry/rays/pkg/core"
 	. "github.com/BeamFoundry/rays/pkg/tx"
 )
@@ -9,6 +13,11 @@ import (
 type TransactionConfiguration struct {
 	Configuration
 }
+
+// FS contains the embedded default YAML configuration files for Rays.
+//
+//go:embed config
+var FS embed.FS
 
 var _, _ = any(&TransactionConfiguration{}).(Stereotype)
 
