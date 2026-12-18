@@ -5,13 +5,32 @@
 [![Go Version](https://img.shields.io/badge/Go-1.27+-00ADD8?style=flat&logo=go)](https://golang.org)
 [![codecov](https://codecov.io/gh/BeamFoundry/rays/graph/badge.svg?token=KASD3RXOYT)](https://codecov.io/gh/BeamFoundry/rays)
 
-**This is an extract of the full documentation available at [rays.bdfy.dev](https://rays.bfdy.dev/rays/).**
+**This is an extract of the full documentation available at [rays.bfdy.dev](https://rays.bfdy.dev/rays/).**
 
-**Rays** is a powerful, enterprise-grade Dependency Injection (DI) and Inversion of Control (IoC) framework for Go, built by **BeamFoundry**.
+**Rays** is a powerful, enterprise-grade Dependency Injection (DI) and Inversion of Control (IoC) framework for Go, built by **BeamFoundry**. It serves as the **core base project** of the multi-repository **BeamFoundry Rays** ecosystem.
 
 Inspired by mature ecosystems like Spring Boot, Rays brings structured lifecycles, annotation-driven configuration, and robust dependency wiring
 to Go, while respecting Go's idiomatic use of composition and interfaces. It eliminates boilerplate wiring, enforces clean boundaries, and makes
 your Go applications highly testable.
+
+## The Rays Ecosystem (Multi-Repository Architecture)
+
+BeamFoundry Rays is structured as a modular, **multi-repository project**. This repository (`github.com/BeamFoundry/rays`) is the **foundational core module**—providing the IoC container, dependency injection, configuration & profiles, structured logging, goroutine-local transaction coordination, internationalization (`i18n`), language helpers, and testing utilities.
+
+Additional domain capabilities (data access, web framework integration, security, and observability) live in dedicated companion repositories so applications only import the modules they need. Each companion module integrates automatically with the Rays container when imported.
+
+| Category | Project | Description | Documentation |
+| --- | --- | --- | --- |
+| **Core (this repo)** | **[rays](https://github.com/BeamFoundry/rays)** | Foundational IoC container, DI, configuration/profiles, logging, transactions, `i18n`, language helpers, and testing harness. | [Docs](https://rays.bfdy.dev/rays/) |
+| **Data & Persistence** | **[rays-orm](https://github.com/BeamFoundry/rays-orm)** | SQL database integration built on [GORM](https://gorm.io/) with Spring Data-style auto-generated repositories, composable query helpers, multi-database routing, and goroutine-local transactions. | [Docs](https://rays.bfdy.dev/rays-orm/) |
+| **Data & Persistence** | **[rays-data-mongo](https://github.com/BeamFoundry/rays-data-mongo)** | MongoDB integration built on the official MongoDB Go Driver with Spring Data MongoDB-style repositories, fluent client builder, composable BSON query helpers, multi-database routing, and goroutine-local transactions. | [Docs](https://rays.bfdy.dev/rays-data-mongo/) |
+| **Web** | **[rays-fiber](https://github.com/BeamFoundry/rays-fiber)** | [Go Fiber v3](https://gofiber.io/) integration providing injected controllers, declarative struct-tag routing, middlewares, multi-server management, pluggable storage drivers, and HTML template support. | [Docs](https://rays.bfdy.dev/rays-fiber/) |
+| **Security** | **[rays-web-security](https://github.com/BeamFoundry/rays-web-security)** | Spring Security-inspired declarative HTTP security filter chains, AntPath authorization, authentication providers, upgradeable password encoding, Remember Me sessions, goroutine-local security context, and TLS/mTLS management. | [Docs](https://rays.bfdy.dev/rays-web-security/) |
+| **Security** | **[rays-web-security-oauth2](https://github.com/BeamFoundry/rays-web-security-oauth2)** | OAuth 2.0 and OpenID Connect 1.0 extension for `rays-web-security`, providing OAuth2/OIDC Login, OAuth2 Client, Resource Server (JWT & Opaque Token Introspection), and an OAuth 2.1 Authorization Server. | [Docs](https://rays.bfdy.dev/rays-web-security-oauth2/) |
+| **Observability** | **[rays-otel](https://github.com/BeamFoundry/rays-otel)** | [OpenTelemetry](https://opentelemetry.io/) integration with YAML auto-configured traces, metrics, and logs, propagators, `slog` trace correlation, an instrumented `*http.Client`, and graceful flush/shutdown. | [Docs](https://rays.bfdy.dev/rays-otel/) |
+| **Sample App** | **[rays-sample-todoers](https://github.com/BeamFoundry/rays-sample-todoers)** | Full-featured multi-list task manager (*Todoers*) demonstrating the Rays ecosystem working together (`rays`, `rays-fiber`, `rays-orm`, `rays-web-security`, `rays-otel`, and `i18n`). | [README](https://github.com/BeamFoundry/rays-sample-todoers#readme) |
+
+Explore the full ecosystem portal at **[rays.bfdy.dev](https://rays.bfdy.dev/)** or browse all repositories under the **[BeamFoundry GitHub Organization](https://github.com/BeamFoundry)** (including the documentation portal source at **[beamfoundry.github.io](https://github.com/BeamFoundry/beamfoundry.github.io)**).
 
 ## Introduction and Philosophy
 
@@ -159,8 +178,7 @@ non-testing `Stereotype`. Testing `Stereotype` beams must be added manually. See
   but useful for architectural clarity.
 * **`Application`**: Indicates an application entrypoint, required for any `BeamRunner` holding a `Run` method.
 
-**NOTE**: *Rays will not provide its own web framework, but will provide existing web framework
-connectors to use the `Controller` `Stereotype`. Similarly, there will be connectors for the `Repository` `Stereotype`.*
+**NOTE**: *Rays core does not bundle its own web framework or database driver; instead, dedicated companion repositories provide connectors for the `Controller` stereotype (such as [rays-fiber](https://github.com/BeamFoundry/rays-fiber)) and the `Repository` stereotype (such as [rays-orm](https://github.com/BeamFoundry/rays-orm) and [rays-data-mongo](https://github.com/BeamFoundry/rays-data-mongo)). See [The Rays Ecosystem](#the-rays-ecosystem-multi-repository-architecture) above.*
 
 [//]: <> (* **`Prototype`**: Marks a struct as a non-singleton. A new instance is created every time it is requested via a Foundry.)
 
