@@ -179,8 +179,17 @@ type InnerBeamPostConstruct interface {
 	PostConstruct(parent any) Error
 }
 
-// BeamRunner define an interface Beams may implement to have it called by the container function Run() after Initialize().
+// BeamRunner defines an interface [Application] Beams may implement to have it called by the container function Run() after Initialize().
+//
+// Because BeamRunner embeds [Application], only Beams embedding [Application] (or a [Stereotype] derived from it)
+// qualify as BeamRunners and will be invoked by [ContainerConfiguration.Run].
+//
+// For [Configuration] factory methods, the Beam is registered under the method's declared return type, so the
+// declared return type itself must satisfy BeamRunner (for example, BeamRunner, an interface embedding [Application]
+// and Run(*sync.WaitGroup), or a concrete struct pointer embedding [Application]); returning a qualifying concrete
+// value behind a narrower interface that does not embed [Application] will not register it as a BeamRunner.
 type BeamRunner interface {
+	Application
 	// The container will first need to be [ContainerConfiguration.Initialize] without errors and when
 	// [ContainerConfiguration.Run] is called, this function will be called.
 	Run(wg *sync.WaitGroup)
@@ -355,7 +364,7 @@ type ContainerConfiguration interface {
 	// Initialize() will initialize the container.
 	Initialize() Error
 
-	// Run will call all the BeamRunner Beams.
+	// Run will call all the [BeamRunner] ([Application]) Beams.
 	Run()
 }
 

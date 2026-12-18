@@ -45,7 +45,7 @@ func (this *preDestroyProtoBeam) PreDestroy() Error {
 }
 
 type runnerWithPreDestroy struct {
-	Component
+	Application
 	IgnoreScanning
 	ran       bool
 	destroyed bool
@@ -69,7 +69,7 @@ func (this *runnerWithPreDestroy) Shutdown() Error {
 }
 
 type blockingRunnerBeam struct {
-	Component
+	Application
 	IgnoreScanning
 	started  chan struct{}
 	released chan struct{}
@@ -587,7 +587,7 @@ func (this *reentrantPreDestroyBeam) PreDestroy() Error {
 }
 
 type syncShutdownRunnerBeam struct {
-	Component
+	Application
 	IgnoreScanning
 	mu          *sync.Mutex
 	events      *[]string
@@ -650,7 +650,7 @@ func (this *scheduledShutdownBeam) Shutdown() Error {
 }
 
 type runtimeSchedulerRunnerBeam struct {
-	Component
+	Application
 	IgnoreScanning
 	scheduleErr error
 	launchErr   error
@@ -685,7 +685,7 @@ func (this *wrapInPostConstructBeam) PostConstruct() Error {
 }
 
 type stuckRunnerBeam struct {
-	Component
+	Application
 	IgnoreScanning
 	started chan struct{}
 	release chan struct{}

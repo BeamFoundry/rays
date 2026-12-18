@@ -333,12 +333,12 @@ var _ = Describe("Errors", func() {
 		Expect(err).To(HaveOccurred())
 	})
 
-	// TODO: Container should still initialize
-	It("can log error on initialize beam error", func() {
+	It("returns the original PostConstruct error when parent beam initialization fails", func() {
 		AddBeamFor(&BeamConfigurationError{PostErr: true})
 		AddBeamFor(&BeamConfigurationErrors{})
 		err := GetContainer().Initialize()
 		Expect(err).To(HaveOccurred())
+		Expect(err.Name()).To(Equal("TestError"))
 	})
 	It("can report error on prototype beam creation ", func() {
 		AddBeamFor(&BeamConfigurationWithPrototypeError{})

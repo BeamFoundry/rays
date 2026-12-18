@@ -37,7 +37,11 @@ Depending on the Beam scope, hooks execute in a strict deterministic order:
   2. `InnerBeamPostConstruct.PostConstruct(parent any) Error` on any embedded structs (if defined).
   3. `BeamPostConstruct.PostConstruct() Error` on the Beam itself (if defined).
 
-If any hook returns an `Error`, initialization stops immediately and subsequent hooks are not called.
+If any hook on a Beam instance returns an `Error`, initialization of that instance stops immediately and its remaining hooks are not called:
+
+* **Singleton Beam `PostConstruct` (and embedded `InnerBeamPostConstruct`) failures** during `ctx.Initialize()` abort initialization immediately and return the hook error without running `BeamPreDestroy` or `BeamShutdown` teardown, so hooks should clean up any partial resources they acquired before returning an error.
+* **Prototype Beam hook failures** abort direct single-field injection or `Foundry.Forge(ctx)` calls, whereas failures during `slice`, `map`, or `Optional[T]` injection are logged and the failed instance is omitted so `ctx.Initialize()` can still succeed.
+* **`InnerBeamPostConstruct` failures on `InitializingTask` or `ScheduledTask` argument structs** cause task registration to return an error and `ctx.Initialize()` to call `Shutdown()`, allowing `BeamPreDestroy` and `BeamShutdown` hooks on already-initialized singletons to run.
 
 ### Standard Hooks vs Hierarchical Hooks
 
@@ -149,7 +153,7 @@ When `ctx.Run()` is called in `main.go`:
 
 1. If `rays.scheduler.init.exitAfter` is `true`, `ctx.Run()` skips starting the scheduler and all `BeamRunner`s, performs container teardown, and returns immediately (ideal for one-shot Kubernetes migration Jobs).
 2. Otherwise, if `rays.scheduler.enabled` is `true`, Rays starts the task scheduler and starts all `ScheduledTask` methods (recurring `Cron`, `FixedRate`, `FixedDelay`, or one-shot untagged `ScheduledTask`, each with optional `InitialDelay`).
-3. Finally, all Beams implementing `BeamRunner` have their `Run(wg *sync.WaitGroup)` method invoked.
+3. Finally, all `Application` Beams implementing `BeamRunner` have their `Run(wg *sync.WaitGroup)` method invoked.
 
 ### Scheduler & Init Configuration
 
@@ -208,7 +212,9 @@ How an untagged `ScheduledTask` differs from `InitializingTask`:
 
 ### Long-Running Workers (`BeamRunner`)
 
-Beams that implement the `BeamRunner` interface will have their `Run(wg *sync.WaitGroup)` method executed when `ctx.Run()` starts (unless `rays.scheduler.init.exitAfter` is `true`).
+Beams that embed the `Application` stereotype (or a stereotype derived from `Application`) and implement the `BeamRunner` interface will have their `Run(wg *sync.WaitGroup)` method executed when `ctx.Run()` starts (unless `rays.scheduler.init.exitAfter` is `true`). Beams with other stereotypes (such as `Component` or `Service`) do not qualify as `BeamRunner`s even if they define a `Run(wg *sync.WaitGroup)` method.
+
+When publishing a runner from a `Configuration` factory method, the method's **declared return type** must itself satisfy `BeamRunner` (for example, `BeamRunner`, an interface embedding `Application` and `Run(*sync.WaitGroup)`, or a concrete `*Struct` pointer embedding `Application`). Returning a qualifying concrete value behind a narrower interface that does not embed `Application` registers the Beam under that narrower interface, so `ctx.Run()` will not treat it as a `BeamRunner`.
 
 This hook is specifically designed for long-running processes (like HTTP servers or Kafka consumers). The WaitGroup keeps the main application thread alive while your background workers execute.
 
@@ -220,7 +226,7 @@ import (
 )
 
 type MetricsWorker struct {
-    Component
+    Application
     logger Logging `@:"Inject"`
 }
 
