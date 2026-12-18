@@ -66,9 +66,10 @@ Underscore-import (`_`) both external Rays modules and your own application pack
 - **Module / Autoconfig Convention (`internal/autoconfig/config`)**: Rays itself and Rays extension modules place their
   default YAML configuration files in `internal/autoconfig/config/`.
 
-  Inside the `rays` module itself, `internal/autoconfig/config/config.go` embeds `*.yaml` (`logging.yaml`,
-  `scheduler.yaml`) into an exported `FS embed.FS`, which `boot.NewBootLoader()` registers via `AddDefaultConfigFS`
-  so embedded defaults are available even in packages/tests that do not import the root `rays` package.
+  Inside the `rays` module itself, `internal/autoconfig/autoconfig.go` embeds `config` (`logging.yaml`,
+  `localization.yaml`, `scheduler.yaml`) into an exported `FS embed.FS`, which `boot.NewBootLoader()` registers via
+  `AddDefaultConfigFS` so embedded defaults are available even in packages/tests that do not import the root `rays`
+  package.
 
   Inside an external extension module (external modules **cannot** import `github.com/BeamFoundry/rays/internal/container`
   due to Go's `internal` package visibility rules, so they must use `rays.ApplicationContext()`):

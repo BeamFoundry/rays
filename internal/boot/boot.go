@@ -11,7 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	autoconfig "github.com/BeamFoundry/rays/internal/autoconfig/config"
+	"github.com/BeamFoundry/rays/internal/autoconfig"
 	"github.com/BeamFoundry/rays/internal/boot/config"
 	"github.com/BeamFoundry/rays/internal/boot/logger"
 	"github.com/BeamFoundry/rays/internal/boot/scheduler"
