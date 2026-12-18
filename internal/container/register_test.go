@@ -438,6 +438,23 @@ func (this *orderedPostConstructController) Shutdown() Error {
 	return nil
 }
 
+type lateInitTaskBeam struct {
+	Service
+	IgnoreScanning
+}
+
+func (this *lateInitTaskBeam) Boot(_ struct{ InitializingTask }) {}
+
+type lateRegisteringPostConstructBeam struct {
+	Application
+	IgnoreScanning
+}
+
+func (this *lateRegisteringPostConstructBeam) PostConstruct() Error {
+	_, err := GetContainer().AddBeamFor(&lateInitTaskBeam{})
+	return err
+}
+
 type failingPostConstructApplication struct {
 	Application
 	IgnoreScanning
@@ -560,5 +577,13 @@ var _ = Describe("Beam With Runner", func() {
 		Expect(events).To(Equal([]string{"Controller", "FailingApplication"}))
 		Expect(ctrl.destroyed).To(BeFalse())
 		Expect(ctrl.shutDown).To(BeFalse())
+	})
+
+	It("returns InitializationError if a PostConstruct hook registers a new beam late instead of panicking during scheduler discovery", func() {
+		AddBeamFor(&lateRegisteringPostConstructBeam{})
+
+		err := GetContainer().Initialize()
+		Expect(err).To(HaveOccurred())
+		Expect(err.Name()).To(Equal("InitializationError"))
 	})
 })

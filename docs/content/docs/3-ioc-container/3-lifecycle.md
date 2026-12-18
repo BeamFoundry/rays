@@ -37,7 +37,11 @@ Depending on the Beam scope, hooks execute in a strict deterministic order:
   2. `InnerBeamPostConstruct.PostConstruct(parent any) Error` on any embedded structs (if defined).
   3. `BeamPostConstruct.PostConstruct() Error` on the Beam itself (if defined).
 
-If any hook returns an `Error`, initialization stops immediately and subsequent hooks are not called. During `ctx.Initialize()`, a `PostConstruct` failure aborts initialization and returns the hook error without running `BeamPreDestroy` or `BeamShutdown` teardown, so hooks should clean up any partial resources they acquired before returning an error.
+If any hook on a Beam instance returns an `Error`, initialization of that instance stops immediately and its remaining hooks are not called:
+
+* **Singleton Beam `PostConstruct` (and embedded `InnerBeamPostConstruct`) failures** during `ctx.Initialize()` abort initialization immediately and return the hook error without running `BeamPreDestroy` or `BeamShutdown` teardown, so hooks should clean up any partial resources they acquired before returning an error.
+* **Prototype Beam hook failures** abort direct single-field injection or `Foundry.Forge(ctx)` calls, whereas failures during `slice`, `map`, or `Optional[T]` injection are logged and the failed instance is omitted so `ctx.Initialize()` can still succeed.
+* **`InnerBeamPostConstruct` failures on `InitializingTask` or `ScheduledTask` argument structs** cause task registration to return an error and `ctx.Initialize()` to call `Shutdown()`, allowing `BeamPreDestroy` and `BeamShutdown` hooks on already-initialized singletons to run.
 
 ### Standard Hooks vs Hierarchical Hooks
 

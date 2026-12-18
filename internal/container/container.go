@@ -370,6 +370,13 @@ func (this *Container) Initialize() Error {
 		}
 	}
 
+	for _, beam := range this.GetAllBeams() {
+		instance := this.GetBeamDefaultInstance(beam)
+		if instance.Status().Compare(InstanceStatus{}.New().INITIALIZED) != 0 {
+			return NewError("InitializationError", fmt.Sprintf("Beam not initialized : %s, %v", beam.Attributes()[QualifierAttribute], beam.Type()))
+		}
+	}
+
 	services.Get().Logger.Info("All beam initialized")
 	// Look for InitializingTask and ScheduledTask tasks.
 	if err := this.registerSchedulerTasks(); err != nil {
