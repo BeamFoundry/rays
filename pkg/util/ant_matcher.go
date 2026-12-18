@@ -3,6 +3,7 @@ package util
 import (
 	"bytes"
 	"regexp"
+	"regexp/syntax"
 	"strings"
 	"unicode/utf8"
 
@@ -52,7 +53,7 @@ type AntMatcher struct {
 // In case the regexp compilation fails an [github.com/BeamFoundry/rays/pkg/lang.Error] will be returned.
 func (this AntMatcher) New(pattern string) (*AntMatcher, Error) {
 	m := AntMatcher{orig: pattern}
-	if kind, prefix, suffix, ok := classifyAntPattern(pattern); ok {
+	if kind, prefix, suffix := classifyAntPattern(pattern); kind != antRegexp {
 		m.kind = kind
 		m.prefix = prefix
 		m.suffix = suffix
@@ -68,9 +69,10 @@ func (this AntMatcher) New(pattern string) (*AntMatcher, Error) {
 	return &m, nil
 }
 
-func classifyAntPattern(pattern string) (kind antMatchKind, prefix, suffix string, ok bool) {
+func classifyAntPattern(pattern string) (kind antMatchKind, prefix, suffix string) {
 	firstStar := -1
 	hasNonASCII := false
+	//nolint:revive // not needed
 	for i := 0; i < len(pattern); i++ {
 		c := pattern[i]
 		if c >= utf8.RuneSelf {
@@ -79,65 +81,63 @@ func classifyAntPattern(pattern string) (kind antMatchKind, prefix, suffix strin
 		}
 		switch c {
 		case '\\', '?', '+', '(', ')', '|', '[', ']', '{', '}':
-			return antRegexp, "", "", false
+			return antRegexp, "", ""
 		case '*':
 			if firstStar == -1 {
 				firstStar = i
 			}
 		}
 	}
-	if hasNonASCII && !utf8.ValidString(pattern) {
-		return antRegexp, "", "", false
+	if hasNonASCII && strings.ContainsRune(pattern, utf8.RuneError) {
+		return antRegexp, "", ""
 	}
 	if firstStar == -1 {
-		return antExact, "", "", true
+		return antExact, "", ""
 	}
 
 	prefix = pattern[:firstStar]
 	rest := pattern[firstStar+1:]
 
 	// Double-star "**" (optionally consuming a single immediately following "/").
-	if len(rest) > 0 && rest[0] == '*' {
+	if rest != "" && rest[0] == '*' {
 		rest = rest[1:]
-		if len(rest) > 0 && rest[0] == '/' {
+		if rest != "" && rest[0] == '/' {
 			rest = rest[1:]
 		}
 		// Collapse an immediately following single "*" (e.g., "**/*.html", "/**/*"),
 		// since in the regex translation ".*[^/]*?" is equivalent to ".*".
-		if len(rest) > 0 && rest[0] == '*' {
+		if rest != "" && rest[0] == '*' {
 			rest = rest[1:]
 		}
 		if strings.IndexByte(rest, '*') != -1 {
-			return antRegexp, "", "", false
+			return antRegexp, "", ""
 		}
 		suffix = rest
 		switch {
 		case prefix == "" && suffix == "":
-			return antMatchAll, "", "", true
+			return antMatchAll, "", ""
 		case suffix == "":
-			return antPrefix, prefix, "", true
+			return antPrefix, prefix, ""
 		case prefix == "":
-			return antSuffix, "", suffix, true
+			return antSuffix, "", suffix
 		default:
-			return antPrefixSuffix, prefix, suffix, true
+			return antPrefixSuffix, prefix, suffix
 		}
 	}
 
 	// Single-star "*": fast-path when no additional "*" follows.
 	if strings.IndexByte(rest, '*') != -1 {
-		return antRegexp, "", "", false
+		return antRegexp, "", ""
 	}
 	if rest == "" {
-		return antSingleSegment, prefix, "", true
+		return antSingleSegment, prefix, ""
 	}
-	return antSingleSegmentSuffix, prefix, rest, true
+	return antSingleSegmentSuffix, prefix, rest
 }
 
 func compileAntRegexp(pattern string) (*regexp.Regexp, Error) {
 	b := []byte(pattern)
 	var buf bytes.Buffer
-	// Use (?s) so "." ("?" and "**") matches newlines consistently with "[^/]" ("*") and the fast paths.
-	buf.WriteString("(?s)^")
 	for len(b) > 0 {
 		r, size := utf8.DecodeRune(b)
 		switch r {
@@ -169,8 +169,15 @@ func compileAntRegexp(pattern string) (*regexp.Regexp, Error) {
 		}
 		b = b[size:]
 	}
-	buf.WriteRune('$')
-	p, err := regexp.Compile(buf.String())
+	body := buf.String()
+	// Use (?s) so "." ("?" and "**") matches newlines consistently with "[^/]" ("*") and the fast paths,
+	// and wrap the body in a non-capturing group so top-level "|" stays anchored at both ends.
+	p, err := regexp.Compile("(?s)^(?:" + body + ")$")
+	if err == nil {
+		// Validate the ungrouped body so unbalanced parentheses like "a)(b"
+		// cannot pair with the enclosing "(?:...)" group.
+		_, err = syntax.Parse(body, syntax.Perl)
+	}
 	if err != nil {
 		return nil, NewPatternSyntaxError(err.Error())
 	}

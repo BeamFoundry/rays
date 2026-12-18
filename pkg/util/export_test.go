@@ -10,19 +10,32 @@ import (
 type AntMatchKindForTest = antMatchKind
 
 const (
-	AntMatchKindRegexp               = antRegexp
-	AntMatchKindMatchAll             = antMatchAll
-	AntMatchKindExact                = antExact
-	AntMatchKindPrefix               = antPrefix
-	AntMatchKindSuffix               = antSuffix
-	AntMatchKindPrefixSuffix         = antPrefixSuffix
-	AntMatchKindSingleSegment        = antSingleSegment
-	AntMatchKindSingleSegmentSuffix  = antSingleSegmentSuffix
+	AntMatchKindRegexp              = antRegexp
+	AntMatchKindMatchAll            = antMatchAll
+	AntMatchKindExact               = antExact
+	AntMatchKindPrefix              = antPrefix
+	AntMatchKindSuffix              = antSuffix
+	AntMatchKindPrefixSuffix        = antPrefixSuffix
+	AntMatchKindSingleSegment       = antSingleSegment
+	AntMatchKindSingleSegmentSuffix = antSingleSegmentSuffix
 )
 
+// AntMatcherStateForTest holds internal fast-path state of an AntMatcher for white-box assertions.
+type AntMatcherStateForTest struct {
+	Prefix    string
+	Suffix    string
+	Kind      AntMatchKindForTest
+	HasRegexp bool
+}
+
 // InspectAntMatcherForTest exposes internal fast-path state of an AntMatcher for white-box assertions.
-func InspectAntMatcherForTest(m *AntMatcher) (kind AntMatchKindForTest, prefix, suffix string, hasRegexp bool) {
-	return m.kind, m.prefix, m.suffix, m.pattern != nil
+func InspectAntMatcherForTest(m *AntMatcher) AntMatcherStateForTest {
+	return AntMatcherStateForTest{
+		Prefix:    m.prefix,
+		Suffix:    m.suffix,
+		Kind:      m.kind,
+		HasRegexp: m.pattern != nil,
+	}
 }
 
 // CompileAntRegexpForTest exposes compileAntRegexp for equivalence tests and benchmarks.

@@ -1,17 +1,14 @@
 package util_test
 
 import (
-	"fmt"
 	"testing"
-	"time"
 
 	. "github.com/BeamFoundry/rays/pkg/util"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	"github.com/onsi/gomega/gmeasure"
 )
 
-var antMatcherBenchSink bool
+var antMatcherAllocsSink bool
 
 var _ = Describe("AntMatcher", func() {
 	It("can match a ? as any character", func() {
@@ -52,18 +49,37 @@ var _ = Describe("AntMatcher", func() {
 	})
 
 	It("will return an error on pattern matching error", func() {
-		for _, invalid := range []string{"pkg/\\?[a", "/api/[unclosed", "/api/(unclosed"} {
+		for _, invalid := range []string{"pkg/\\?[a", "/api/[unclosed", "/api/(unclosed", "a)(b", "/api/a)b"} {
 			_, err := AntMatcher{}.New(invalid)
 			Expect(err).To(HaveOccurred(), "pattern %q should fail compilation", invalid)
 		}
 	})
 
+	It("anchors top-level alternation in fallback regex patterns", func() {
+		p, err := AntMatcher{}.New("/api/a|b")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(p.MatchString("/api/a")).To(BeTrue())
+		Expect(p.Match([]byte("/api/a"))).To(BeTrue())
+		Expect(p.MatchString("b")).To(BeTrue())
+		Expect(p.Match([]byte("b"))).To(BeTrue())
+		Expect(p.MatchString("/api/a-extra")).To(BeFalse())
+		Expect(p.Match([]byte("/api/a-extra"))).To(BeFalse())
+		Expect(p.MatchString("xxb")).To(BeFalse())
+		Expect(p.Match([]byte("xxb"))).To(BeFalse())
+
+		grouped, err := AntMatcher{}.New("/api/(v1|v2)")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(grouped.MatchString("/api/v1")).To(BeTrue())
+		Expect(grouped.MatchString("/api/v2")).To(BeTrue())
+		Expect(grouped.MatchString("/api/v3")).To(BeFalse())
+	})
+
 	It("classifies common patterns into fast paths and complex patterns into regexp fallback", func() {
 		tests := []struct {
 			pattern    string
-			wantKind   AntMatchKindForTest
 			wantPrefix string
 			wantSuffix string
+			wantKind   AntMatchKindForTest
 			wantRegexp bool
 		}{
 			// Match-all
@@ -141,6 +157,11 @@ var _ = Describe("AntMatcher", func() {
 			{pattern: "*foo*", wantKind: AntMatchKindRegexp, wantRegexp: true},
 			{pattern: "\xff/**", wantKind: AntMatchKindRegexp, wantRegexp: true},
 			{pattern: "/api/\xff", wantKind: AntMatchKindRegexp, wantRegexp: true},
+			{pattern: "/\ufffd", wantKind: AntMatchKindRegexp, wantRegexp: true},
+			{pattern: "/\ufffd/**", wantKind: AntMatchKindRegexp, wantRegexp: true},
+			{pattern: "**/\ufffd", wantKind: AntMatchKindRegexp, wantRegexp: true},
+			{pattern: "/\ufffd/**/\ufffd", wantKind: AntMatchKindRegexp, wantRegexp: true},
+			{pattern: "/\ufffd/*", wantKind: AntMatchKindRegexp, wantRegexp: true},
 		}
 
 		for _, tc := range tests {
@@ -148,11 +169,11 @@ var _ = Describe("AntMatcher", func() {
 			Expect(err).NotTo(HaveOccurred(), "pattern %q", tc.pattern)
 			Expect(m.String()).To(Equal(tc.pattern))
 
-			kind, prefix, suffix, hasRegexp := InspectAntMatcherForTest(m)
-			Expect(kind).To(Equal(tc.wantKind), "pattern %q kind", tc.pattern)
-			Expect(prefix).To(Equal(tc.wantPrefix), "pattern %q prefix", tc.pattern)
-			Expect(suffix).To(Equal(tc.wantSuffix), "pattern %q suffix", tc.pattern)
-			Expect(hasRegexp).To(Equal(tc.wantRegexp), "pattern %q hasRegexp", tc.pattern)
+			state := InspectAntMatcherForTest(m)
+			Expect(state.Kind).To(Equal(tc.wantKind), "pattern %q kind", tc.pattern)
+			Expect(state.Prefix).To(Equal(tc.wantPrefix), "pattern %q prefix", tc.pattern)
+			Expect(state.Suffix).To(Equal(tc.wantSuffix), "pattern %q suffix", tc.pattern)
+			Expect(state.HasRegexp).To(Equal(tc.wantRegexp), "pattern %q hasRegexp", tc.pattern)
 		}
 	})
 
@@ -166,9 +187,10 @@ var _ = Describe("AntMatcher", func() {
 			"org/**/services/bla.html", "/a/**a", "/**/*/", "/a/***/a", "/a/**/*/a",
 			"/api/products/*", "/*", "*",
 			"pkg/*.go", "/api/*/users", "*.html", "pkg/^*$.go", "/*/", "a*a",
-			"pkg/t?st.go", "/api/v+", "/api/(v1|v2)", "/api/[0-9]+",
+			"pkg/t?st.go", "/api/v+", "/api/(v1|v2)", "/api/a|b", "/api/[0-9]+",
 			"/api/*/items/*", "/api/**/users/**", "/api/**/foo/*.go",
-			"**/*/*.html", "**//*.html", "/**/**", "*/**", "*foo*", "\xff/**",
+			"**/*/*.html", "**//*.html", "/**/**", "*/**", "*foo*",
+			"\xff/**", "/\ufffd", "/\ufffd/**", "**/\ufffd", "/\ufffd/*",
 		}
 
 		inputs := []string{
@@ -187,7 +209,9 @@ var _ = Describe("AntMatcher", func() {
 			"org/services/bla.html", "org/beamfoundry/services/bla.html", "org/beamfoundry/testing/services/bla.html",
 			"/a/", "/a/a", "/a//a", "/a/x/a", "/a/x/y/a",
 			"a", "aa", "aba", "a/a", "foo", "xfooy",
+			"/api/a", "b", "/api/a-extra", "xxb",
 			"\xff/test", "\ufffd/test",
+			"/\xff", "/\ufffd", "/\xff/test", "/\ufffd/test", "/a/\xff", "/a/\ufffd",
 			"\n", "\n/", "/api/a\nb", "/a/b\nc.html", "/a\nb/c.html", "pkg/t\nst.go",
 		}
 
@@ -209,23 +233,23 @@ var _ = Describe("AntMatcher", func() {
 		m1, err := AntMatcher{}.New("/api/**/*.html")
 		Expect(err).NotTo(HaveOccurred())
 
-		m2, err := (*m1).New("/login")
+		m2, err := m1.New("/login")
 		Expect(err).NotTo(HaveOccurred())
-		kind, prefix, suffix, hasRegexp := InspectAntMatcherForTest(m2)
-		Expect(kind).To(Equal(AntMatchKindExact))
-		Expect(prefix).To(BeEmpty())
-		Expect(suffix).To(BeEmpty())
-		Expect(hasRegexp).To(BeFalse())
+		state := InspectAntMatcherForTest(m2)
+		Expect(state.Kind).To(Equal(AntMatchKindExact))
+		Expect(state.Prefix).To(BeEmpty())
+		Expect(state.Suffix).To(BeEmpty())
+		Expect(state.HasRegexp).To(BeFalse())
 		Expect(m2.MatchString("/login")).To(BeTrue())
 		Expect(m2.MatchString("/api/a.html")).To(BeFalse())
 
-		m3, err := (*m1).New("pkg/t?st.go")
+		m3, err := m1.New("pkg/t?st.go")
 		Expect(err).NotTo(HaveOccurred())
-		kind, prefix, suffix, hasRegexp = InspectAntMatcherForTest(m3)
-		Expect(kind).To(Equal(AntMatchKindRegexp))
-		Expect(prefix).To(BeEmpty())
-		Expect(suffix).To(BeEmpty())
-		Expect(hasRegexp).To(BeTrue())
+		state = InspectAntMatcherForTest(m3)
+		Expect(state.Kind).To(Equal(AntMatchKindRegexp))
+		Expect(state.Prefix).To(BeEmpty())
+		Expect(state.Suffix).To(BeEmpty())
+		Expect(state.HasRegexp).To(BeTrue())
 		Expect(m3.MatchString("pkg/test.go")).To(BeTrue())
 		Expect(m3.MatchString("/api/a.html")).To(BeFalse())
 	})
@@ -251,99 +275,12 @@ var _ = Describe("AntMatcher", func() {
 			inBytes := []byte(tc.input)
 
 			Expect(testing.AllocsPerRun(100, func() {
-				antMatcherBenchSink = m.MatchString(tc.input)
+				antMatcherAllocsSink = m.MatchString(tc.input)
 			})).To(BeZero(), "MatchString(%q, %q)", tc.pattern, tc.input)
 
 			Expect(testing.AllocsPerRun(100, func() {
-				antMatcherBenchSink = m.Match(inBytes)
+				antMatcherAllocsSink = m.Match(inBytes)
 			})).To(BeZero(), "Match(%q, %q)", tc.pattern, tc.input)
 		}
-	})
-
-	Context("benchmarks", Label("benchmark"), func() {
-		It("measures fast-path matching against compiled regexp", func() {
-			const opsPerSample = 10_000
-			sampling := gmeasure.SamplingConfig{N: 15, Duration: 2 * time.Second}
-
-			cases := []struct {
-				name    string
-				pattern string
-				input   string
-			}{
-				{name: "MatchAll", pattern: "**", input: "/api/v1/products/42"},
-				{name: "RootWildcard", pattern: "/**", input: "/api/v1/products/42"},
-				{name: "ExactHit", pattern: "/login", input: "/login"},
-				{name: "ExactMiss", pattern: "/login", input: "/api/v1/products/42"},
-				{name: "PrefixHit", pattern: "/api/**", input: "/api/v1/products/42"},
-				{name: "PrefixMiss", pattern: "/assets/**", input: "/api/v1/products/42"},
-				{name: "SingleSegHit", pattern: "/api/products/*", input: "/api/products/42"},
-				{name: "SingleSegMissSlash", pattern: "/api/products/*", input: "/api/products/42/reviews"},
-				{name: "SuffixHit", pattern: "**/*.html", input: "/static/pages/index.html"},
-				{name: "PrefixSuffixHit", pattern: "/**/*.html", input: "/static/pages/index.html"},
-				{name: "SingleSegSuffixHit", pattern: "/api/*/users", input: "/api/42/users"},
-				{name: "RegexpFallback", pattern: "/api/v?/products/*", input: "/api/v1/products/42"},
-			}
-
-			experiment := gmeasure.NewExperiment("AntMatcher fast paths vs regexp")
-			defer func() {
-				AddReportEntry(experiment.Name, experiment)
-			}()
-
-			for _, tc := range cases {
-				m, err := AntMatcher{}.New(tc.pattern)
-				Expect(err).NotTo(HaveOccurred())
-				re, err := CompileAntRegexpForTest(tc.pattern)
-				Expect(err).NotTo(HaveOccurred())
-				inBytes := []byte(tc.input)
-
-				experiment.SampleValue(
-					fmt.Sprintf("%s/FastMatchString", tc.name),
-					func(idx int) float64 {
-						start := time.Now()
-						var res bool
-						for range opsPerSample {
-							res = m.MatchString(tc.input)
-						}
-						antMatcherBenchSink = res
-						return float64(time.Since(start).Nanoseconds()) / float64(opsPerSample)
-					},
-					sampling,
-					gmeasure.Units("ns/op"),
-					gmeasure.Precision(2),
-				)
-
-				experiment.SampleValue(
-					fmt.Sprintf("%s/FastMatchBytes", tc.name),
-					func(idx int) float64 {
-						start := time.Now()
-						var res bool
-						for range opsPerSample {
-							res = m.Match(inBytes)
-						}
-						antMatcherBenchSink = res
-						return float64(time.Since(start).Nanoseconds()) / float64(opsPerSample)
-					},
-					sampling,
-					gmeasure.Units("ns/op"),
-					gmeasure.Precision(2),
-				)
-
-				experiment.SampleValue(
-					fmt.Sprintf("%s/RegexpMatchString", tc.name),
-					func(idx int) float64 {
-						start := time.Now()
-						var res bool
-						for range opsPerSample {
-							res = re.MatchString(tc.input)
-						}
-						antMatcherBenchSink = res
-						return float64(time.Since(start).Nanoseconds()) / float64(opsPerSample)
-					},
-					sampling,
-					gmeasure.Units("ns/op"),
-					gmeasure.Precision(2),
-				)
-			}
-		})
 	})
 })

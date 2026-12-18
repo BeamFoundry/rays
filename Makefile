@@ -19,5 +19,9 @@ test: fmt
 	golangci-lint run ./...
 	ginkgo run -cover ./...
 
+.PHONY: benchmark
+benchmark:
+	ginkgo run -v --tags=benchmark --label-filter=benchmark ./...
+
 .PHONY: validate
 validate: fix test
