@@ -40,7 +40,7 @@ non-testing `Stereotype`. Testing `Stereotype` beams must be added manually. See
 * **`Controller`**: Indicates a web controller.
 * **`Service`**: Indicates a class holding business logic. Semantically identical to Component,
   but useful for architectural clarity.
-* **`Application`**: Indicates an application, holding a `Run` method.
+* **`Application`**: Indicates an application entrypoint, required for any `BeamRunner` holding a `Run` method.
 
 **NOTE**: *Rays will not provide its own web framework, but will provide existing web framework
 connectors to use the `Controller` `Stereotype`. Similarly, there will be connectors for the `Repository` `Stereotype`.*

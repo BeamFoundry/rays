@@ -130,7 +130,7 @@ func (this *launchService) ScheduledAfterBoot(
 }
 
 type launchOrderRunner struct {
-	Component
+	Application
 	IgnoreScanning
 	startedAt atomic.Int64
 	ran       atomic.Bool

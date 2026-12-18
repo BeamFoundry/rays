@@ -52,7 +52,9 @@ type Controller interface {
 	_Controller()
 }
 
-// Application [Stereotype] marker interface
+// Application [Stereotype] marker interface.
+//
+// Required for any Beam implementing [BeamRunner] to be executed by [ContainerConfiguration.Run].
 type Application interface {
 	Stereotype
 	_Application()

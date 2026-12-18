@@ -221,9 +221,9 @@ func (this *Container) Initialize() Error {
 				if err := this.InjectBeam(beam); err == nil {
 					if err := this.InitializeBeam(beam); err != nil {
 						err.LogError()
-					} else {
-						services.Get().Logger.Debug("Initializing parent beam", "type", beam.Type())
+						return err
 					}
+					services.Get().Logger.Debug("Initializing parent beam", "type", beam.Type())
 				}
 			}
 		}
@@ -291,70 +291,84 @@ func (this *Container) Initialize() Error {
 	*/
 	services.Get().Logger.Info("All beam injected")
 
-	this.initializeBeams(func(beam Beam) bool {
-		if beam.Type().Kind() != reflect.Interface && DefaultTypeCache.HasAnnotation[ConfigurationProperties](beam.Type()) {
-			services.Get().Logger.Debug("Initializing ConfigurationProperties beam", "type", beam.Type())
-			return true
-		}
-		return false
-	})
-	this.initializeBeams(func(beam Beam) bool {
-		init := false
-		if this.IsChildBeam(beam) && DefaultTypeCache.HasAnnotation[Configuration](this.GetBeamParent(beam).Type()) {
-			if beam.Type().Kind() == reflect.Interface {
-				init = true
-			} else if beam.Type().Kind() == reflect.Pointer && beam.Type().Elem().Kind() == reflect.Struct {
-				if !DefaultTypeCache.HasAnnotation[Stereotype](beam.Type().Elem()) {
+	initPasses := []func(Beam) bool{
+		func(beam Beam) bool {
+			if beam.Type().Kind() != reflect.Interface && DefaultTypeCache.HasAnnotation[ConfigurationProperties](beam.Type()) {
+				services.Get().Logger.Debug("Initializing ConfigurationProperties beam", "type", beam.Type())
+				return true
+			}
+			return false
+		},
+		func(beam Beam) bool {
+			init := false
+			if this.IsChildBeam(beam) && DefaultTypeCache.HasAnnotation[Configuration](this.GetBeamParent(beam).Type()) {
+				if beam.Type().Kind() == reflect.Interface {
 					init = true
+				} else if beam.Type().Kind() == reflect.Pointer && beam.Type().Elem().Kind() == reflect.Struct {
+					if !DefaultTypeCache.HasAnnotation[Stereotype](beam.Type().Elem()) {
+						init = true
+					}
 				}
 			}
-		}
-		if init {
-			services.Get().Logger.Debug("Initializing Configuration beam", "type", beam.AnnotatedType())
+			if init {
+				services.Get().Logger.Debug("Initializing Configuration beam", "type", beam.AnnotatedType())
+				return true
+			}
+			return false
+		},
+		func(beam Beam) bool {
+			if DefaultTypeCache.FindFieldForInterface[Component](beam.Type()) != nil {
+				services.Get().Logger.Debug("Initializing Component beam", "type", beam.Type())
+				return true
+			}
+			return false
+		},
+		func(beam Beam) bool {
+			if DefaultTypeCache.FindFieldForInterface[Repository](beam.Type()) != nil {
+				services.Get().Logger.Debug("Initializing Repository beam", "type", beam.Type())
+				return true
+			}
+			return false
+		},
+		func(beam Beam) bool {
+			if DefaultTypeCache.FindFieldForInterface[Service](beam.Type()) != nil {
+				services.Get().Logger.Debug("Initializing Service beam", "type", beam.Type())
+				return true
+			}
+			return false
+		},
+		func(beam Beam) bool {
+			if DefaultTypeCache.FindFieldForInterface[Controller](beam.Type()) != nil {
+				services.Get().Logger.Debug("Initializing Controller beam", "type", beam.Type())
+				return true
+			}
+			return false
+		},
+		func(beam Beam) bool {
+			if DefaultTypeCache.FindFieldForInterface[Application](beam.Type()) != nil {
+				services.Get().Logger.Debug("Initializing Application beam", "type", beam.Type())
+				return true
+			}
+			return false
+		},
+		func(beam Beam) bool {
+			if DefaultTypeCache.FindFieldForInterface[Stereotype](beam.Type()) != nil {
+				services.Get().Logger.Debug("Initializing Stereotype beam", "type", beam.Type())
+				return true
+			}
+			return false
+		},
+		func(beam Beam) bool {
+			services.Get().Logger.Trace("Initializing remaining beam", "type", beam.Type())
 			return true
-		}
-		return false
-	})
-	this.initializeBeams(func(beam Beam) bool {
-		if DefaultTypeCache.FindFieldForInterface[Component](beam.Type()) != nil {
-			services.Get().Logger.Debug("Initializing Component beam", "type", beam.Type())
-			return true
-		}
-		return false
-	})
-	this.initializeBeams(func(beam Beam) bool {
-		if DefaultTypeCache.FindFieldForInterface[Repository](beam.Type()) != nil {
-			services.Get().Logger.Debug("Initializing Repository beam", "type", beam.Type())
-			return true
-		}
-		return false
-	})
-	this.initializeBeams(func(beam Beam) bool {
-		if DefaultTypeCache.FindFieldForInterface[Service](beam.Type()) != nil {
-			services.Get().Logger.Debug("Initializing Service beam", "type", beam.Type())
-			return true
-		}
-		return false
-	})
-	this.initializeBeams(func(beam Beam) bool {
-		if DefaultTypeCache.FindFieldForInterface[Controller](beam.Type()) != nil {
-			services.Get().Logger.Debug("Initializing Controller beam", "type", beam.Type())
-			return true
-		}
-		return false
-	})
-	this.initializeBeams(func(beam Beam) bool {
-		if DefaultTypeCache.FindFieldForInterface[Stereotype](beam.Type()) != nil {
-			services.Get().Logger.Debug("Initializing Stereotype beam", "type", beam.Type())
-			return true
-		}
-		return false
-	})
+		},
+	}
 
-	this.initializeBeams(func(beam Beam) bool {
-		services.Get().Logger.Trace("Initializing remaining beam", "type", beam.Type())
-		return true
-	})
+	for _, filter := range initPasses {
+		if err := this.initializeBeams(filter); err != nil {
+			return err
+		}
+	}
 
 	for _, beam := range this.GetAllBeams() {
 		instance := this.GetBeamDefaultInstance(beam)
@@ -488,15 +502,17 @@ func (this *Container) filterConditionalBeams() Error {
 	return filterConditionalBeams(true)
 }
 
-func (this *Container) initializeBeams(filter func(Beam) bool) {
+func (this *Container) initializeBeams(filter func(Beam) bool) Error {
 	for _, beam := range this.GetAllInitializableBeams() {
 		if filter(beam) {
 			instance := this.GetBeamDefaultInstance(beam)
 			if err := instance.Initialize(); err != nil {
 				err.LogError()
+				return err
 			}
 		}
 	}
+	return nil
 }
 
 // WrapLoggingHandler registers a wrapper function to decorate the active slog.Handler
