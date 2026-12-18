@@ -50,6 +50,7 @@ Notice how `UserService` does not need a constructor taking `*Database` as an ar
 package main
 
 import (
+    "os"
     "sync"
     "time"
 
@@ -112,7 +113,7 @@ func main() {
 
     if err := ctx.Initialize(); err != nil {
         err.LogErrorWithStackTrace()
-        return
+        os.Exit(1)
     }
 
     ctx.Run() // Runs application lifecycle
