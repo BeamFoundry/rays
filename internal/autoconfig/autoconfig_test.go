@@ -1,4 +1,4 @@
-package autoconfig
+package autoconfig_test
 
 import (
 	"context"
@@ -7,7 +7,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	autoconfigcfg "github.com/BeamFoundry/rays/internal/autoconfig/config"
+	"github.com/BeamFoundry/rays/internal/autoconfig"
 	"github.com/BeamFoundry/rays/internal/boot"
 	"github.com/BeamFoundry/rays/internal/boot/config"
 	"github.com/BeamFoundry/rays/internal/boot/logger"
@@ -54,7 +54,7 @@ var _ = Describe("DefaultConfiguration", func() {
 	})
 
 	It("constructs TransactionManager directly via TransactionConfiguration.TransactionManager", func() {
-		cfg := &TransactionConfiguration{}
+		cfg := &autoconfig.TransactionConfiguration{}
 		mgr := cfg.TransactionManager(struct {
 			ConditionalOnMissingBeam
 		}{})
@@ -64,7 +64,7 @@ var _ = Describe("DefaultConfiguration", func() {
 	It("parses embedded internal/autoconfig/config YAML files into LoggingProperties and SchedulerProperties with default values", func() {
 		// Verify embedded YAML directly on an empty Config
 		cfg := config.NewConfig()
-		Expect(cfg.AddDefaultConfigFS(autoconfigcfg.FS)).To(Succeed())
+		Expect(cfg.AddDefaultConfigFS(autoconfig.FS)).To(Succeed())
 		Expect(cfg.InitConfig()).To(Succeed())
 
 		schedSub, err := cfg.GetSubConfig("rays.scheduler")
