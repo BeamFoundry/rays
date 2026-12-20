@@ -6,6 +6,7 @@ SHELL := /usr/bin/env bash
 GO            ?= go
 GOLANGCI_LINT ?= golangci-lint
 GINKGO        ?= ginkgo
+GINKGO_FLAGS  ?= --race --covermode=atomic
 COVERPROFILE  ?= coverprofile.out
 
 ##@ General
@@ -69,9 +70,9 @@ lint: ## Run golangci-lint linters configured in .golangci.yml
 	$(GOLANGCI_LINT) run ./...
 
 .PHONY: test
-test: ## Run Ginkgo test suites with coverage (requires exact 100% statement coverage)
+test: ## Run Ginkgo test suites with race detector and exact 100% statement coverage
 	@rm -f -- "$(COVERPROFILE)"
-	$(GINKGO) run --coverprofile="$(COVERPROFILE)" ./...
+	$(GINKGO) run $(GINKGO_FLAGS) --coverprofile="$(COVERPROFILE)" ./...
 	@test -f "$(COVERPROFILE)" || { echo "Error: $(COVERPROFILE) was not generated" >&2; exit 1; }
 	@awk '\
 		/^mode:/ || NF == 0 { next } \

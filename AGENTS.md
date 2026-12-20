@@ -661,13 +661,14 @@ This repository uses a self-documenting `Makefile` (`.DEFAULT_GOAL := help`, `.N
 
 ### Toolchain Prerequisites
 
-- **Go 1.27+** (required by `go.mod`, including `go fix -diff`)
+- **Go 1.27+** (required by `go.mod`, including `go fix -diff`; `CGO_ENABLED=1` and a C toolchain are required for the
+  default `--race` detector in `make test`)
 - **`golangci-lint` v2** (configured by `.golangci.yml` `version: "2"` with both linters and the `gofmt`, `gofumpt`,
   and `goimports` formatters)
 - **`ginkgo` v2** (matches `github.com/onsi/ginkgo/v2` in `go.mod`)
 
-Tool binaries and the coverage output filename can be overridden via Make variables (`GO`, `GOLANGCI_LINT`, `GINKGO`,
-`COVERPROFILE`).
+Tool binaries, Ginkgo test flags, and the coverage output filename can be overridden via Make variables (`GO`,
+`GOLANGCI_LINT`, `GINKGO`, `GINKGO_FLAGS`, `COVERPROFILE`).
 
 ### Target Categories
 
@@ -694,7 +695,7 @@ verification, and strict checks:
 | `make fmt-check` | `golangci-lint fmt --diff ./...` | Fail if any file diverges from `.golangci.yml` formatting |
 | `make fix-check` | `go fix -diff ./...` | Fail if any `go fix` modernization is pending |
 | `make lint` | `golangci-lint run ./...` | Run all linters configured in `.golangci.yml` |
-| `make test` | `ginkgo run --coverprofile=$(COVERPROFILE) ./...` + exact coverprofile statement check | Run Ginkgo test suites with coverage (writes gitignored `coverprofile.out`; fails if any statement in `coverprofile.out` is uncovered, avoiding `%.1f%%` rounding) |
+| `make test` | `ginkgo run $(GINKGO_FLAGS) --coverprofile=$(COVERPROFILE) ./...` + exact coverprofile statement check | Run Ginkgo test suites with race detection (`--race --covermode=atomic` by default) and coverage (writes gitignored `coverprofile.out`; fails if any statement in `coverprofile.out` is uncovered, avoiding `%.1f%%` rounding) |
 | `make check` | `vet` → `fmt-check` → `fix-check` → `lint` → `test` | Complete read-only CI / code-rejection gate |
 
 #### Informative (Non-Gating)
