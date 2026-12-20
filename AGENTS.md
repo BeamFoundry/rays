@@ -707,8 +707,9 @@ verification, and strict checks:
 
 Backed by `scripts/release-preflight.sh` (runs with `export GOWORK=off` so every gate evaluates the standalone `go.mod`
 module graph); never mutates tracked files, `go.mod`, or Git history. These are local maintainer preflights—they
-re-verify `HEAD`, clean tree, and remote tip at completion, but are not enforced automatically by `release-please` on
-GitHub:
+re-verify `HEAD`, clean tree, and live remote tips at completion (unless `RELEASE_NO_FETCH=1` is set, which skips both
+the initial fetch and live tip re-checks and labels the pass as cached-refs only), but are not enforced automatically by
+`release-please` on GitHub. `make prerelease` also requires a non-shallow clone (`git fetch --unshallow`):
 
 | Target | Command / Dependencies | Purpose |
 | :--- | :--- | :--- |

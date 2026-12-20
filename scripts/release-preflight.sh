@@ -112,8 +112,9 @@ find_unsynced_commits() {
 	done <<< "$cherry_out"
 }
 
-# Compare require versions in origin/main:go.mod vs HEAD:go.mod and fail if
-# origin/main has any dependency at a strictly higher semver than HEAD.
+# Compare require versions in origin/main:go.mod vs HEAD:go.mod.
+# Returns 0 if HEAD is at or ahead of main, 1 if regressions are found (printed
+# to stdout), or 2 if go.mod cannot be inspected/parsed.
 check_gomod_regressions() {
 	local main_ref="$1"
 	local main_mod="$TMP_DIR/main.go.mod"
@@ -121,12 +122,25 @@ check_gomod_regressions() {
 	local main_printed="$TMP_DIR/main.printed"
 	local head_printed="$TMP_DIR/head.printed"
 
-	git show "${main_ref}:go.mod" > "$main_mod"
-	cp -- go.mod "$head_mod"
+	git show "${main_ref}:go.mod" > "$main_mod" || {
+		echo "ERROR: Could not read '${main_ref}:go.mod'." >&2
+		return 2
+	}
+	cp -- go.mod "$head_mod" || {
+		echo "ERROR: Could not copy local go.mod." >&2
+		return 2
+	}
 
-	GOWORK=off "$GO_BIN" mod edit -print "$main_mod" > "$main_printed"
-	GOWORK=off "$GO_BIN" mod edit -print "$head_mod" > "$head_printed"
+	GOWORK=off "$GO_BIN" mod edit -print "$main_mod" > "$main_printed" || {
+		echo "ERROR: Could not parse '${main_ref}:go.mod' with '${GO_BIN} mod edit'." >&2
+		return 2
+	}
+	GOWORK=off "$GO_BIN" mod edit -print "$head_mod" > "$head_printed" || {
+		echo "ERROR: Could not parse local go.mod with '${GO_BIN} mod edit'." >&2
+		return 2
+	}
 
+	local awk_rc=0
 	awk '
 		function parse_reqs(file, arr,    line, in_req, mod, ver) {
 			in_req = 0
@@ -217,7 +231,8 @@ check_gomod_regressions() {
 			}
 			exit (regressions > 0 ? 1 : 0)
 		}
-	' "$main_printed" "$head_printed" "$main_ref"
+	' "$main_printed" "$head_printed" "$main_ref" || awk_rc=$?
+	return "$awk_rc"
 }
 
 print_commits_since_last_tag() {
@@ -238,16 +253,28 @@ print_commits_since_last_tag() {
 }
 
 # 1. Fetch remote refs unless explicitly skipped.
-if [[ "$RELEASE_NO_FETCH" != "1" ]]; then
-	step "Fetching ${REMOTE}/${MAIN_BRANCH}, ${REMOTE}/${NEXT_BRANCH}, and tags"
-	git fetch "$REMOTE" "$MAIN_BRANCH" "$NEXT_BRANCH" --tags
-fi
-
 MAIN_REF="${REMOTE}/${MAIN_BRANCH}"
 NEXT_REF="${REMOTE}/${NEXT_BRANCH}"
 
+if [[ "$RELEASE_NO_FETCH" != "1" ]]; then
+	if [[ "$MODE" == "prerelease" ]]; then
+		step "Fetching ${MAIN_REF}, ${NEXT_REF}, and tags"
+		git fetch "$REMOTE" "$MAIN_BRANCH" "$NEXT_BRANCH" --tags
+	else
+		step "Fetching ${MAIN_REF} and tags (plus best-effort ${NEXT_REF})"
+		git fetch "$REMOTE" "$MAIN_BRANCH" --tags
+		if ! git fetch "$REMOTE" "$NEXT_BRANCH" 2>/dev/null; then
+			warn "Could not fetch '${NEXT_REF}'; cross-branch audit may be skipped or stale."
+		fi
+	fi
+else
+	warn "RELEASE_NO_FETCH=1 — comparing against cached local remote-tracking refs only (live remote tips will not be verified)."
+fi
+
 git rev-parse --verify --quiet "$MAIN_REF" >/dev/null || fail "Remote ref '${MAIN_REF}' not found."
-git rev-parse --verify --quiet "$NEXT_REF" >/dev/null || fail "Remote ref '${NEXT_REF}' not found."
+if [[ "$MODE" == "prerelease" ]]; then
+	git rev-parse --verify --quiet "$NEXT_REF" >/dev/null || fail "Remote ref '${NEXT_REF}' not found."
+fi
 
 # 2. Verify branch, clean working tree, and sync with remote.
 EXPECTED_BRANCH="$NEXT_BRANCH"
@@ -274,8 +301,13 @@ if [[ "$LOCAL_SHA" != "$REMOTE_SHA" ]]; then
 fi
 echo "Branch '${EXPECTED_BRANCH}' is clean and matches '${EXPECTED_REF}' (${LOCAL_SHA:0:7})."
 
-# 3. For prerelease on next, require all main maintenance commits & go.mod updates to be synced.
+# 3. For prerelease on next, require full history and all main maintenance commits & go.mod updates synced.
 if [[ "$MODE" == "prerelease" ]]; then
+	is_shallow="$(git rev-parse --is-shallow-repository)" || fail "Could not determine whether repository is shallow."
+	if [[ "$is_shallow" == "true" ]]; then
+		fail "Repository is shallow; run 'git fetch --unshallow' before 'make prerelease'."
+	fi
+
 	step "Checking for unsynced commits on ${MAIN_REF} missing from ${NEXT_BRANCH}"
 	unsynced="$(find_unsynced_commits HEAD "$MAIN_REF" '^chore\(main\): release ')"
 	if [[ -n "$unsynced" ]]; then
@@ -290,10 +322,14 @@ if [[ "$MODE" == "prerelease" ]]; then
 	echo "All non-release commits from ${MAIN_REF} are present on ${NEXT_BRANCH}."
 
 	step "Checking go.mod versions against ${MAIN_REF}"
-	if ! regressions="$(check_gomod_regressions "$MAIN_REF")"; then
+	reg_status=0
+	regressions="$(check_gomod_regressions "$MAIN_REF")" || reg_status=$?
+	if [[ "$reg_status" -eq 1 ]]; then
 		echo "Dependencies on ${MAIN_REF} are newer than on ${NEXT_BRANCH}:" >&2
 		echo "$regressions" >&2
 		fail "Sync go.mod updates from ${MAIN_REF} before cutting a prerelease."
+	elif [[ "$reg_status" -ne 0 ]]; then
+		fail "Could not compare go.mod against ${MAIN_REF}."
 	fi
 	echo "go.mod is at or ahead of ${MAIN_REF}."
 fi
@@ -332,26 +368,35 @@ fi
 
 if [[ "$MODE" == "release" ]]; then
 	step "Dual-branch sync audit (${MAIN_REF} <-> ${NEXT_REF}, informative)"
-	if main_only="$(find_unsynced_commits "$NEXT_REF" "$MAIN_REF" '^chore\(main\): release ')"; then
-		if [[ -n "$main_only" ]]; then
-			warn "Commits on ${MAIN_REF} not yet cherry-picked onto ${NEXT_REF}:"
-			echo "$main_only" | sed 's/^/  /' >&2
-		else
-			echo "No unsynced ${MAIN_BRANCH} commits missing from ${NEXT_BRANCH}."
-		fi
+	if ! git rev-parse --verify --quiet "$NEXT_REF" >/dev/null; then
+		warn "Remote ref '${NEXT_REF}' not found locally; skipping cross-branch sync audit."
 	else
-		warn "Could not audit commits on ${MAIN_REF} missing from ${NEXT_REF} (e.g., shallow history)."
-	fi
+		is_shallow="$(git rev-parse --is-shallow-repository 2>/dev/null || true)"
+		if [[ "$is_shallow" == "true" ]]; then
+			warn "Repository is shallow; cross-branch sync audit may omit older commits."
+		fi
 
-	if next_only="$(find_unsynced_commits "$MAIN_REF" "$NEXT_REF" '^chore\(next\): release ')"; then
-		if [[ -n "$next_only" ]]; then
-			echo "Commits on ${NEXT_REF} ahead of ${MAIN_REF} (pending promotion):"
-			echo "$next_only" | sed 's/^/  /'
+		if main_only="$(find_unsynced_commits "$NEXT_REF" "$MAIN_REF" '^chore\(main\): release ')"; then
+			if [[ -n "$main_only" ]]; then
+				warn "Commits on ${MAIN_REF} not yet cherry-picked onto ${NEXT_REF}:"
+				echo "$main_only" | sed 's/^/  /' >&2
+			else
+				echo "No unsynced ${MAIN_BRANCH} commits missing from ${NEXT_BRANCH}."
+			fi
 		else
-			echo "No unpromoted commits on ${NEXT_REF}."
+			warn "Could not audit commits on ${MAIN_REF} missing from ${NEXT_REF} (e.g., shallow history)."
 		fi
-	else
-		warn "Could not audit commits on ${NEXT_REF} ahead of ${MAIN_REF} (e.g., shallow history)."
+
+		if next_only="$(find_unsynced_commits "$MAIN_REF" "$NEXT_REF" '^chore\(next\): release ')"; then
+			if [[ -n "$next_only" ]]; then
+				echo "Commits on ${NEXT_REF} ahead of ${MAIN_REF} (pending promotion):"
+				echo "$next_only" | sed 's/^/  /'
+			else
+				echo "No unpromoted commits on ${NEXT_REF}."
+			fi
+		else
+			warn "Could not audit commits on ${NEXT_REF} ahead of ${MAIN_REF} (e.g., shallow history)."
+		fi
 	fi
 fi
 
@@ -378,4 +423,10 @@ fi
 
 step "Release summary"
 print_commits_since_last_tag
-printf '\nPreflight (%s) PASSED for %s @ %s (%s).\n' "$MODE" "$EXPECTED_BRANCH" "${LOCAL_SHA:0:7}" "$LOCAL_SHA"
+if [[ "$RELEASE_NO_FETCH" == "1" ]]; then
+	printf '\nPreflight (%s) PASSED (CACHED REFS ONLY - RELEASE_NO_FETCH=1; remote tips not verified) for %s @ %s (%s).\n' \
+		"$MODE" "$EXPECTED_BRANCH" "${LOCAL_SHA:0:7}" "$LOCAL_SHA"
+else
+	printf '\nPreflight (%s) PASSED (live remote verified) for %s @ %s (%s).\n' \
+		"$MODE" "$EXPECTED_BRANCH" "${LOCAL_SHA:0:7}" "$LOCAL_SHA"
+fi
