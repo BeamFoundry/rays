@@ -665,7 +665,8 @@ This repository uses a self-documenting `Makefile` (`.DEFAULT_GOAL := help`, `.N
   default `--race` detector in `make test`)
 - **`golangci-lint` v2** (configured by `.golangci.yml` `version: "2"` with both linters and the `gofmt`, `gofumpt`,
   and `goimports` formatters)
-- **`ginkgo` v2** (matches `github.com/onsi/ginkgo/v2` in `go.mod`)
+- **`ginkgo` v2** (resolved automatically from `go.mod` via `go run github.com/onsi/ginkgo/v2/ginkgo`; no global
+  install required, or override with `GINKGO=ginkgo`)
 
 Tool binaries, Ginkgo test flags, and the coverage output filename can be overridden via Make variables (`GO`,
 `GOLANGCI_LINT`, `GINKGO`, `GINKGO_FLAGS`, `COVERPROFILE`).
@@ -695,7 +696,7 @@ verification, and strict checks:
 | `make fmt-check` | `golangci-lint fmt --diff ./...` | Fail if any file diverges from `.golangci.yml` formatting |
 | `make fix-check` | `go fix -diff ./...` | Fail if any `go fix` modernization is pending |
 | `make lint` | `golangci-lint run ./...` | Run all linters configured in `.golangci.yml` |
-| `make test` | `ginkgo run $(GINKGO_FLAGS) --coverprofile=$(COVERPROFILE) ./...` + exact coverprofile statement check | Run Ginkgo test suites with race detection (`--race --covermode=atomic` by default) and coverage (writes gitignored `coverprofile.out`; fails if any statement in `coverprofile.out` is uncovered, avoiding `%.1f%%` rounding) |
+| `make test` | `$(GINKGO) run $(GINKGO_FLAGS) --coverprofile=$(COVERPROFILE) ./...` + exact coverprofile statement check | Run Ginkgo test suites (using the `go.mod` version) with race detection (`--race --covermode=atomic` by default) and coverage (writes gitignored `coverprofile.out`; fails if any statement in `coverprofile.out` is uncovered, avoiding `%.1f%%` rounding) |
 | `make check` | `vet` → `fmt-check` → `fix-check` → `lint` → `test` | Complete read-only CI / code-rejection gate |
 
 #### Informative (Non-Gating)
@@ -704,7 +705,7 @@ Diagnostic and reporting targets excluded from `pre-commit`, `check`, and `valid
 
 | Target | Command / Dependencies | Purpose |
 | :--- | :--- | :--- |
-| `make benchmark` | `ginkgo run -v --tags=benchmark --label-filter=benchmark ./...` | Run opt-in Ginkgo/`gmeasure` benchmarks (`//go:build benchmark` + `Label("benchmark")`) |
+| `make benchmark` | `$(GINKGO) run -v --tags=benchmark --label-filter=benchmark ./...` | Run opt-in Ginkgo/`gmeasure` benchmarks (`//go:build benchmark` + `Label("benchmark")`) |
 | `make coverage` | `go tool cover -func=$(COVERPROFILE)` (auto-regenerates via Ginkgo if missing or older than `.go`/`go.mod`/`go.sum`) | Print per-function and total statement coverage (non-gating, works even below 100%; run `make clean && make coverage` to force a fresh audit after non-Go fixture changes) |
 
 #### General & Workflow
@@ -719,8 +720,8 @@ Diagnostic and reporting targets excluded from `pre-commit`, `check`, and `valid
 ### Recommended Agent Workflow
 
 1. **Iterate with focused, read-only checks**: During development, run targeted package tests (e.g.,
-   `ginkgo run ./pkg/util`) or individual gates (`make test`, `make lint`, `make vet`) so you do not mutate unrelated
-   files mid-edit.
+   `go run github.com/onsi/ginkgo/v2/ginkgo run ./pkg/util`) or individual gates (`make test`, `make lint`,
+   `make vet`) so you do not mutate unrelated files mid-edit.
 2. **Prepare and verify before finishing**: Run `make validate` (or `make pre-commit` followed by `make check`) before
    reporting completion or committing. Only run `make tidy` when dependencies were intentionally added or removed.
 3. **Verify read-only CI parity**: Use `make check` when auditing an existing tree or verifying that no formatting or
