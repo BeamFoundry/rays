@@ -1307,6 +1307,9 @@ var _ = Describe("Logger and Pattern Coverage Edge Cases", func() {
 		hStderr := logger.NewHandlerWithFormat(os.Stderr, nil, "%msg(%v)")
 		hStderr.EnableColor()
 		_ = hStderr.IsColor()
+
+		// Plain io.Writer (no IsTerminal, Fd, or TeeTo) falls through to false
+		Expect(logger.IsTerminal(buf)).To(BeFalse())
 	})
 
 	It("covers additional AST traversal and formatting branches", func() {
