@@ -20,7 +20,7 @@ help: ## Display this categorized help message
 all: check ## Run the full read-only verification suite (alias for check)
 
 .PHONY: validate
-validate: pre-commit vet lint ## Apply pre-commit fixes/formatting, then run all quality gates (silent tests on pass)
+validate: pre-commit vet lint ## Apply pre-commit fixes/formatting, then run vet, lint, and silent test (skips redundant fmt-check/fix-check)
 	@out=$$(mktemp); trap 'rm -f -- "$$out"' EXIT; \
 	status=0; \
 	$(MAKE) --no-print-directory test >"$$out" 2>&1 || status=$$?; \

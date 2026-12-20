@@ -712,7 +712,7 @@ Diagnostic and reporting targets excluded from `pre-commit`, `check`, and `valid
 | :--- | :--- | :--- |
 | `make` / `make help` | Built-in `awk` help printer | Display categorized targets and descriptions |
 | `make all` | `check` | Alias for the full read-only verification suite |
-| `make validate` | `pre-commit` → `vet` → `lint` → silent `test` | Combined local/agent workflow: apply fixes & formatting, then run all gates (prints Ginkgo output only if tests fail or any statement is uncovered) |
+| `make validate` | `pre-commit` → `vet` → `lint` → silent `test` | Combined local/agent workflow: apply fixes & formatting, then run `vet`, `lint`, and silent `test` (skipping redundant `fmt-check`/`fix-check` already applied by `pre-commit`; prints Ginkgo output only if tests fail or any statement is uncovered) |
 | `make clean` | `rm -f -- $(COVERPROFILE) coverage.txt` | Remove generated coverage artifacts |
 
 ### Recommended Agent Workflow
