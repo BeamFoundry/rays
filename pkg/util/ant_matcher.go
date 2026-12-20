@@ -72,7 +72,6 @@ func (this AntMatcher) New(pattern string) (*AntMatcher, Error) {
 func classifyAntPattern(pattern string) (kind antMatchKind, prefix, suffix string) {
 	firstStar := -1
 	hasNonASCII := false
-	//nolint:revive // not needed
 	for i := 0; i < len(pattern); i++ {
 		c := pattern[i]
 		if c >= utf8.RuneSelf {
