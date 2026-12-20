@@ -694,7 +694,7 @@ verification, and strict checks:
 | `make fmt-check` | `golangci-lint fmt --diff ./...` | Fail if any file diverges from `.golangci.yml` formatting |
 | `make fix-check` | `go fix -diff ./...` | Fail if any `go fix` modernization is pending |
 | `make lint` | `golangci-lint run ./...` | Run all linters configured in `.golangci.yml` |
-| `make test` | `ginkgo run --coverprofile=$(COVERPROFILE) ./...` + 100% composite coverage check | Run Ginkgo test suites with coverage (writes gitignored `coverprofile.out`; fails if `composite coverage:` is not `100.0%`) |
+| `make test` | `ginkgo run --coverprofile=$(COVERPROFILE) ./...` + exact coverprofile statement check | Run Ginkgo test suites with coverage (writes gitignored `coverprofile.out`; fails if any statement in `coverprofile.out` is uncovered, avoiding `%.1f%%` rounding) |
 | `make check` | `vet` → `fmt-check` → `fix-check` → `lint` → `test` | Complete read-only CI / code-rejection gate |
 
 #### Informative (Non-Gating)
@@ -704,7 +704,7 @@ Diagnostic and reporting targets excluded from `pre-commit`, `check`, and `valid
 | Target | Command / Dependencies | Purpose |
 | :--- | :--- | :--- |
 | `make benchmark` | `ginkgo run -v --tags=benchmark --label-filter=benchmark ./...` | Run opt-in Ginkgo/`gmeasure` benchmarks (`//go:build benchmark` + `Label("benchmark")`) |
-| `make coverage` | `go tool cover -func=$(COVERPROFILE)` (runs Ginkgo directly if missing) | Print per-function and total statement coverage (non-gating, works even below 100%) |
+| `make coverage` | `go tool cover -func=$(COVERPROFILE)` (auto-regenerates via Ginkgo if missing or older than `.go`/`go.mod`/`go.sum`) | Print per-function and total statement coverage (non-gating, works even below 100%; run `make clean && make coverage` to force a fresh audit after non-Go fixture changes) |
 
 #### General & Workflow
 
@@ -712,7 +712,7 @@ Diagnostic and reporting targets excluded from `pre-commit`, `check`, and `valid
 | :--- | :--- | :--- |
 | `make` / `make help` | Built-in `awk` help printer | Display categorized targets and descriptions |
 | `make all` | `check` | Alias for the full read-only verification suite |
-| `make validate` | `pre-commit` → `vet` → `lint` → silent `test` | Combined local/agent workflow: apply fixes & formatting, then run all gates (prints Ginkgo output only if tests fail or composite coverage is below 100%) |
+| `make validate` | `pre-commit` → `vet` → `lint` → silent `test` | Combined local/agent workflow: apply fixes & formatting, then run all gates (prints Ginkgo output only if tests fail or any statement is uncovered) |
 | `make clean` | `rm -f -- $(COVERPROFILE) coverage.txt` | Remove generated coverage artifacts |
 
 ### Recommended Agent Workflow
@@ -726,7 +726,9 @@ Diagnostic and reporting targets excluded from `pre-commit`, `check`, and `valid
    `go fix` drift remains without touching tracked files.
 4. **Keep benchmarks and coverage opt-in**: Place benchmarks behind `//go:build benchmark` with `Label("benchmark")` so
    `make test` stays fast and deterministic; run `make benchmark` before/after performance changes and `make coverage`
-   when auditing statement coverage.
+   when auditing statement coverage (`make coverage` auto-refreshes when `.go`, `go.mod`, or `go.sum` files are newer
+   than `coverprofile.out`; run `make clean && make coverage` to force a fresh audit after changing non-Go fixtures such
+   as embedded YAML or `testdata/`).
 5. **Respect linter rules**: Do not silence failures with blanket `//nolint` directives — `.golangci.yml` enforces
    `nolintlint` (`require-specific: true`, `require-explanation: true`), so any exception must name the exact linter and
    justify why.

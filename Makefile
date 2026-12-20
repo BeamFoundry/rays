@@ -69,19 +69,36 @@ lint: ## Run golangci-lint linters configured in .golangci.yml
 	$(GOLANGCI_LINT) run ./...
 
 .PHONY: test
-test: ## Run Ginkgo test suites with coverage (requires 100% composite coverage)
-	@out=$$(mktemp); trap 'rm -f -- "$$out"' EXIT; \
-	status=0; \
-	$(GINKGO) run --coverprofile="$(COVERPROFILE)" ./... 2>&1 | tee -- "$$out" || status=$$?; \
-	if [ "$$status" -ne 0 ]; then \
-		exit "$$status"; \
-	fi; \
-	cov=$$(awk '{ gsub(/\033\[[0-9;]*m/, "") } /^composite coverage: [0-9]+(\.[0-9]+)?% of statements$$/ { sub(/^composite coverage: /, ""); sub(/% of statements$$/, ""); cov = $$0 } END { print cov }' "$$out"); \
-	case "$$cov" in \
-		100|100.0) ;; \
-		"") echo "Error: composite coverage line not found (required: 100.0%)" >&2; exit 1 ;; \
-		*) echo "Error: composite coverage is $${cov}% (required: 100.0%)" >&2; exit 1 ;; \
-	esac
+test: ## Run Ginkgo test suites with coverage (requires exact 100% statement coverage)
+	@rm -f -- "$(COVERPROFILE)"
+	$(GINKGO) run --coverprofile="$(COVERPROFILE)" ./...
+	@test -f "$(COVERPROFILE)" || { echo "Error: $(COVERPROFILE) was not generated" >&2; exit 1; }
+	@awk '\
+		/^mode:/ || NF == 0 { next } \
+		NF != 3 || $$2 !~ /^[0-9]+$$/ || $$3 !~ /^[0-9]+$$/ { \
+			print "Error: malformed coverprofile line: " $$0; \
+			bad = 1; exit 1 \
+		} \
+		{ stmts[$$1] = $$2 + 0; hits[$$1] += $$3 + 0 } \
+		END { \
+			if (bad) { exit 1 } \
+			total = 0; covered = 0; uncovered = 0; \
+			for (b in stmts) { \
+				total += stmts[b]; \
+				if (hits[b] > 0) { covered += stmts[b] } \
+				else { uncovered += stmts[b]; miss[b] = stmts[b] } \
+			} \
+			if (total == 0) { \
+				print "Error: coverprofile contains no statements (required: 100%)"; \
+				exit 1 \
+			} \
+			if (uncovered > 0) { \
+				printf "Error: statement coverage is %d/%d (%.4f%%) - %d uncovered statement(s) (required: 100%%):\n", \
+					covered, total, (100.0 * covered / total), uncovered; \
+				for (b in miss) { printf "  %s (%d stmts)\n", b, miss[b] } \
+				exit 1 \
+			} \
+		}' "$(COVERPROFILE)" >&2
 
 .PHONY: check
 check: vet fmt-check fix-check lint test ## Run all read-only quality gates (CI / code-rejection suite)
@@ -93,6 +110,10 @@ benchmark: ## Run opt-in Ginkgo/gmeasure benchmarks
 	$(GINKGO) run -v --tags=benchmark --label-filter=benchmark ./...
 
 .PHONY: coverage
-coverage: ## Display per-function and total test coverage report
-	@if [ ! -f "$(COVERPROFILE)" ]; then $(GINKGO) run --coverprofile="$(COVERPROFILE)" ./...; fi
+coverage: ## Display per-function and total coverage report (regenerates if stale)
+	@if [ ! -f "$(COVERPROFILE)" ] || [ -n "$$(find . -path './.git' -prune -o -path './docs' -prune -o -type f \( -name '*.go' -o -name 'go.mod' -o -name 'go.sum' \) -newer "$(COVERPROFILE)" -print -quit)" ]; then \
+		echo "Generating fresh $(COVERPROFILE)..." >&2; \
+		rm -f -- "$(COVERPROFILE)"; \
+		$(GINKGO) run --coverprofile="$(COVERPROFILE)" ./...; \
+	fi
 	$(GO) tool cover -func="$(COVERPROFILE)"
