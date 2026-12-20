@@ -255,15 +255,17 @@ print_commits_since_last_tag() {
 # 1. Fetch remote refs unless explicitly skipped.
 MAIN_REF="${REMOTE}/${MAIN_BRANCH}"
 NEXT_REF="${REMOTE}/${NEXT_BRANCH}"
+MAIN_REFSPEC="+refs/heads/${MAIN_BRANCH}:refs/remotes/${REMOTE}/${MAIN_BRANCH}"
+NEXT_REFSPEC="+refs/heads/${NEXT_BRANCH}:refs/remotes/${REMOTE}/${NEXT_BRANCH}"
 
 if [[ "$RELEASE_NO_FETCH" != "1" ]]; then
 	if [[ "$MODE" == "prerelease" ]]; then
 		step "Fetching ${MAIN_REF}, ${NEXT_REF}, and tags"
-		git fetch "$REMOTE" "$MAIN_BRANCH" "$NEXT_BRANCH" --tags
+		git fetch "$REMOTE" "$MAIN_REFSPEC" "$NEXT_REFSPEC" --tags
 	else
 		step "Fetching ${MAIN_REF} and tags (plus best-effort ${NEXT_REF})"
-		git fetch "$REMOTE" "$MAIN_BRANCH" --tags
-		if ! git fetch "$REMOTE" "$NEXT_BRANCH" 2>/dev/null; then
+		git fetch "$REMOTE" "$MAIN_REFSPEC" --tags
+		if ! git fetch "$REMOTE" "$NEXT_REFSPEC" 2>/dev/null; then
 			warn "Could not fetch '${NEXT_REF}'; cross-branch audit may be skipped or stale."
 		fi
 	fi
