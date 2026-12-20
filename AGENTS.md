@@ -668,9 +668,9 @@ This repository uses a self-documenting `Makefile` (`.DEFAULT_GOAL := help`, `.N
 - **`ginkgo` v2** (resolved automatically from `go.mod` via `go run github.com/onsi/ginkgo/v2/ginkgo`; no global
   install required, or override with `GINKGO=ginkgo`)
 
-Tool binaries, Ginkgo test flags, vulnerability scanner command, and the coverage output filename can be overridden via
-Make variables (`GO`, `GOLANGCI_LINT`, `GINKGO`, `GINKGO_FLAGS`, `GOVULNCHECK`, `COVERPROFILE`). Release preflight
-targets also accept `RELEASE_NO_FETCH=1` and `SKIP_VULNCHECK=1`.
+Tool binaries, Ginkgo test flags, vulnerability scanner version/command, and the coverage output filename can be
+overridden via Make variables (`GO`, `GOLANGCI_LINT`, `GINKGO`, `GINKGO_FLAGS`, `GOVULNCHECK_VERSION`, `GOVULNCHECK`,
+`COVERPROFILE`). Release preflight targets also accept `RELEASE_NO_FETCH=1` and `SKIP_VULNCHECK=1`.
 
 ### Target Categories
 
@@ -700,12 +700,15 @@ verification, and strict checks:
 | `make lint` | `golangci-lint run ./...` | Run all linters configured in `.golangci.yml` |
 | `make test` | `$(GINKGO) run $(GINKGO_FLAGS) --coverprofile=$(COVERPROFILE) ./...` + exact coverprofile statement check | Run Ginkgo test suites (using the `go.mod` version) with race detection (`--race --covermode=atomic` by default) and coverage (writes gitignored `coverprofile.out`; fails if any statement in `coverprofile.out` is uncovered, avoiding `%.1f%%` rounding) |
 | `make build-check` | `CGO_ENABLED=0` builds (`linux`/`darwin`/`windows`), no-CGO container tests, and `-tags=benchmark` compile check | Catch Windows/macOS/no-CGO build breakage, verify `ConditionalOnNoCGO` tests, and prevent benchmark bit-rot |
-| `make vulncheck` | `GOWORK=off $(GOVULNCHECK) ./...` | Scan for reachable CVEs via `govulncheck` (requires network; uses `go run golang.org/x/vuln/cmd/govulncheck@latest` by default) |
+| `make vulncheck` | `GOWORK=off $(GOVULNCHECK) ./...` | Scan for reachable CVEs via `govulncheck` (requires network; pinned to `GOVULNCHECK_VERSION`, default `v1.11.0`, via `go run`) |
 | `make check` | `vet` → `fmt-check` → `fix-check` → `mod-check` → `lint` → `test` | Complete offline read-only CI / code-rejection gate |
 
 #### Release Preflight (Read-Only)
 
-Backed by `scripts/release-preflight.sh`; never mutates tracked files, `go.mod`, or Git history:
+Backed by `scripts/release-preflight.sh` (runs with `export GOWORK=off` so every gate evaluates the standalone `go.mod`
+module graph); never mutates tracked files, `go.mod`, or Git history. These are local maintainer preflights—they
+re-verify `HEAD`, clean tree, and remote tip at completion, but are not enforced automatically by `release-please` on
+GitHub:
 
 | Target | Command / Dependencies | Purpose |
 | :--- | :--- | :--- |

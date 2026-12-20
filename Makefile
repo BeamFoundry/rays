@@ -3,12 +3,13 @@ SHELL := /usr/bin/env bash
 .DEFAULT_GOAL := help
 .NOTPARALLEL:
 
-GO            ?= go
-GOLANGCI_LINT ?= golangci-lint
-GINKGO        ?= $(GO) run github.com/onsi/ginkgo/v2/ginkgo
-GINKGO_FLAGS  ?= --race --covermode=atomic
-GOVULNCHECK   ?= $(GO) run golang.org/x/vuln/cmd/govulncheck@latest
-COVERPROFILE  ?= coverprofile.out
+GO                  ?= go
+GOLANGCI_LINT       ?= golangci-lint
+GINKGO              ?= $(GO) run github.com/onsi/ginkgo/v2/ginkgo
+GINKGO_FLAGS        ?= --race --covermode=atomic
+GOVULNCHECK_VERSION ?= v1.11.0
+GOVULNCHECK         ?= $(GO) run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION)
+COVERPROFILE        ?= coverprofile.out
 
 ##@ General
 

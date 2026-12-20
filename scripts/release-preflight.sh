@@ -15,6 +15,10 @@ SKIP_VULNCHECK="${SKIP_VULNCHECK:-0}"
 MAKE_BIN="${MAKE_BIN:-make}"
 GO_BIN="${GO:-go}"
 
+# Enforce a single standalone module graph across every preflight gate
+# (ignoring any ambient go.work workspace file).
+export GOWORK=off
+
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf -- "$TMP_DIR"' EXIT
 
@@ -40,13 +44,26 @@ find_unsynced_commits() {
 	local ignore_regex="$3"
 
 	local merge_base
-	merge_base="$(git merge-base "$target_ref" "$source_ref" 2>/dev/null || true)"
+	merge_base="$(git merge-base "$target_ref" "$source_ref")" || {
+		echo "ERROR: Could not determine merge-base between '${target_ref}' and '${source_ref}'." >&2
+		return 1
+	}
 
-	local picked_shas=""
-	if [[ -n "$merge_base" ]]; then
-		picked_shas="$(git log --format='%B' "${merge_base}..${target_ref}" \
-			| sed -n 's/.*(cherry picked from commit \([0-9a-f]\{7,40\}\)).*/\1/p' || true)"
-	fi
+	local log_out
+	log_out="$(git log --format='%B' "${merge_base}..${target_ref}")" || {
+		echo "ERROR: Could not inspect commit log '${merge_base}..${target_ref}'." >&2
+		return 1
+	}
+
+	local picked_shas
+	picked_shas="$(printf '%s\n' "$log_out" \
+		| sed -n 's/.*(cherry picked from commit \([0-9a-f]\{7,40\}\)).*/\1/p')"
+
+	local cherry_out
+	cherry_out="$(git cherry -v "$target_ref" "$source_ref")" || {
+		echo "ERROR: 'git cherry -v ${target_ref} ${source_ref}' failed." >&2
+		return 1
+	}
 
 	local line sign sha subject is_picked psha
 	while IFS= read -r line; do
@@ -82,7 +99,7 @@ find_unsynced_commits() {
 		fi
 
 		printf '%s %s\n' "$sha" "$subject"
-	done < <(git cherry -v "$target_ref" "$source_ref")
+	done <<< "$cherry_out"
 }
 
 # Compare require versions in origin/main:go.mod vs HEAD:go.mod and fail if
@@ -128,7 +145,7 @@ check_gomod_regressions() {
 			}
 			close(file)
 		}
-		function cmp_semver(a, b,    ac, bc, ap, bp, am, bm, i) {
+		function cmp_semver(a, b,    ac, bc, ap, bp, am, bm, ap_parts, bp_parts, an, bn, limit, ai, bi, anum, bnum, i) {
 			sub(/\+.*$/, "", a); sub(/\+.*$/, "", b)
 			sub(/^v/, "", a);    sub(/^v/, "", b)
 			ap = ""; bp = ""
@@ -149,7 +166,23 @@ check_gomod_regressions() {
 			if (ap == "") return 1
 			if (bp == "") return -1
 			if (ap == bp) return 0
-			return (ap > bp) ? 1 : -1
+
+			# SemVer 2.0.0 §11.4: compare dot-separated prerelease identifiers.
+			an = split(ap, ap_parts, ".")
+			bn = split(bp, bp_parts, ".")
+			limit = (an < bn) ? an : bn
+			for (i = 1; i <= limit; i++) {
+				ai = ap_parts[i]; bi = bp_parts[i]
+				if (ai == bi) continue
+				anum = (ai ~ /^[0-9]+$/)
+				bnum = (bi ~ /^[0-9]+$/)
+				if (anum && bnum) return ((ai + 0) > (bi + 0)) ? 1 : -1
+				if (anum && !bnum) return -1
+				if (!anum && bnum) return 1
+				return (ai > bi) ? 1 : -1
+			}
+			if (an != bn) return (an > bn) ? 1 : -1
+			return 0
 		}
 		BEGIN {
 			parse_reqs(ARGV[1], main_req)
@@ -297,6 +330,23 @@ if [[ "$MODE" == "release" ]]; then
 	fi
 fi
 
+step "Re-verifying Git state after gates"
+FINAL_SHA="$(git rev-parse HEAD)"
+if [[ "$FINAL_SHA" != "$LOCAL_SHA" ]]; then
+	fail "HEAD changed during preflight (started at ${LOCAL_SHA:0:7}, now ${FINAL_SHA:0:7})."
+fi
+if [[ -n "$(git status --porcelain)" ]]; then
+	git status --short >&2
+	fail "Working tree became dirty during preflight."
+fi
+if [[ "$RELEASE_NO_FETCH" != "1" ]]; then
+	REMOTE_LATEST_SHA="$(git ls-remote --exit-code "$REMOTE" "refs/heads/${EXPECTED_BRANCH}" | awk '{ print $1 }')" || \
+		fail "Could not re-verify remote ref '${EXPECTED_REF}'."
+	if [[ "$REMOTE_LATEST_SHA" != "$LOCAL_SHA" ]]; then
+		fail "Remote '${EXPECTED_REF}' advanced during preflight (tested ${LOCAL_SHA:0:7}, remote is now ${REMOTE_LATEST_SHA:0:7})."
+	fi
+fi
+
 step "Release summary"
 print_commits_since_last_tag
-printf '\nPreflight (%s) PASSED.\n' "$MODE"
+printf '\nPreflight (%s) PASSED for %s @ %s (%s).\n' "$MODE" "$EXPECTED_BRANCH" "${LOCAL_SHA:0:7}" "$LOCAL_SHA"
