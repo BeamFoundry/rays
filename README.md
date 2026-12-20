@@ -17,7 +17,7 @@ your Go applications highly testable.
 
 BeamFoundry Rays is structured as a modular, **multi-repository project**. This repository (`github.com/BeamFoundry/rays`) is the **foundational core module**—providing the IoC container, dependency injection, configuration & profiles, structured logging, goroutine-local transaction coordination, internationalization (`i18n`), language helpers, and testing utilities.
 
-Additional domain capabilities (data access, web framework integration, security, and observability) live in dedicated companion repositories so applications only import the modules they need. Each companion module integrates automatically with the Rays container when imported.
+Additional domain capabilities (data access, web framework integration, security, and observability) live in dedicated companion repositories so applications only import the modules they need. Importing a companion module registers its auto-configuration, default configs, and framework Beams with the Rays container; see each module's documentation for the application-specific configuration and Beams it requires.
 
 | Category | Project | Description | Documentation |
 | --- | --- | --- | --- |
