@@ -650,3 +650,85 @@ Rays integrates with **Ginkgo** and **Gomega** via `pkg/testing`, resetting the 
 - Inject test config with `GetContainer().LoadConfig(...)` / `LoadConfigAt(map[string]any{...}, "path")`.
 - Boot with `Expect(GetContainer().Initialize()).NotTo(HaveOccurred())` and fetch wired instances via `GetBeamDefaultInstance[*MyService]()`.
 - Trigger teardown explicitly in tests with `GetContainer().Shutdown()` when verifying `PreDestroy`/`Shutdown` hooks.
+
+---
+
+## 7. Development Workflow & Makefile Targets
+
+This repository uses a self-documenting `Makefile` (`.DEFAULT_GOAL := help`, `.NOTPARALLEL:`) that separates
+**mutating pre-commit tasks**, **read-only quality gates**, and **non-gating informative tasks**. Run `make` or
+`make help` to view the live target list.
+
+### Toolchain Prerequisites
+
+- **Go 1.27+** (required by `go.mod`, including `go fix -diff`)
+- **`golangci-lint` v2** (configured by `.golangci.yml` `version: "2"` with both linters and the `gofmt`, `gofumpt`,
+  and `goimports` formatters)
+- **`ginkgo` v2** (matches `github.com/onsi/ginkgo/v2` in `go.mod`)
+
+Tool binaries and the coverage output filename can be overridden via Make variables (`GO`, `GOLANGCI_LINT`, `GINKGO`,
+`COVERPROFILE`).
+
+### Target Categories
+
+#### Pre-commit (Mutating)
+
+These targets **modify files** to prepare changes before committing and are never invoked implicitly by read-only
+checks:
+
+| Target | Command / Dependencies | Purpose |
+| :--- | :--- | :--- |
+| `make fix` | `go fix ./...` | Apply Go automated code fixes and modernizers (`cmd/fix`) |
+| `make fmt` | `golangci-lint fmt ./...` | Format Go files using `.golangci.yml` formatters (`gofmt`, `gofumpt`, `goimports`) |
+| `make tidy` | `go mod tidy` | Tidy `go.mod` and `go.sum` (opt-in; not run automatically by `pre-commit`) |
+| `make pre-commit` | `fix` → `fmt` | Run source-mutating pre-commit tasks in order (`fix` runs before `fmt` so rewrites are formatted) |
+
+#### Quality Gates (Read-Only — May Reject Code)
+
+These targets **never modify tracked source files** and exit non-zero on failure, making them safe for CI, pre-push
+verification, and strict checks:
+
+| Target | Command / Dependencies | Purpose |
+| :--- | :--- | :--- |
+| `make vet` | `go vet ./...` | Run Go static analysis |
+| `make fmt-check` | `golangci-lint fmt --diff ./...` | Fail if any file diverges from `.golangci.yml` formatting |
+| `make fix-check` | `go fix -diff ./...` | Fail if any `go fix` modernization is pending |
+| `make lint` | `golangci-lint run ./...` | Run all linters configured in `.golangci.yml` |
+| `make test` | `ginkgo run --coverprofile=$(COVERPROFILE) ./...` + 100% composite coverage check | Run Ginkgo test suites with coverage (writes gitignored `coverprofile.out`; fails if `composite coverage:` is not `100.0%`) |
+| `make check` | `vet` → `fmt-check` → `fix-check` → `lint` → `test` | Complete read-only CI / code-rejection gate |
+
+#### Informative (Non-Gating)
+
+Diagnostic and reporting targets excluded from `pre-commit`, `check`, and `validate`:
+
+| Target | Command / Dependencies | Purpose |
+| :--- | :--- | :--- |
+| `make benchmark` | `ginkgo run -v --tags=benchmark --label-filter=benchmark ./...` | Run opt-in Ginkgo/`gmeasure` benchmarks (`//go:build benchmark` + `Label("benchmark")`) |
+| `make coverage` | `go tool cover -func=$(COVERPROFILE)` (runs Ginkgo directly if missing) | Print per-function and total statement coverage (non-gating, works even below 100%) |
+
+#### General & Workflow
+
+| Target | Command / Dependencies | Purpose |
+| :--- | :--- | :--- |
+| `make` / `make help` | Built-in `awk` help printer | Display categorized targets and descriptions |
+| `make all` | `check` | Alias for the full read-only verification suite |
+| `make validate` | `pre-commit` → `vet` → `lint` → silent `test` | Combined local/agent workflow: apply fixes & formatting, then run all gates (prints Ginkgo output only if tests fail or composite coverage is below 100%) |
+| `make clean` | `rm -f -- $(COVERPROFILE) coverage.txt` | Remove generated coverage artifacts |
+
+### Recommended Agent Workflow
+
+1. **Iterate with focused, read-only checks**: During development, run targeted package tests (e.g.,
+   `ginkgo run ./pkg/util`) or individual gates (`make test`, `make lint`, `make vet`) so you do not mutate unrelated
+   files mid-edit.
+2. **Prepare and verify before finishing**: Run `make validate` (or `make pre-commit` followed by `make check`) before
+   reporting completion or committing. Only run `make tidy` when dependencies were intentionally added or removed.
+3. **Verify read-only CI parity**: Use `make check` when auditing an existing tree or verifying that no formatting or
+   `go fix` drift remains without touching tracked files.
+4. **Keep benchmarks and coverage opt-in**: Place benchmarks behind `//go:build benchmark` with `Label("benchmark")` so
+   `make test` stays fast and deterministic; run `make benchmark` before/after performance changes and `make coverage`
+   when auditing statement coverage.
+5. **Respect linter rules**: Do not silence failures with blanket `//nolint` directives — `.golangci.yml` enforces
+   `nolintlint` (`require-specific: true`, `require-explanation: true`), so any exception must name the exact linter and
+   justify why.
+6. **Clean up artifacts**: Run `make clean` if you want to remove generated coverage files (`coverprofile.out`,
+   `coverage.txt`) after testing.
