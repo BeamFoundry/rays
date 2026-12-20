@@ -162,6 +162,9 @@ linters:
           arguments:
             - make
           disabled: true
+        - name: enforce-switch-style
+          disabled: false
+          arguments: ["allowNoDefault"]
         - name: exported
           disabled: true
         - name: file-header
