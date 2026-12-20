@@ -2,6 +2,7 @@ package container_test
 
 import (
 	"reflect"
+	"runtime/debug"
 	"testing/fstest"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -608,9 +609,22 @@ var _ = Describe("CGO", func() {
 		AddBeamFor(&BeamOnNoCGO{})
 		Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
 		cgo := GetContainer().FindBeams(reflect.TypeFor[*BeamOnCGO]())
-		Expect(cgo).To(HaveLen(1))
 		nocgo := GetContainer().FindBeams(reflect.TypeFor[*BeamOnNoCGO]())
-		Expect(nocgo).To(BeEmpty())
+		cgoEnabled := false
+		if bi, ok := debug.ReadBuildInfo(); ok {
+			for _, bs := range bi.Settings {
+				if bs.Key == "CGO_ENABLED" && bs.Value == "1" {
+					cgoEnabled = true
+				}
+			}
+		}
+		if cgoEnabled {
+			Expect(cgo).To(HaveLen(1))
+			Expect(nocgo).To(BeEmpty())
+		} else {
+			Expect(cgo).To(BeEmpty())
+			Expect(nocgo).To(HaveLen(1))
+		}
 	})
 })
 
