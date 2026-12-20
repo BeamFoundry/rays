@@ -5,7 +5,7 @@ SHELL := /usr/bin/env bash
 
 GO            ?= go
 GOLANGCI_LINT ?= golangci-lint
-GINKGO        ?= ginkgo
+GINKGO        ?= $(GO) run github.com/onsi/ginkgo/v2/ginkgo
 GINKGO_FLAGS  ?= --race --covermode=atomic
 COVERPROFILE  ?= coverprofile.out
 
