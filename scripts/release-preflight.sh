@@ -35,6 +35,16 @@ fail() {
 	exit 1
 }
 
+require_clean_worktree() {
+	local message="$1"
+	local status_out
+	status_out="$(git status --porcelain)" || fail "Failed to inspect working tree via 'git status --porcelain'."
+	if [[ -n "$status_out" ]]; then
+		git status --short >&2 || true
+		fail "$message"
+	fi
+}
+
 # Print "<sha> <subject>" lines for commits in target..source that are not yet
 # present in target (matching both git cherry patch-IDs and cherry-pick -x
 # trailers), excluding commits whose subject matches ignore_regex.
@@ -145,7 +155,14 @@ check_gomod_regressions() {
 			}
 			close(file)
 		}
-		function cmp_semver(a, b,    ac, bc, ap, bp, am, bm, ap_parts, bp_parts, an, bn, limit, ai, bi, anum, bnum, i) {
+		function cmp_uint(x, y) {
+			sub(/^0+/, "", x); if (x == "") x = "0"
+			sub(/^0+/, "", y); if (y == "") y = "0"
+			if (length(x) != length(y)) return (length(x) > length(y)) ? 1 : -1
+			if (("" x) == ("" y)) return 0
+			return (("" x) > ("" y)) ? 1 : -1
+		}
+		function cmp_semver(a, b,    c, ap, bp, am, bm, ap_parts, bp_parts, an, bn, limit, ai, bi, anum, bnum, i) {
 			sub(/\+.*$/, "", a); sub(/\+.*$/, "", b)
 			sub(/^v/, "", a);    sub(/^v/, "", b)
 			ap = ""; bp = ""
@@ -159,13 +176,13 @@ check_gomod_regressions() {
 			}
 			split(a, am, "."); split(b, bm, ".")
 			for (i = 1; i <= 3; i++) {
-				ac = am[i] + 0; bc = bm[i] + 0
-				if (ac != bc) return (ac > bc) ? 1 : -1
+				c = cmp_uint(am[i], bm[i])
+				if (c != 0) return c
 			}
 			if (ap == "" && bp == "") return 0
 			if (ap == "") return 1
 			if (bp == "") return -1
-			if (ap == bp) return 0
+			if (("" ap) == ("" bp)) return 0
 
 			# SemVer 2.0.0 §11.4: compare dot-separated prerelease identifiers.
 			an = split(ap, ap_parts, ".")
@@ -173,13 +190,17 @@ check_gomod_regressions() {
 			limit = (an < bn) ? an : bn
 			for (i = 1; i <= limit; i++) {
 				ai = ap_parts[i]; bi = bp_parts[i]
-				if (ai == bi) continue
+				if (("" ai) == ("" bi)) continue
 				anum = (ai ~ /^[0-9]+$/)
 				bnum = (bi ~ /^[0-9]+$/)
-				if (anum && bnum) return ((ai + 0) > (bi + 0)) ? 1 : -1
+				if (anum && bnum) {
+					c = cmp_uint(ai, bi)
+					if (c != 0) return c
+					continue
+				}
 				if (anum && !bnum) return -1
 				if (!anum && bnum) return 1
-				return (ai > bi) ? 1 : -1
+				return (("" ai) > ("" bi)) ? 1 : -1
 			}
 			if (an != bn) return (an > bn) ? 1 : -1
 			return 0
@@ -243,13 +264,11 @@ if [[ "$CURRENT_BRANCH" != "$EXPECTED_BRANCH" ]]; then
 	fail "Must be on branch '${EXPECTED_BRANCH}' for 'make ${MODE}' (current: '${CURRENT_BRANCH:-DETACHED}')."
 fi
 
-if [[ -n "$(git status --porcelain)" ]]; then
-	git status --short >&2
-	fail "Working tree is not clean. Commit or stash changes before running 'make ${MODE}'."
-fi
+require_clean_worktree "Working tree is not clean. Commit or stash changes before running 'make ${MODE}'."
 
 LOCAL_SHA="$(git rev-parse HEAD)"
 REMOTE_SHA="$(git rev-parse "$EXPECTED_REF")"
+MAIN_START_SHA="$(git rev-parse "$MAIN_REF")"
 if [[ "$LOCAL_SHA" != "$REMOTE_SHA" ]]; then
 	fail "Local '${EXPECTED_BRANCH}' (${LOCAL_SHA:0:7}) does not match '${EXPECTED_REF}' (${REMOTE_SHA:0:7}). Pull or push first."
 fi
@@ -313,20 +332,26 @@ fi
 
 if [[ "$MODE" == "release" ]]; then
 	step "Dual-branch sync audit (${MAIN_REF} <-> ${NEXT_REF}, informative)"
-	main_only="$(find_unsynced_commits "$NEXT_REF" "$MAIN_REF" '^chore\(main\): release ')"
-	if [[ -n "$main_only" ]]; then
-		warn "Commits on ${MAIN_REF} not yet cherry-picked onto ${NEXT_REF}:"
-		echo "$main_only" | sed 's/^/  /' >&2
+	if main_only="$(find_unsynced_commits "$NEXT_REF" "$MAIN_REF" '^chore\(main\): release ')"; then
+		if [[ -n "$main_only" ]]; then
+			warn "Commits on ${MAIN_REF} not yet cherry-picked onto ${NEXT_REF}:"
+			echo "$main_only" | sed 's/^/  /' >&2
+		else
+			echo "No unsynced ${MAIN_BRANCH} commits missing from ${NEXT_BRANCH}."
+		fi
 	else
-		echo "No unsynced ${MAIN_BRANCH} commits missing from ${NEXT_BRANCH}."
+		warn "Could not audit commits on ${MAIN_REF} missing from ${NEXT_REF} (e.g., shallow history)."
 	fi
 
-	next_only="$(find_unsynced_commits "$MAIN_REF" "$NEXT_REF" '^chore\(next\): release ')"
-	if [[ -n "$next_only" ]]; then
-		echo "Commits on ${NEXT_REF} ahead of ${MAIN_REF} (pending promotion):"
-		echo "$next_only" | sed 's/^/  /'
+	if next_only="$(find_unsynced_commits "$MAIN_REF" "$NEXT_REF" '^chore\(next\): release ')"; then
+		if [[ -n "$next_only" ]]; then
+			echo "Commits on ${NEXT_REF} ahead of ${MAIN_REF} (pending promotion):"
+			echo "$next_only" | sed 's/^/  /'
+		else
+			echo "No unpromoted commits on ${NEXT_REF}."
+		fi
 	else
-		echo "No unpromoted commits on ${NEXT_REF}."
+		warn "Could not audit commits on ${NEXT_REF} ahead of ${MAIN_REF} (e.g., shallow history)."
 	fi
 fi
 
@@ -335,15 +360,19 @@ FINAL_SHA="$(git rev-parse HEAD)"
 if [[ "$FINAL_SHA" != "$LOCAL_SHA" ]]; then
 	fail "HEAD changed during preflight (started at ${LOCAL_SHA:0:7}, now ${FINAL_SHA:0:7})."
 fi
-if [[ -n "$(git status --porcelain)" ]]; then
-	git status --short >&2
-	fail "Working tree became dirty during preflight."
-fi
+require_clean_worktree "Working tree became dirty during preflight."
 if [[ "$RELEASE_NO_FETCH" != "1" ]]; then
 	REMOTE_LATEST_SHA="$(git ls-remote --exit-code "$REMOTE" "refs/heads/${EXPECTED_BRANCH}" | awk '{ print $1 }')" || \
 		fail "Could not re-verify remote ref '${EXPECTED_REF}'."
 	if [[ "$REMOTE_LATEST_SHA" != "$LOCAL_SHA" ]]; then
 		fail "Remote '${EXPECTED_REF}' advanced during preflight (tested ${LOCAL_SHA:0:7}, remote is now ${REMOTE_LATEST_SHA:0:7})."
+	fi
+	if [[ "$MODE" == "prerelease" ]]; then
+		MAIN_LATEST_SHA="$(git ls-remote --exit-code "$REMOTE" "refs/heads/${MAIN_BRANCH}" | awk '{ print $1 }')" || \
+			fail "Could not re-verify remote ref '${MAIN_REF}'."
+		if [[ "$MAIN_LATEST_SHA" != "$MAIN_START_SHA" ]]; then
+			fail "Remote '${MAIN_REF}' advanced during preflight (checked against ${MAIN_START_SHA:0:7}, remote is now ${MAIN_LATEST_SHA:0:7})."
+		fi
 	fi
 fi
 
