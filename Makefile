@@ -3,11 +3,14 @@ SHELL := /usr/bin/env bash
 .DEFAULT_GOAL := help
 .NOTPARALLEL:
 
-GO            ?= go
-GOLANGCI_LINT ?= golangci-lint
-GINKGO        ?= $(GO) run github.com/onsi/ginkgo/v2/ginkgo
-GINKGO_FLAGS  ?= --race --covermode=atomic
-COVERPROFILE  ?= coverprofile.out
+GO                  ?= go
+GOLANGCI_LINT       ?= golangci-lint
+GINKGO              ?= $(GO) run github.com/onsi/ginkgo/v2/ginkgo
+GINKGO_FLAGS        ?= --race --covermode=atomic
+GOVULNCHECK_VERSION ?= v1.11.0
+GOVULNCHECK         ?= $(GO) run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION)
+COVERPROFILE        ?= coverprofile.out
+MAKE_CMD            := $(MAKE)
 
 ##@ General
 
@@ -21,10 +24,10 @@ help: ## Display this categorized help message
 all: check ## Run the full read-only verification suite (alias for check)
 
 .PHONY: validate
-validate: pre-commit vet lint ## Apply pre-commit fixes/formatting, then run vet, lint, and silent test (skips redundant fmt-check/fix-check)
+validate: pre-commit vet mod-check lint ## Apply pre-commit fixes/formatting, then run vet, mod-check, lint, and silent test (skips redundant fmt-check/fix-check)
 	@out=$$(mktemp); trap 'rm -f -- "$$out"' EXIT; \
 	status=0; \
-	$(MAKE) --no-print-directory test >"$$out" 2>&1 || status=$$?; \
+	$(MAKE_CMD) --no-print-directory test >"$$out" 2>&1 || status=$$?; \
 	if [ "$$status" -ne 0 ]; then \
 		cat -- "$$out"; \
 		exit "$$status"; \
@@ -65,6 +68,11 @@ fmt-check: ## Verify formatting matches .golangci.yml without modifying files
 fix-check: ## Verify no pending go fix rewrites exist without modifying files
 	$(GO) fix -diff ./...
 
+.PHONY: mod-check
+mod-check: ## Verify module checksums and go.mod/go.sum tidiness without modifying files
+	GOWORK=off $(GO) mod verify
+	GOWORK=off $(GO) mod tidy -diff
+
 .PHONY: lint
 lint: ## Run golangci-lint linters configured in .golangci.yml
 	$(GOLANGCI_LINT) run ./...
@@ -74,35 +82,32 @@ test: ## Run Ginkgo test suites with race detector and exact 100% statement cove
 	@rm -f -- "$(COVERPROFILE)"
 	$(GINKGO) run $(GINKGO_FLAGS) --coverprofile="$(COVERPROFILE)" ./...
 	@test -f "$(COVERPROFILE)" || { echo "Error: $(COVERPROFILE) was not generated" >&2; exit 1; }
-	@awk '\
-		/^mode:/ || NF == 0 { next } \
-		NF != 3 || $$2 !~ /^[0-9]+$$/ || $$3 !~ /^[0-9]+$$/ { \
-			print "Error: malformed coverprofile line: " $$0; \
-			bad = 1; exit 1 \
-		} \
-		{ stmts[$$1] = $$2 + 0; hits[$$1] += $$3 + 0 } \
-		END { \
-			if (bad) { exit 1 } \
-			total = 0; covered = 0; uncovered = 0; \
-			for (b in stmts) { \
-				total += stmts[b]; \
-				if (hits[b] > 0) { covered += stmts[b] } \
-				else { uncovered += stmts[b]; miss[b] = stmts[b] } \
-			} \
-			if (total == 0) { \
-				print "Error: coverprofile contains no statements (required: 100%)"; \
-				exit 1 \
-			} \
-			if (uncovered > 0) { \
-				printf "Error: statement coverage is %d/%d (%.4f%%) - %d uncovered statement(s) (required: 100%%):\n", \
-					covered, total, (100.0 * covered / total), uncovered; \
-				for (b in miss) { printf "  %s (%d stmts)\n", b, miss[b] } \
-				exit 1 \
-			} \
-		}' "$(COVERPROFILE)" >&2
+	@awk -f scripts/check-coverage.awk "$(COVERPROFILE)" >&2
+
+.PHONY: build-check
+build-check: ## Cross-compile (linux/darwin/windows, CGO_ENABLED=0), run no-CGO container tests, and compile benchmarks
+	GOOS=linux GOARCH=amd64 CGO_ENABLED=0 GOWORK=off $(GO) build ./...
+	GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 GOWORK=off $(GO) build ./...
+	GOOS=windows GOARCH=amd64 CGO_ENABLED=0 GOWORK=off $(GO) build ./...
+	CGO_ENABLED=0 GOWORK=off $(GO) test ./internal/container/...
+	GOWORK=off $(GO) test -tags=benchmark -run='^$$' ./...
+
+.PHONY: vulncheck
+vulncheck: ## Scan for reachable vulnerabilities with govulncheck (requires network)
+	GOWORK=off $(GOVULNCHECK) ./...
 
 .PHONY: check
-check: vet fmt-check fix-check lint test ## Run all read-only quality gates (CI / code-rejection suite)
+check: vet fmt-check fix-check mod-check lint test ## Run all offline read-only quality gates (CI / code-rejection suite)
+
+##@ Release Preflight (Read-Only)
+
+.PHONY: prerelease
+prerelease: ## Preflight checks before cutting an RC on next (branch sync, go.mod drift, gates, build, vulncheck)
+	@MAKE_BIN="$(MAKE_CMD)" GO="$(GO)" ./scripts/release-preflight.sh prerelease
+
+.PHONY: release
+release: ## Preflight checks before cutting a stable release on main (branch state, gates, build, vulncheck)
+	@MAKE_BIN="$(MAKE_CMD)" GO="$(GO)" ./scripts/release-preflight.sh release
 
 ##@ Informative (Non-Gating)
 
@@ -118,3 +123,7 @@ coverage: ## Display per-function and total coverage report (regenerates if stal
 		$(GINKGO) run --coverprofile="$(COVERPROFILE)" ./...; \
 	fi
 	$(GO) tool cover -func="$(COVERPROFILE)"
+
+.PHONY: deps-outdated
+deps-outdated: ## List direct go.mod dependencies with newer versions available
+	@GOWORK=off $(GO) list -m -u -f '{{if and (not .Main) (not .Indirect) .Update}}{{.Path}}: {{.Version}} -> {{.Update.Version}}{{end}}' all
