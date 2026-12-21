@@ -668,8 +668,9 @@ This repository uses a self-documenting `Makefile` (`.DEFAULT_GOAL := help`, `.N
 - **`ginkgo` v2** (resolved automatically from `go.mod` via `go run github.com/onsi/ginkgo/v2/ginkgo`; no global
   install required, or override with `GINKGO=ginkgo`)
 
-Tool binaries, Ginkgo test flags, and the coverage output filename can be overridden via Make variables (`GO`,
-`GOLANGCI_LINT`, `GINKGO`, `GINKGO_FLAGS`, `COVERPROFILE`).
+Tool binaries, Ginkgo test flags, vulnerability scanner version/command, and the coverage output filename can be
+overridden via Make variables (`GO`, `GOLANGCI_LINT`, `GINKGO`, `GINKGO_FLAGS`, `GOVULNCHECK_VERSION`, `GOVULNCHECK`,
+`COVERPROFILE`). Release preflight targets also accept `RELEASE_NO_FETCH=1` and `SKIP_VULNCHECK=1`.
 
 ### Target Categories
 
@@ -695,9 +696,25 @@ verification, and strict checks:
 | `make vet` | `go vet ./...` | Run Go static analysis |
 | `make fmt-check` | `golangci-lint fmt --diff ./...` | Fail if any file diverges from `.golangci.yml` formatting |
 | `make fix-check` | `go fix -diff ./...` | Fail if any `go fix` modernization is pending |
+| `make mod-check` | `GOWORK=off go mod verify` + `go mod tidy -diff` | Verify module checksums and `go.mod`/`go.sum` tidiness without modifying files |
 | `make lint` | `golangci-lint run ./...` | Run all linters configured in `.golangci.yml` |
 | `make test` | `$(GINKGO) run $(GINKGO_FLAGS) --coverprofile=$(COVERPROFILE) ./...` + exact coverprofile statement check | Run Ginkgo test suites (using the `go.mod` version) with race detection (`--race --covermode=atomic` by default) and coverage (writes gitignored `coverprofile.out`; fails if any statement in `coverprofile.out` is uncovered, avoiding `%.1f%%` rounding) |
-| `make check` | `vet` → `fmt-check` → `fix-check` → `lint` → `test` | Complete read-only CI / code-rejection gate |
+| `make build-check` | `CGO_ENABLED=0` builds (`linux`/`darwin`/`windows`), no-CGO container tests, and `-tags=benchmark` compile check | Catch Windows/macOS/no-CGO build breakage, verify `ConditionalOnNoCGO` tests, and prevent benchmark bit-rot |
+| `make vulncheck` | `GOWORK=off $(GOVULNCHECK) ./...` | Scan for reachable CVEs via `govulncheck` (requires network; pinned to `GOVULNCHECK_VERSION`, default `v1.11.0`, via `go run`) |
+| `make check` | `vet` → `fmt-check` → `fix-check` → `mod-check` → `lint` → `test` | Complete offline read-only CI / code-rejection gate |
+
+#### Release Preflight (Read-Only)
+
+Backed by `scripts/release-preflight.sh` (runs with `export GOWORK=off` so every gate evaluates the standalone `go.mod`
+module graph); never mutates tracked files, `go.mod`, or Git history. These are local maintainer preflights—they
+re-verify `HEAD`, clean tree, and live remote tips at completion (unless `RELEASE_NO_FETCH=1` is set, which skips both
+the initial fetch and live tip re-checks and labels the pass as cached-refs only), but are not enforced automatically by
+`release-please` on GitHub. `make prerelease` also requires a non-shallow clone (`git fetch --unshallow`):
+
+| Target | Command / Dependencies | Purpose |
+| :--- | :--- | :--- |
+| `make prerelease` | `scripts/release-preflight.sh prerelease` | Preflight before cutting an RC on `next`: enforces clean `next` == `origin/next`, verifies all non-release `origin/main` commits (`git cherry` + `-x` trailers) and `go.mod` updates are synced, runs `check`, `build-check`, and `vulncheck`, and reports `deps-outdated` + commits since the last tag |
+| `make release` | `scripts/release-preflight.sh release` | Preflight before cutting a stable release on `main`: enforces clean `main` == `origin/main`, runs `check`, `build-check`, and `vulncheck`, and prints `deps-outdated`, a `main` ↔ `next` sync summary, and commits since the last tag |
 
 #### Informative (Non-Gating)
 
@@ -707,6 +724,7 @@ Diagnostic and reporting targets excluded from `pre-commit`, `check`, and `valid
 | :--- | :--- | :--- |
 | `make benchmark` | `$(GINKGO) run -v --tags=benchmark --label-filter=benchmark ./...` | Run opt-in Ginkgo/`gmeasure` benchmarks (`//go:build benchmark` + `Label("benchmark")`) |
 | `make coverage` | `go tool cover -func=$(COVERPROFILE)` (auto-regenerates via Ginkgo if missing or older than `.go`/`go.mod`/`go.sum`) | Print per-function and total statement coverage (non-gating, works even below 100%; run `make clean && make coverage` to force a fresh audit after non-Go fixture changes) |
+| `make deps-outdated` | `GOWORK=off go list -m -u` (direct deps) | List direct `go.mod` dependencies with newer versions available |
 
 #### General & Workflow
 
@@ -714,8 +732,20 @@ Diagnostic and reporting targets excluded from `pre-commit`, `check`, and `valid
 | :--- | :--- | :--- |
 | `make` / `make help` | Built-in `awk` help printer | Display categorized targets and descriptions |
 | `make all` | `check` | Alias for the full read-only verification suite |
-| `make validate` | `pre-commit` → `vet` → `lint` → silent `test` | Combined local/agent workflow: apply fixes & formatting, then run `vet`, `lint`, and silent `test` (skipping redundant `fmt-check`/`fix-check` already applied by `pre-commit`; prints Ginkgo output only if tests fail or any statement is uncovered) |
+| `make validate` | `pre-commit` → `vet` → `mod-check` → `lint` → silent `test` | Combined local/agent workflow: apply fixes & formatting, then run `vet`, `mod-check`, `lint`, and silent `test` (skipping redundant `fmt-check`/`fix-check` already applied by `pre-commit`; prints Ginkgo output only if tests fail or any statement is uncovered) |
 | `make clean` | `rm -f -- $(COVERPROFILE) coverage.txt` | Remove generated coverage artifacts |
+
+### Dual-Branch & Release Workflow (`main` / `next`)
+
+- **`main`** holds stable releases (`vX.Y.Z`), Dependabot dependency updates, and hotfixes.
+- **`next`** holds pre-releases (`vX.Y.Z-rc.N`), feature development, and breaking changes.
+- **Syncing `main` → `next`**: Always cherry-pick hotfixes and Dependabot commits from `main` onto `next` with
+  `git cherry-pick -x <sha>` (never rebase `next` across published `vX.Y.Z-rc.N` tags). The `-x` trailer allows
+  `make prerelease` to recognize synced commits even after `go.mod`/`go.sum` conflict resolution.
+- **Promoting `next` → `main`**: Keep history linear and skip `chore(next): release ...` commits so `release-please` on
+  `main` computes a clean stable release from `.release-please-manifest.json`.
+- **Before releasing**: Run `make prerelease` on `next` before cutting an RC, and `make release` on `main` before
+  merging a stable `release-please` PR.
 
 ### Recommended Agent Workflow
 
