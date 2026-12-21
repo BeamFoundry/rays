@@ -10,6 +10,7 @@ GINKGO_FLAGS        ?= --race --covermode=atomic
 GOVULNCHECK_VERSION ?= v1.11.0
 GOVULNCHECK         ?= $(GO) run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION)
 COVERPROFILE        ?= coverprofile.out
+MAKE_CMD            := $(MAKE)
 
 ##@ General
 
@@ -26,7 +27,7 @@ all: check ## Run the full read-only verification suite (alias for check)
 validate: pre-commit vet mod-check lint ## Apply pre-commit fixes/formatting, then run vet, mod-check, lint, and silent test (skips redundant fmt-check/fix-check)
 	@out=$$(mktemp); trap 'rm -f -- "$$out"' EXIT; \
 	status=0; \
-	$(MAKE) --no-print-directory test >"$$out" 2>&1 || status=$$?; \
+	$(MAKE_CMD) --no-print-directory test >"$$out" 2>&1 || status=$$?; \
 	if [ "$$status" -ne 0 ]; then \
 		cat -- "$$out"; \
 		exit "$$status"; \
@@ -102,11 +103,11 @@ check: vet fmt-check fix-check mod-check lint test ## Run all offline read-only 
 
 .PHONY: prerelease
 prerelease: ## Preflight checks before cutting an RC on next (branch sync, go.mod drift, gates, build, vulncheck)
-	@MAKE_BIN="$(MAKE)" GO="$(GO)" ./scripts/release-preflight.sh prerelease
+	@MAKE_BIN="$(MAKE_CMD)" GO="$(GO)" ./scripts/release-preflight.sh prerelease
 
 .PHONY: release
 release: ## Preflight checks before cutting a stable release on main (branch state, gates, build, vulncheck)
-	@MAKE_BIN="$(MAKE)" GO="$(GO)" ./scripts/release-preflight.sh release
+	@MAKE_BIN="$(MAKE_CMD)" GO="$(GO)" ./scripts/release-preflight.sh release
 
 ##@ Informative (Non-Gating)
 
