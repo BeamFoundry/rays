@@ -113,7 +113,9 @@ type Logging interface {
 	FatalContext(ctx context.Context, msg string, args ...any)
 	// GetHandlerOptions() returns a copy of the [slog.HandlerOptions].
 	GetHandlerOptions() slog.HandlerOptions
-	// Handler() returns the slog.Handler.
+	// Handler() returns the live slog.Handler proxy for this Logging instance.
+	// To decorate the active handler, use [ContainerConfiguration.WrapLoggingHandler]
+	// rather than wrapping a captured Handler() inside SetLoggingHandler.
 	Handler() slog.Handler
 	// Info() logs at [LevelInfo].
 	Info(msg string, args ...any)

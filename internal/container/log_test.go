@@ -70,18 +70,14 @@ var _ = Describe("LoggingProperties", func() {
 		err := GetContainer().Initialize()
 		Expect(err).NotTo(HaveOccurred())
 
-		h, ok := GetLogger().Handler().(*logger.Handler)
-		Expect(ok).To(BeTrue())
-		Expect(h.GetFormat()).To(Equal(logger.JSONFormat))
+		Expect(GetLogger().GetFormat()).To(Equal(logger.JSONFormat))
 	})
 	It("can set a slog/TextHandler", func() {
 		Expect(GetContainer().LoadConfigAt(map[string]any{"handler": "TEXT", "level": "DEBUG"}, "rays.logging")).NotTo(HaveOccurred())
 		err := GetContainer().Initialize()
 		Expect(err).NotTo(HaveOccurred())
 
-		h, ok := GetLogger().Handler().(*logger.Handler)
-		Expect(ok).To(BeTrue())
-		Expect(h.GetFormat()).To(Equal(logger.TextFormat))
+		Expect(GetLogger().GetFormat()).To(Equal(logger.TextFormat))
 	})
 
 	It("can set a custom Handler", func() {
@@ -89,9 +85,7 @@ var _ = Describe("LoggingProperties", func() {
 		err := GetContainer().Initialize()
 		Expect(err).NotTo(HaveOccurred())
 
-		h, ok := GetLogger().Handler().(*logger.Handler)
-		Expect(ok).To(BeTrue())
-		Expect(h.GetFormat()).To(Equal(logger.DefaultFormat))
+		Expect(GetLogger().GetFormat()).To(Equal(logger.DefaultFormat))
 	})
 
 	It("can use With", func() {
