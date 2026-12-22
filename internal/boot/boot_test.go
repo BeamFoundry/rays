@@ -2,12 +2,14 @@ package boot_test
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"log/slog"
 	"reflect"
+	"sync"
 	"sync/atomic"
 	"testing/fstest"
 	"time"
@@ -297,7 +299,9 @@ var _ = Describe("BootLoader", func() {
 		bl.Reset()
 		Expect(bl.LoggingProperties()).To(BeNil())
 		Expect(bl.SchedulerProperties()).To(BeNil())
-		Expect(slog.Default()).NotTo(Equal(bootedDefault))
+		Expect(slog.Default()).To(Equal(bootedDefault))
+		Expect(slog.Default().Enabled(context.Background(), slog.LevelInfo)).To(BeFalse())
+		Expect(slog.Default().Enabled(context.Background(), slog.LevelError)).To(BeTrue())
 		Expect(services.Get().Scheduler).NotTo(Equal(bootedRegistryScheduler))
 		Expect(bl.Scheduler().PoolSize()).To(Equal(scheduler.DefaultPoolSize))
 		Expect(services.Get().Scheduler.PoolSize()).To(Equal(scheduler.DefaultPoolSize))
@@ -891,4 +895,503 @@ var _ = Describe("BootLoader", func() {
 			Expect(err).To(HaveOccurred())
 		})
 	})
+
+	Context("LoggerForPackage", func() {
+		It("synchronizes package loggers registered before Boot across SetOutput, Boot, WrapLoggingHandler, and Reset", func() {
+			// Empty/whitespace/slash-only package paths fall back to the root logger
+			Expect(bl.LoggerForPackage("").Handler()).To(Equal(bl.Logger().Handler()))
+			Expect(bl.LoggerForPackage("  /  ").Handler()).To(Equal(bl.Logger().Handler()))
+
+			// Register package loggers before Boot (simulating init())
+			gormLg := bl.LoggerForPackage("  gorm.io/gorm/  ")
+			Expect(bl.LoggerForPackage("gorm.io/gorm").Handler()).To(Equal(gormLg.Handler()))
+			gormHandler := gormLg.Handler()
+			derivedGorm := slog.New(gormHandler.WithAttrs([]slog.Attr{slog.String("source", "gorm")}))
+
+			prefixLg := bl.LoggerForPackage("gorm.io/driver/sqlite")
+			prefixHandler := prefixLg.Handler()
+
+			unmatchedLg := bl.LoggerForPackage("example.com/unmatched")
+			unmatchedHandler := unmatchedLg.Handler()
+
+			// SetOutput and SetLogLevel on root logger apply immediately before Boot()
+			var buf bytes.Buffer
+			services.Get().Logger.SetOutput(&buf)
+			services.Get().Logger.SetLogLevel(slog.LevelDebug)
+			derivedGorm.Debug("pre-boot-debug")
+			Expect(buf.String()).To(ContainSubstring("pre-boot-debug"))
+			Expect(buf.String()).To(ContainSubstring("source=gorm"))
+
+			// Boot with JSON handler, root INFO level, exact WARN for gorm.io/gorm, prefix DEBUG for gorm.io/
+			buf.Reset()
+			Expect(bl.LoadConfigAt(map[string]any{
+				"level":   "INFO",
+				"handler": "JSON",
+				"color":   "OFF",
+				"loggers": map[string]any{
+					"gorm.io/":     "DEBUG",
+					"gorm.io/gorm": "WARN",
+				},
+			}, "rays.logging")).NotTo(HaveOccurred())
+			Expect(bl.Boot()).NotTo(HaveOccurred())
+
+			Expect(gormHandler.Enabled(context.Background(), slog.LevelInfo)).To(BeFalse())
+			Expect(gormHandler.Enabled(context.Background(), slog.LevelWarn)).To(BeTrue())
+			Expect(prefixHandler.Enabled(context.Background(), slog.LevelDebug)).To(BeTrue())
+			Expect(unmatchedHandler.Enabled(context.Background(), slog.LevelDebug)).To(BeFalse())
+			Expect(unmatchedHandler.Enabled(context.Background(), slog.LevelInfo)).To(BeTrue())
+
+			derivedGorm.Info("dropped-info")
+			derivedGorm.Warn("booted-warn")
+			Expect(buf.String()).NotTo(ContainSubstring("dropped-info"))
+			Expect(buf.String()).To(ContainSubstring(`"msg":"booted-warn"`))
+			Expect(buf.String()).To(ContainSubstring(`"source":"gorm"`))
+
+			// WrapLoggingHandler applies to already-captured package handlers
+			var wrapHits atomic.Int32
+			bl.WrapLoggingHandler(func(next slog.Handler) slog.Handler {
+				wrapHits.Add(1)
+				return next
+			})
+			derivedGorm.Warn("after-wrap")
+			Expect(wrapHits.Load()).To(BeNumerically(">=", 1))
+
+			// LoggerForPackage called after Boot immediately applies matching overrides and is idempotent
+			lateLg := bl.LoggerForPackage("gorm.io/clause")
+			Expect(lateLg.Handler().Enabled(context.Background(), slog.LevelDebug)).To(BeTrue())
+			Expect(bl.LoggerForPackage("gorm.io/clause").Handler()).To(Equal(lateLg.Handler()))
+
+			// Reset keeps package loggers registered, clears wrappers, reverts level to ERROR, and preserves output
+			buf.Reset()
+			bl.Reset()
+			Expect(gormHandler.Enabled(context.Background(), slog.LevelWarn)).To(BeFalse())
+			Expect(gormHandler.Enabled(context.Background(), slog.LevelError)).To(BeTrue())
+			derivedGorm.Error("after-reset-error")
+			Expect(buf.String()).To(ContainSubstring("after-reset-error"))
+			Expect(buf.String()).NotTo(ContainSubstring(`"msg":`))
+
+			// Second Boot picks up new configuration on the exact same captured handler
+			buf.Reset()
+			Expect(bl.LoadConfigAt(map[string]any{
+				"level":   "DEBUG",
+				"handler": "TEXT",
+				"color":   "OFF",
+			}, "rays.logging")).NotTo(HaveOccurred())
+			Expect(bl.Boot()).NotTo(HaveOccurred())
+			Expect(gormHandler.Enabled(context.Background(), slog.LevelDebug)).To(BeTrue())
+			derivedGorm.Debug("second-boot-debug")
+			Expect(buf.String()).To(ContainSubstring("second-boot-debug"))
+		})
+
+		It("allows unconditional class, type, and package logger lookups inside SetLoggingHandler during Boot without recursing or deadlocking", func() {
+			var clsLg, typeLg, typesLg, pkgLg, workerClsLg, workerPkgLg Logging
+			var factoryCalls atomic.Int32
+			var observedFormat string
+			var ranWorker atomic.Bool
+
+			bl.SetLoggingHandler(func(w io.Writer, opts *slog.HandlerOptions) slog.Handler {
+				factoryCalls.Add(1)
+				// LoggingProperties is already published on first Boot
+				Expect(bl.LoggingProperties()).NotTo(BeNil())
+				observedFormat = bl.LoggingProperties().Format()
+				// Unconditional lookups for a matched class/type override AND a package key
+				clsLg = bl.LoggerForClass(&DummyStruct{})
+				typeLg = bl.LoggerForType(reflect.TypeFor[*DummyStruct]())
+				typesLg = bl.LoggerForTypes(reflect.TypeFor[*DummyStruct](), reflect.TypeFor[io.Reader]())
+				pkgLg = bl.LoggerForPackage("gorm.io/gorm")
+				// Delegating both a matching class lookup and a deferred package lookup to a worker must not recurse or deadlock
+				if ranWorker.CompareAndSwap(false, true) {
+					var wg sync.WaitGroup
+					wg.Go(func() {
+						workerClsLg = bl.LoggerForClass(&DummyStruct{})
+						workerPkgLg = bl.LoggerForPackage("gorm.io/gorm")
+					})
+					wg.Wait()
+				}
+				return slog.NewTextHandler(w, opts)
+			})
+
+			Expect(bl.LoadConfigAt(map[string]any{
+				"level":  "INFO",
+				"format": "%level(%v) %msg(%v)",
+				"loggers": map[string]any{
+					"github.com/BeamFoundry/rays/internal/boot_test/DummyStruct": "ERROR",
+					"gorm.io/gorm": "WARN",
+				},
+			}, "rays.logging")).NotTo(HaveOccurred())
+			Expect(bl.Boot()).NotTo(HaveOccurred())
+
+			Expect(factoryCalls.Load()).To(BeNumerically(">=", 1))
+			Expect(observedFormat).To(Equal("%level(%v) %msg(%v)"))
+			Expect(bl.LoggingProperties()).NotTo(BeNil())
+			Expect(clsLg).NotTo(BeNil())
+			Expect(workerClsLg).NotTo(BeNil())
+			Expect(typeLg).NotTo(BeNil())
+			Expect(typesLg).NotTo(BeNil())
+			Expect(pkgLg).NotTo(BeNil())
+			Expect(workerPkgLg).NotTo(BeNil())
+			Expect(workerPkgLg.Handler()).To(Equal(pkgLg.Handler()))
+			Expect(pkgLg.Handler().Enabled(context.Background(), slog.LevelInfo)).To(BeFalse())
+			Expect(pkgLg.Handler().Enabled(context.Background(), slog.LevelWarn)).To(BeTrue())
+		})
+
+		It("waits for initial synchronization on concurrent first-time LoggerForPackage lookups", func() {
+			blockFirst := make(chan struct{})
+			releaseFirst := make(chan struct{})
+			var armBlock atomic.Bool
+
+			bl.SetLoggingHandler(func(w io.Writer, opts *slog.HandlerOptions) slog.Handler {
+				if armBlock.CompareAndSwap(true, false) {
+					close(blockFirst)
+					<-releaseFirst
+				}
+				return slog.NewTextHandler(w, opts)
+			})
+			Expect(bl.LoadConfigAt(map[string]any{
+				"level": "INFO",
+				"loggers": map[string]any{
+					"example.com/concurrent": "WARN",
+				},
+			}, "rays.logging")).NotTo(HaveOccurred())
+			Expect(bl.Boot()).NotTo(HaveOccurred())
+			armBlock.Store(true)
+
+			var lg1, lg2 Logging
+			lg2Done := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				lg1 = bl.LoggerForPackage("example.com/concurrent")
+			})
+
+			<-blockFirst
+			wg.Go(func() {
+				defer close(lg2Done)
+				lg2 = bl.LoggerForPackage("example.com/concurrent")
+			})
+
+			// Second caller must wait for first caller's sync to complete before returning
+			Consistently(lg2Done, 20*time.Millisecond).ShouldNot(BeClosed())
+
+			close(releaseFirst)
+			wg.Wait()
+
+			Expect(lg1).NotTo(BeNil())
+			Expect(lg2).NotTo(BeNil())
+			Expect(lg1.Handler()).To(Equal(lg2.Handler()))
+			Expect(lg2.Handler().Enabled(context.Background(), slog.LevelInfo)).To(BeFalse())
+			Expect(lg2.Handler().Enabled(context.Background(), slog.LevelWarn)).To(BeTrue())
+		})
+
+		It("drains and synchronizes package loggers first created inside a factory during SetOutput", func() {
+			var buf bytes.Buffer
+			var requestLazy atomic.Bool
+			var lazyLg Logging
+
+			bl.SetLoggingHandler(func(w io.Writer, opts *slog.HandlerOptions) slog.Handler {
+				if requestLazy.CompareAndSwap(true, false) {
+					lazyLg = bl.LoggerForPackage("gorm.io/lazy")
+				}
+				return slog.NewTextHandler(w, opts)
+			})
+			Expect(bl.LoadConfigAt(map[string]any{
+				"level": "INFO",
+				"loggers": map[string]any{
+					"gorm.io/lazy": "WARN",
+				},
+			}, "rays.logging")).NotTo(HaveOccurred())
+			Expect(bl.Boot()).NotTo(HaveOccurred())
+
+			requestLazy.Store(true)
+			services.Get().Logger.SetOutput(&buf)
+
+			Expect(lazyLg).NotTo(BeNil())
+			Expect(lazyLg.Handler().Enabled(context.Background(), slog.LevelInfo)).To(BeFalse())
+			Expect(lazyLg.Handler().Enabled(context.Background(), slog.LevelWarn)).To(BeTrue())
+
+			lazyLg.Info("dropped-lazy-info")
+			lazyLg.Warn("emitted-lazy-warn")
+			Expect(buf.String()).NotTo(ContainSubstring("dropped-lazy-info"))
+			Expect(buf.String()).To(ContainSubstring("emitted-lazy-warn"))
+		})
+
+		It("synchronizes an in-progress LoggerForPackage registration across Boot and rejects stale overrides after Reset", func() {
+			var buf bytes.Buffer
+			services.Get().Logger.SetOutput(&buf)
+
+			blockReg := make(chan struct{})
+			releaseReg := make(chan struct{})
+			var armBlock atomic.Bool
+
+			services.Get().Logger.SetHandler(func(w io.Writer, opts *slog.HandlerOptions) slog.Handler {
+				if armBlock.CompareAndSwap(true, false) {
+					close(blockReg)
+					<-releaseReg
+				}
+				return slog.NewTextHandler(w, opts)
+			})
+			armBlock.Store(true)
+
+			var pkgLg Logging
+			doneReg := make(chan struct{})
+			go func() {
+				defer close(doneReg)
+				pkgLg = bl.LoggerForPackage("gorm.io/inprogress")
+			}()
+
+			// Wait until LoggerForPackage is paused inside its initial sync
+			<-blockReg
+
+			// Boot configures JSON + root INFO + WARN override and completes syncPackageLoggers()
+			Expect(bl.LoadConfigAt(map[string]any{
+				"level":   "INFO",
+				"handler": "JSON",
+				"color":   "OFF",
+				"loggers": map[string]any{
+					"gorm.io/inprogress": "WARN",
+				},
+			}, "rays.logging")).NotTo(HaveOccurred())
+			Expect(bl.Boot()).NotTo(HaveOccurred())
+
+			// Resume LoggerForPackage; Boot's newer epoch must win (JSON + WARN)
+			close(releaseReg)
+			<-doneReg
+
+			Expect(pkgLg).NotTo(BeNil())
+			Expect(pkgLg.Handler().Enabled(context.Background(), slog.LevelInfo)).To(BeFalse())
+			Expect(pkgLg.Handler().Enabled(context.Background(), slog.LevelWarn)).To(BeTrue())
+
+			buf.Reset()
+			pkgLg.Info("dropped-inprogress-info")
+			pkgLg.Warn("caught-up-json-warn")
+			Expect(buf.String()).NotTo(ContainSubstring("dropped-inprogress-info"))
+			Expect(buf.String()).To(ContainSubstring(`"msg":"caught-up-json-warn"`))
+
+			// Reset clears the WARN override and advances the routing epoch
+			bl.Reset()
+			Expect(pkgLg.Handler().Enabled(context.Background(), slog.LevelWarn)).To(BeFalse())
+			Expect(pkgLg.Handler().Enabled(context.Background(), slog.LevelError)).To(BeTrue())
+		})
+
+		It("does not deadlock when a custom handler EnableColor re-enters LoggerForPackage for the same package", func() {
+			var reentrantLg Logging
+			bl.SetLoggingHandler(func(w io.Writer, opts *slog.HandlerOptions) slog.Handler {
+				return &reentrantColorHandler{
+					Handler: slog.NewTextHandler(w, opts),
+					onEnableColor: func() {
+						reentrantLg = bl.LoggerForPackage("example.com/reentrant-color")
+					},
+				}
+			})
+			Expect(bl.LoadConfigAt(map[string]any{
+				"level": "INFO",
+				"loggers": map[string]any{
+					"example.com/reentrant-color": "WARN",
+				},
+			}, "rays.logging")).NotTo(HaveOccurred())
+			Expect(bl.Boot()).NotTo(HaveOccurred())
+
+			lg := bl.LoggerForPackage("example.com/reentrant-color")
+			Expect(lg).NotTo(BeNil())
+			Expect(reentrantLg).NotTo(BeNil())
+			Expect(lg.Handler()).To(Equal(reentrantLg.Handler()))
+			Expect(lg.Handler().Enabled(context.Background(), slog.LevelInfo)).To(BeFalse())
+			Expect(lg.Handler().Enabled(context.Background(), slog.LevelWarn)).To(BeTrue())
+		})
+
+		It("preserves retained live loggers across factory panics and repairs the same instance on retry", func() {
+			var panicOnce atomic.Bool
+			var panicDirectNested atomic.Bool
+			var panicDrain atomic.Bool
+			var panicFactoryNested atomic.Bool
+			var retainedDirectNested, retainedFactoryNested Logging
+
+			bl.SetLoggingHandler(func(w io.Writer, opts *slog.HandlerOptions) slog.Handler {
+				if panicDirectNested.CompareAndSwap(true, false) {
+					// Retain a nested handle before panicking inside direct sync
+					retainedDirectNested = bl.LoggerForPackage("example.com/panic-direct-nested")
+					panic("one-shot direct panic with nested entry")
+				}
+				if panicFactoryNested.CompareAndSwap(true, false) {
+					// Retain a nested handle before panicking inside root SetOutput factory
+					retainedFactoryNested = bl.LoggerForPackage("example.com/panic-factory-nested")
+					panic("one-shot factory panic with nested entry")
+				}
+				if panicOnce.CompareAndSwap(true, false) {
+					panic("one-shot drain panic")
+				}
+				if panicDrain.CompareAndSwap(true, false) {
+					// Queue two pending package loggers, then panic on the first drain sync
+					_ = bl.LoggerForPackage("example.com/panic-drain-1")
+					_ = bl.LoggerForPackage("example.com/panic-drain-2")
+					panicOnce.Store(true)
+				}
+				return slog.NewTextHandler(w, opts)
+			})
+			Expect(bl.LoadConfigAt(map[string]any{
+				"level": "INFO",
+				"loggers": map[string]any{
+					"example.com/panic-direct":         "WARN",
+					"example.com/panic-direct-nested":  "WARN",
+					"example.com/panic-factory-nested": "WARN",
+					"example.com/panic-drain-1":        "WARN",
+					"example.com/panic-drain-2":        "WARN",
+				},
+			}, "rays.logging")).NotTo(HaveOccurred())
+			Expect(bl.Boot()).NotTo(HaveOccurred())
+
+			// 1. Direct LoggerForPackage sync panic after retaining a nested entry
+			panicDirectNested.Store(true)
+			Expect(func() {
+				_ = bl.LoggerForPackage("example.com/panic-direct")
+			}).To(Panic())
+
+			// 2. Root SetOutput factory panic after retaining a nested entry
+			var buf1, buf2 bytes.Buffer
+			panicFactoryNested.Store(true)
+			Expect(func() {
+				services.Get().Logger.SetOutput(&buf1)
+			}).To(Panic())
+
+			// 3. Panic while draining queued pending package syncs
+			panicDrain.Store(true)
+			Expect(func() {
+				services.Get().Logger.SetOutput(&buf1)
+			}).To(Panic())
+
+			// Retrying repairs the exact same live loggers (including retained nested handles)
+			for _, pkg := range []string{
+				"example.com/panic-direct",
+				"example.com/panic-direct-nested",
+				"example.com/panic-factory-nested",
+				"example.com/panic-drain-1",
+				"example.com/panic-drain-2",
+			} {
+				lg := bl.LoggerForPackage(pkg)
+				Expect(lg).NotTo(BeNil())
+				Expect(lg.Handler().Enabled(context.Background(), slog.LevelInfo)).To(BeFalse(), pkg)
+				Expect(lg.Handler().Enabled(context.Background(), slog.LevelWarn)).To(BeTrue(), pkg)
+			}
+
+			// Retained nested handles are the exact same live handlers and still receive SetOutput
+			Expect(retainedDirectNested.Handler()).To(Equal(bl.LoggerForPackage("example.com/panic-direct-nested").Handler()))
+			Expect(retainedFactoryNested.Handler()).To(Equal(bl.LoggerForPackage("example.com/panic-factory-nested").Handler()))
+			services.Get().Logger.SetOutput(&buf2)
+			retainedDirectNested.Info("dropped-retained-info")
+			retainedDirectNested.Warn("repaired-retained-warn")
+			Expect(buf2.String()).NotTo(ContainSubstring("dropped-retained-info"))
+			Expect(buf2.String()).To(ContainSubstring("repaired-retained-warn"))
+
+			// After Reset and re-Boot, lookups remain non-blocking
+			bl.Reset()
+			Expect(bl.Boot()).NotTo(HaveOccurred())
+			Expect(bl.LoggerForPackage("example.com/panic-direct")).NotTo(BeNil())
+		})
+
+		It("isolates pending-entry abort cleanup to the panicking goroutine when concurrent factories overlap", func() {
+			blockA := make(chan struct{})
+			releaseA := make(chan struct{})
+			var armA atomic.Bool
+			var armPanicC atomic.Bool
+			var pkgBLg Logging
+
+			bl.SetLoggingHandler(func(w io.Writer, opts *slog.HandlerOptions) slog.Handler {
+				if armA.CompareAndSwap(true, false) {
+					// Goroutine A queues package B and waits while goroutine C panics
+					pkgBLg = bl.LoggerForPackage("example.com/pkg-b")
+					close(blockA)
+					<-releaseA
+					return slog.NewTextHandler(w, opts)
+				}
+				if armPanicC.CompareAndSwap(true, false) {
+					_ = bl.LoggerForPackage("example.com/pkg-d")
+					panic("goroutine C factory panic")
+				}
+				return slog.NewTextHandler(w, opts)
+			})
+			Expect(bl.LoadConfigAt(map[string]any{
+				"level": "INFO",
+				"loggers": map[string]any{
+					"example.com/pkg-b": "WARN",
+					"example.com/pkg-d": "ERROR",
+				},
+			}, "rays.logging")).NotTo(HaveOccurred())
+			Expect(bl.Boot()).NotTo(HaveOccurred())
+
+			armA.Store(true)
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				_ = bl.LoggerForPackage("example.com/pkg-a")
+			})
+
+			<-blockA
+
+			// Goroutine C panics in its own factory; it must not abort goroutine A's pending pkg-b
+			armPanicC.Store(true)
+			Expect(func() {
+				_ = bl.LoggerForPackage("example.com/pkg-c")
+			}).To(Panic())
+
+			// Resume goroutine A; its drain must synchronize pkg-b with its WARN override
+			close(releaseA)
+			wg.Wait()
+
+			Expect(pkgBLg).NotTo(BeNil())
+			Expect(pkgBLg.Handler().Enabled(context.Background(), slog.LevelInfo)).To(BeFalse())
+			Expect(pkgBLg.Handler().Enabled(context.Background(), slog.LevelWarn)).To(BeTrue())
+
+			// Retrying pkg-d after goroutine C's panic repairs pkg-d with its ERROR override
+			pkgDLg := bl.LoggerForPackage("example.com/pkg-d")
+			Expect(pkgDLg.Handler().Enabled(context.Background(), slog.LevelWarn)).To(BeFalse())
+			Expect(pkgDLg.Handler().Enabled(context.Background(), slog.LevelError)).To(BeTrue())
+		})
+
+		It("claims and repairs a previously failed package entry when looked up again inside a factory", func() {
+			var panicOnce atomic.Bool
+			var lookupFailedInFactory atomic.Bool
+			var repairedLg Logging
+
+			bl.SetLoggingHandler(func(w io.Writer, opts *slog.HandlerOptions) slog.Handler {
+				if panicOnce.CompareAndSwap(true, false) {
+					panic("initial sync failure")
+				}
+				if lookupFailedInFactory.CompareAndSwap(true, false) {
+					repairedLg = bl.LoggerForPackage("example.com/factory-retry")
+				}
+				return slog.NewTextHandler(w, opts)
+			})
+			Expect(bl.LoadConfigAt(map[string]any{
+				"level": "INFO",
+				"loggers": map[string]any{
+					"example.com/factory-retry": "WARN",
+				},
+			}, "rays.logging")).NotTo(HaveOccurred())
+			Expect(bl.Boot()).NotTo(HaveOccurred())
+
+			// Fail initial registration so entry is left with synced=false, syncing=false
+			panicOnce.Store(true)
+			Expect(func() {
+				_ = bl.LoggerForPackage("example.com/factory-retry")
+			}).To(Panic())
+
+			// Looking up that failed entry from inside a subsequent factory call must queue and repair it
+			var buf bytes.Buffer
+			lookupFailedInFactory.Store(true)
+			services.Get().Logger.SetOutput(&buf)
+
+			Expect(repairedLg).NotTo(BeNil())
+			Expect(repairedLg.Handler().Enabled(context.Background(), slog.LevelInfo)).To(BeFalse())
+			Expect(repairedLg.Handler().Enabled(context.Background(), slog.LevelWarn)).To(BeTrue())
+		})
+	})
 })
+
+type reentrantColorHandler struct {
+	slog.Handler
+	onEnableColor func()
+}
+
+func (this *reentrantColorHandler) EnableColor() {
+	if this.onEnableColor != nil {
+		this.onEnableColor()
+	}
+}

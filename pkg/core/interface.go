@@ -244,12 +244,6 @@ type InitializingContext interface {
 	// Add [ContainerContext] methods
 	Environment
 
-	// LoggerForClass() lets you retrieve a logger given a struct pointer.
-	LoggerForClass(class any) Logging
-
-	// LoggerForType() lets you retrieve a logger given a struct pointer reflect.Type;
-	LoggerForType(rtype reflect.Type) Logging
-
 	// FindBeams() find all the beams with a defined reflect.Type
 	FindBeams(reflect.Type) []Beam
 
@@ -292,6 +286,15 @@ type Environment interface {
 
 	// ConfigUnmarshall()
 	ConfigUnmarshall(path string, object any) Error
+
+	// LoggerForClass() returns a [Logging] configured for the package or type of class.
+	LoggerForClass(class any) Logging
+
+	// LoggerForType() returns a [Logging] configured for the given [reflect.Type].
+	LoggerForType(rtype reflect.Type) Logging
+
+	// LoggerForPackage() returns a live [Logging] associated with the given Go package path.
+	LoggerForPackage(pkg string) Logging
 }
 
 // ContainerConfiguration represent the interface exposed by the container to configure and initialize it.
@@ -319,7 +322,14 @@ type ContainerConfiguration interface {
 	// Logger() lets you retrieve thez default Logging. Useful from main().
 	Logger() Logging
 
+	// LoggerForPackage() returns a live [Logging] associated with the given Go package path.
+	// Safe to call before [ContainerConfiguration.Initialize] (e.g. from init()); its handler,
+	// output, and level are automatically synchronized when the container boots or resets.
+	LoggerForPackage(pkg string) Logging
+
 	// SetLoggingHandler() lets define a different log handler, override the current log mecanism.
+	// The factory replaces the active handler; do not wrap a previously captured Logger().Handler()
+	// (which is a live proxy). Use [ContainerConfiguration.WrapLoggingHandler] to decorate handlers.
 	SetLoggingHandler(handler func(io.Writer, *slog.HandlerOptions) slog.Handler)
 
 	// WrapLoggingHandler() registers a wrapper function to decorate the active [slog.Handler].

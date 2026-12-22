@@ -1582,6 +1582,9 @@ func buildAnsiCode(modes []int, color int) string {
 
 // isTerminal reports whether the output writer is an ANSI-capable terminal based on environment and writer capabilities.
 func isTerminal(w io.Writer) bool {
+	if sw, ok := w.(*syncWriter); ok {
+		w = sw.w
+	}
 	if os.Getenv("NO_COLOR") != "" {
 		return false
 	}
