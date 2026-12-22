@@ -446,6 +446,52 @@ var _ = Describe("Logger WrapHandler proxy", func() {
 		Expect(buf2.String()).To(ContainSubstring("derived-still-on-buf2"))
 	})
 
+	It("isolates empty With() and WithGroup(\"\") derivatives with distinct proxies", func() {
+		var buf1, buf2 bytes.Buffer
+		root := logger.NewLogger()
+		root.SetOutput(&buf1)
+		root.SetColor(false)
+		root.SetLogLevel(slog.LevelInfo)
+
+		emptyWith := root.With()
+		emptyGroup := root.WithGroup("")
+		chainedEmpty := root.With("k", "v").With()
+
+		// Live parent updates propagate to empty derivatives before detachment
+		root.SetOutput(&buf2)
+		Expect(emptyWith.GetHandlerOptions().Level.Level()).To(Equal(slog.LevelInfo))
+		Expect(emptyGroup.GetHandlerOptions().Level.Level()).To(Equal(slog.LevelInfo))
+
+		// Detaching empty derivatives must not mutate root's proxy base
+		emptyWith.SetHandlerOptions(&slog.HandlerOptions{Level: slog.LevelError})
+		emptyGroup.SetHandlerOptions(&slog.HandlerOptions{Level: slog.LevelWarn})
+		chainedEmpty.SetHandlerOptions(&slog.HandlerOptions{Level: slog.LevelError})
+
+		Expect(root.GetHandlerOptions().Level.Level()).To(Equal(slog.LevelInfo))
+		Expect(root.Handler().Enabled(context.Background(), slog.LevelInfo)).To(BeTrue())
+		Expect(emptyWith.Handler().Enabled(context.Background(), slog.LevelWarn)).To(BeFalse())
+		Expect(emptyWith.Handler().Enabled(context.Background(), slog.LevelError)).To(BeTrue())
+		Expect(emptyGroup.Handler().Enabled(context.Background(), slog.LevelInfo)).To(BeFalse())
+		Expect(emptyGroup.Handler().Enabled(context.Background(), slog.LevelWarn)).To(BeTrue())
+
+		buf2.Reset()
+		root.Info("root-info")
+		emptyWith.Warn("empty-with-dropped")
+		emptyWith.Error("empty-with-err")
+		emptyGroup.Info("empty-group-dropped")
+		emptyGroup.Warn("empty-group-warn")
+		chainedEmpty.Error("chained-empty-err")
+
+		out := buf2.String()
+		Expect(out).To(ContainSubstring("root-info"))
+		Expect(out).NotTo(ContainSubstring("empty-with-dropped"))
+		Expect(out).To(ContainSubstring("empty-with-err"))
+		Expect(out).NotTo(ContainSubstring("empty-group-dropped"))
+		Expect(out).To(ContainSubstring("empty-group-warn"))
+		Expect(out).To(ContainSubstring("chained-empty-err"))
+		Expect(out).To(ContainSubstring("k=v"))
+	})
+
 	It("invokes handler factories outside Logger.mu and discards stale out-of-order updates", func() {
 		var buf1, buf2, buf3 bytes.Buffer
 		root := logger.NewLogger()

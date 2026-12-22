@@ -526,6 +526,19 @@ func (this *Logger) Printf(format string, v ...any) {
 	this.log(context.Background(), LevelInfo, fmt.Sprintf(format, v...))
 }
 
+func deriveLogger(derivedSlog, origSlog *slog.Logger, owner *Logger) *Logger {
+	if derivedSlog == origSlog {
+		if p, ok := origSlog.Handler().(*proxyHandler); ok {
+			derivedSlog = slog.New(p.cloneProxy())
+		}
+	}
+	return &Logger{
+		Logger: derivedSlog,
+		mu:     &sync.Mutex{},
+		owner:  owner,
+	}
+}
+
 // With returns a new Logger that includes the given attributes in each subsequent log output.
 func (this *Logger) With(args ...any) *Logger {
 	this.lock()
@@ -535,11 +548,7 @@ func (this *Logger) With(args ...any) *Logger {
 		owner = this
 	}
 	this.unlock()
-	return &Logger{
-		Logger: lg.With(args...),
-		mu:     &sync.Mutex{},
-		owner:  owner,
-	}
+	return deriveLogger(lg.With(args...), lg, owner)
 }
 
 // WithGroup returns a new Logger that starts a group with the given name.
@@ -551,11 +560,7 @@ func (this *Logger) WithGroup(name string) *Logger {
 		owner = this
 	}
 	this.unlock()
-	return &Logger{
-		Logger: lg.WithGroup(name),
-		mu:     &sync.Mutex{},
-		owner:  owner,
-	}
+	return deriveLogger(lg.WithGroup(name), lg, owner)
 }
 
 // GetHandlerOptions returns a copy of the underlying slog.HandlerOptions.

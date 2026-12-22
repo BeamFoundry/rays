@@ -45,6 +45,7 @@ type BootLoader struct {
 	scheduler              *scheduler.Scheduler
 	packageLoggers         map[string]*logger.Logger
 	logRouting             atomic.Pointer[logRoutingSnapshot]
+	syncEpoch              uint64
 	lock                   sync.Mutex
 	packageLoggersMu       sync.Mutex
 	booted                 atomic.Int32
@@ -295,6 +296,7 @@ func (this *BootLoader) LoggerForPackage(pkg string) Logging {
 		this.packageLoggersMu.Unlock()
 		return &logging{lg}
 	}
+	startEpoch := this.syncEpoch
 	this.packageLoggersMu.Unlock()
 
 	candidate := this.logger.CloneTracked()
@@ -309,7 +311,12 @@ func (this *BootLoader) LoggerForPackage(pkg string) Logging {
 		return &logging{existing}
 	}
 	this.packageLoggers[pkg] = candidate
+	needsSync := this.syncEpoch != startEpoch
 	this.packageLoggersMu.Unlock()
+
+	if needsSync {
+		this.syncPackageLogger(pkg, candidate)
+	}
 	return &logging{candidate}
 }
 
@@ -330,17 +337,22 @@ func (this *BootLoader) matchPackageLevel(pkg string) (LogLevel, bool) {
 func (this *BootLoader) snapshotPackageLoggers() map[string]*logger.Logger {
 	this.packageLoggersMu.Lock()
 	defer this.packageLoggersMu.Unlock()
+	this.syncEpoch++
 	return maps.Clone(this.packageLoggers)
+}
+
+func (this *BootLoader) syncPackageLogger(pkg string, lg *logger.Logger) {
+	var levelOverride *slog.Level
+	if lvl, ok := this.matchPackageLevel(pkg); ok {
+		l := lvl.Level()
+		levelOverride = &l
+	}
+	lg.SyncFrom(this.logger, levelOverride)
 }
 
 func (this *BootLoader) syncPackageLoggers() {
 	for pkg, lg := range this.snapshotPackageLoggers() {
-		var levelOverride *slog.Level
-		if lvl, ok := this.matchPackageLevel(pkg); ok {
-			l := lvl.Level()
-			levelOverride = &l
-		}
-		lg.SyncFrom(this.logger, levelOverride)
+		this.syncPackageLogger(pkg, lg)
 	}
 }
 

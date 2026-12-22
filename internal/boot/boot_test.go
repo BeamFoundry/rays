@@ -1045,5 +1045,58 @@ var _ = Describe("BootLoader", func() {
 			Expect(lg2).NotTo(BeNil())
 			Expect(lg1.Handler()).To(Equal(lg2.Handler()))
 		})
+
+		It("synchronizes an in-progress LoggerForPackage registration that inserts after Boot syncs", func() {
+			var buf bytes.Buffer
+			services.Get().Logger.SetOutput(&buf)
+
+			blockReg := make(chan struct{})
+			releaseReg := make(chan struct{})
+			var armBlock atomic.Bool
+
+			services.Get().Logger.SetHandler(func(w io.Writer, opts *slog.HandlerOptions) slog.Handler {
+				if armBlock.CompareAndSwap(true, false) {
+					close(blockReg)
+					<-releaseReg
+				}
+				return slog.NewTextHandler(w, opts)
+			})
+			armBlock.Store(true)
+
+			var pkgLg Logging
+			doneReg := make(chan struct{})
+			go func() {
+				defer close(doneReg)
+				pkgLg = bl.LoggerForPackage("gorm.io/inprogress")
+			}()
+
+			// Wait until LoggerForPackage is paused inside CloneTracked (before map insertion)
+			<-blockReg
+
+			// Boot configures JSON + root INFO + WARN override and completes syncPackageLoggers()
+			Expect(bl.LoadConfigAt(map[string]any{
+				"level":   "INFO",
+				"handler": "JSON",
+				"color":   "OFF",
+				"loggers": map[string]any{
+					"gorm.io/inprogress": "WARN",
+				},
+			}, "rays.logging")).NotTo(HaveOccurred())
+			Expect(bl.Boot()).NotTo(HaveOccurred())
+
+			// Resume LoggerForPackage; it inserts candidate after Boot synced and must catch up
+			close(releaseReg)
+			<-doneReg
+
+			Expect(pkgLg).NotTo(BeNil())
+			Expect(pkgLg.Handler().Enabled(context.Background(), slog.LevelInfo)).To(BeFalse())
+			Expect(pkgLg.Handler().Enabled(context.Background(), slog.LevelWarn)).To(BeTrue())
+
+			buf.Reset()
+			pkgLg.Info("dropped-inprogress-info")
+			pkgLg.Warn("caught-up-json-warn")
+			Expect(buf.String()).NotTo(ContainSubstring("dropped-inprogress-info"))
+			Expect(buf.String()).To(ContainSubstring(`"msg":"caught-up-json-warn"`))
+		})
 	})
 })

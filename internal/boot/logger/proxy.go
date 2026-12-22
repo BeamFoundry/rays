@@ -152,6 +152,15 @@ func newProxyHandler(base *baseHolder, shared *wrapperChain) *proxyHandler {
 	return p
 }
 
+func (this *proxyHandler) cloneProxy() *proxyHandler {
+	p := &proxyHandler{
+		shared: this.shared,
+		ops:    slices.Clone(this.ops),
+	}
+	p.base.Store(this.base.Load())
+	return p
+}
+
 func (this *proxyHandler) resolve() slog.Handler {
 	bh := this.base.Load()
 	baseSnap := bh.snapshot()
