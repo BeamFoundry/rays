@@ -20,6 +20,7 @@ import (
 	. "github.com/BeamFoundry/rays/pkg/core"
 	"github.com/BeamFoundry/rays/pkg/i18n"
 	. "github.com/BeamFoundry/rays/pkg/lang"
+	"github.com/timandy/routine"
 )
 
 const keyNotFoundErrorName = "KeyNotFoundError"
@@ -27,6 +28,7 @@ const keyNotFoundErrorName = "KeyNotFoundError"
 type logRoutingSnapshot struct {
 	props   *LoggingProperties
 	loggers []string
+	epoch   uint64
 }
 
 // BootLoader coordinates application initialization by orchestrating configuration
@@ -37,6 +39,7 @@ type BootLoader struct {
 	messageSource       i18n.MessageSource
 	messageValidator    i18n.MessageSourceValidator
 	localizer           services.Localizer
+	inHandlerFactory    routine.ThreadLocal[bool]
 	*config.Config
 	localizationProperties *LocalizationProperties
 	schedulerProperties    *SchedulerProperties
@@ -45,7 +48,7 @@ type BootLoader struct {
 	scheduler              *scheduler.Scheduler
 	packageLoggers         map[string]*logger.Logger
 	logRouting             atomic.Pointer[logRoutingSnapshot]
-	syncEpoch              uint64
+	routingEpoch           atomic.Uint64
 	lock                   sync.Mutex
 	packageLoggersMu       sync.Mutex
 	booted                 atomic.Int32
@@ -74,16 +77,20 @@ func NewBootLoader() *BootLoader {
 		Localizer: defaultLocalization.localizer,
 	})
 
-	return &BootLoader{
+	bl := &BootLoader{
 		Config:              cfg,
 		localeContextHolder: defaultLocalization.holder,
 		messageSource:       defaultLocalization.source,
 		messageValidator:    defaultLocalization.validator,
 		localizer:           defaultLocalization.localizer,
+		inHandlerFactory:    routine.NewThreadLocal[bool](),
 		logger:              quietLogger,
 		scheduler:           defaultScheduler,
 		packageLoggers:      make(map[string]*logger.Logger),
 	}
+	bl.routingEpoch.Store(1)
+	bl.logRouting.Store(&logRoutingSnapshot{epoch: 1})
+	return bl
 }
 
 func (this *BootLoader) isBooted() bool {
@@ -113,10 +120,7 @@ func (this *BootLoader) WrapLoggingHandler(wrapper func(slog.Handler) slog.Handl
 // LoggingProperties returns the unmarshaled logging configuration properties
 // populated during the bootstrap sequence, or nil if Boot has not yet been invoked.
 func (this *BootLoader) LoggingProperties() *LoggingProperties {
-	if snap := this.logRouting.Load(); snap != nil {
-		return snap.props
-	}
-	return nil
+	return this.logRouting.Load().props
 }
 
 // LocalizationProperties returns the unmarshaled localization configuration properties
@@ -194,23 +198,30 @@ func (this *BootLoader) Boot() Error {
 			if unmarshalErr := cfg.Unmarshal(props); unmarshalErr != nil {
 				return unmarshalErr
 			}
-			sortedLoggers := slices.Sorted(maps.Keys(props.MapLevels()))
-			slices.Reverse(sortedLoggers)
-			this.logRouting.Store(&logRoutingSnapshot{
-				props:   props,
-				loggers: sortedLoggers,
-			})
 			level := props.LogLevel()
 			this.logger.SetLogLevel(level.Level())
 			if props.AddSource() {
 				this.logger.AddSource()
 			}
 			if this.handler != nil {
-				this.logger.SetHandler(this.handler)
+				factory := this.handler
+				this.logger.SetHandler(func(w io.Writer, opts *slog.HandlerOptions) slog.Handler {
+					prev := this.inHandlerFactory.Get()
+					this.inHandlerFactory.Set(true)
+					defer this.inHandlerFactory.Set(prev)
+					return factory(w, opts)
+				})
 			} else if handler := props.LogHandler(); handler.Handler(props.Format()) != nil {
 				this.logger.SetHandler(handler.Handler(props.Format()))
 			}
 			props.LogColor().Apply(this.logger)
+			sortedLoggers := slices.Sorted(maps.Keys(props.MapLevels()))
+			slices.Reverse(sortedLoggers)
+			this.logRouting.Store(&logRoutingSnapshot{
+				props:   props,
+				loggers: sortedLoggers,
+				epoch:   this.routingEpoch.Add(1),
+			})
 		} else if err.Name() != keyNotFoundErrorName {
 			return err
 		}
@@ -296,33 +307,18 @@ func (this *BootLoader) LoggerForPackage(pkg string) Logging {
 		this.packageLoggersMu.Unlock()
 		return &logging{lg}
 	}
-	startEpoch := this.syncEpoch
+	child := this.logger.NewTrackedChild()
+	this.packageLoggers[pkg] = child
 	this.packageLoggersMu.Unlock()
 
-	candidate := this.logger.CloneTracked()
-	if lvl, ok := this.matchPackageLevel(pkg); ok {
-		candidate.SetLogLevel(lvl.Level())
+	if !this.inHandlerFactory.Get() {
+		this.syncPackageLogger(pkg, child)
 	}
-
-	this.packageLoggersMu.Lock()
-	if existing, ok := this.packageLoggers[pkg]; ok {
-		this.packageLoggersMu.Unlock()
-		this.logger.Untrack(candidate)
-		return &logging{existing}
-	}
-	this.packageLoggers[pkg] = candidate
-	needsSync := this.syncEpoch != startEpoch
-	this.packageLoggersMu.Unlock()
-
-	if needsSync {
-		this.syncPackageLogger(pkg, candidate)
-	}
-	return &logging{candidate}
+	return &logging{child}
 }
 
-func (this *BootLoader) matchPackageLevel(pkg string) (LogLevel, bool) {
-	snap := this.logRouting.Load()
-	if snap == nil {
+func matchPackageLevelFromSnapshot(snap *logRoutingSnapshot, pkg string) (LogLevel, bool) {
+	if snap.props == nil {
 		return LogLevel{}, false
 	}
 	for _, level := range snap.loggers {
@@ -337,17 +333,17 @@ func (this *BootLoader) matchPackageLevel(pkg string) (LogLevel, bool) {
 func (this *BootLoader) snapshotPackageLoggers() map[string]*logger.Logger {
 	this.packageLoggersMu.Lock()
 	defer this.packageLoggersMu.Unlock()
-	this.syncEpoch++
 	return maps.Clone(this.packageLoggers)
 }
 
 func (this *BootLoader) syncPackageLogger(pkg string, lg *logger.Logger) {
+	snap := this.logRouting.Load()
 	var levelOverride *slog.Level
-	if lvl, ok := this.matchPackageLevel(pkg); ok {
+	if lvl, ok := matchPackageLevelFromSnapshot(snap, pkg); ok {
 		l := lvl.Level()
 		levelOverride = &l
 	}
-	lg.SyncFrom(this.logger, levelOverride)
+	lg.SyncFromAtEpoch(this.logger, levelOverride, snap.epoch)
 }
 
 func (this *BootLoader) syncPackageLoggers() {
@@ -366,8 +362,11 @@ func (this *BootLoader) LoggerForClass(class any) Logging {
 // matchLogLevel searches the active routing snapshot for the first matching override for any of the given types,
 // evaluating candidate types in the order supplied and choosing the most specific matching override.
 func (this *BootLoader) matchLogLevel(types ...reflect.Type) (LogLevel, bool) {
+	if this.inHandlerFactory.Get() {
+		return LogLevel{}, false
+	}
 	snap := this.logRouting.Load()
-	if snap == nil {
+	if snap.props == nil {
 		return LogLevel{}, false
 	}
 
@@ -448,7 +447,7 @@ func (this *BootLoader) Reset() {
 	defer this.lock.Unlock()
 	this.Config.Reset()
 	this.handler = nil
-	this.logRouting.Store(nil)
+	this.logRouting.Store(&logRoutingSnapshot{epoch: this.routingEpoch.Add(1)})
 	this.localizationProperties = nil
 	this.schedulerProperties = nil
 	this.logger.Reset()

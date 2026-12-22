@@ -983,30 +983,31 @@ var _ = Describe("BootLoader", func() {
 			Expect(buf.String()).To(ContainSubstring("second-boot-debug"))
 		})
 
-		It("allows SetLoggingHandler factories to look up class, type, and package loggers during Boot without deadlocking", func() {
-			var ranLookups atomic.Bool
+		It("allows unconditional class, type, and package logger lookups inside SetLoggingHandler during Boot without recursing or deadlocking", func() {
 			var clsLg, typeLg, typesLg, pkgLg Logging
+			var factoryCalls atomic.Int32
 
 			bl.SetLoggingHandler(func(w io.Writer, opts *slog.HandlerOptions) slog.Handler {
-				if ranLookups.CompareAndSwap(false, true) {
-					Expect(bl.LoggingProperties()).NotTo(BeNil())
-					clsLg = bl.LoggerForClass(&DummyStruct{})
-					typeLg = bl.LoggerForType(reflect.TypeFor[*DummyStruct]())
-					typesLg = bl.LoggerForTypes(reflect.TypeFor[*DummyStruct](), reflect.TypeFor[io.Reader]())
-					pkgLg = bl.LoggerForPackage("gorm.io/gorm")
-				}
+				factoryCalls.Add(1)
+				// Unconditional lookups for a matched class/type override AND a package key
+				clsLg = bl.LoggerForClass(&DummyStruct{})
+				typeLg = bl.LoggerForType(reflect.TypeFor[*DummyStruct]())
+				typesLg = bl.LoggerForTypes(reflect.TypeFor[*DummyStruct](), reflect.TypeFor[io.Reader]())
+				pkgLg = bl.LoggerForPackage("gorm.io/gorm")
 				return slog.NewTextHandler(w, opts)
 			})
 
 			Expect(bl.LoadConfigAt(map[string]any{
 				"level": "INFO",
 				"loggers": map[string]any{
+					"github.com/BeamFoundry/rays/internal/boot_test/DummyStruct": "ERROR",
 					"gorm.io/gorm": "WARN",
 				},
 			}, "rays.logging")).NotTo(HaveOccurred())
 			Expect(bl.Boot()).NotTo(HaveOccurred())
 
-			Expect(ranLookups.Load()).To(BeTrue())
+			Expect(factoryCalls.Load()).To(BeNumerically(">=", 1))
+			Expect(bl.LoggingProperties()).NotTo(BeNil())
 			Expect(clsLg).NotTo(BeNil())
 			Expect(typeLg).NotTo(BeNil())
 			Expect(typesLg).NotTo(BeNil())
@@ -1046,7 +1047,7 @@ var _ = Describe("BootLoader", func() {
 			Expect(lg1.Handler()).To(Equal(lg2.Handler()))
 		})
 
-		It("synchronizes an in-progress LoggerForPackage registration that inserts after Boot syncs", func() {
+		It("synchronizes an in-progress LoggerForPackage registration across Boot and rejects stale overrides after Reset", func() {
 			var buf bytes.Buffer
 			services.Get().Logger.SetOutput(&buf)
 
@@ -1070,7 +1071,7 @@ var _ = Describe("BootLoader", func() {
 				pkgLg = bl.LoggerForPackage("gorm.io/inprogress")
 			}()
 
-			// Wait until LoggerForPackage is paused inside CloneTracked (before map insertion)
+			// Wait until LoggerForPackage is paused inside its initial sync
 			<-blockReg
 
 			// Boot configures JSON + root INFO + WARN override and completes syncPackageLoggers()
@@ -1084,7 +1085,7 @@ var _ = Describe("BootLoader", func() {
 			}, "rays.logging")).NotTo(HaveOccurred())
 			Expect(bl.Boot()).NotTo(HaveOccurred())
 
-			// Resume LoggerForPackage; it inserts candidate after Boot synced and must catch up
+			// Resume LoggerForPackage; Boot's newer epoch must win (JSON + WARN)
 			close(releaseReg)
 			<-doneReg
 
@@ -1097,6 +1098,11 @@ var _ = Describe("BootLoader", func() {
 			pkgLg.Warn("caught-up-json-warn")
 			Expect(buf.String()).NotTo(ContainSubstring("dropped-inprogress-info"))
 			Expect(buf.String()).To(ContainSubstring(`"msg":"caught-up-json-warn"`))
+
+			// Reset clears the WARN override and advances the routing epoch
+			bl.Reset()
+			Expect(pkgLg.Handler().Enabled(context.Background(), slog.LevelWarn)).To(BeFalse())
+			Expect(pkgLg.Handler().Enabled(context.Background(), slog.LevelError)).To(BeTrue())
 		})
 	})
 })

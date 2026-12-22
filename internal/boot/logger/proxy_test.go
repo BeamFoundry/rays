@@ -137,6 +137,8 @@ var _ = Describe("Logger WrapHandler proxy", func() {
 		clonedFromNonProxy := nonProxy.Clone()
 		clonedFromNonProxy.WrapHandler(func(next slog.Handler) slog.Handler { return next })
 		clonedFromNonProxy.Info("from-non-proxy-clone")
+		trackedFromNonProxy := nonProxy.NewTrackedChild()
+		trackedFromNonProxy.Info("from-non-proxy-tracked")
 
 		lg := logger.NewLogger()
 		lg.SetOutput(&bytes.Buffer{})
@@ -608,7 +610,7 @@ var _ = Describe("Logger WrapHandler proxy", func() {
 		// Newer SetOutput and SetLogLevel reach child before staleSnap is applied
 		root.SetOutput(&buf2)
 		root.SetLogLevel(slog.LevelDebug)
-		logger.ApplySyncedConfig(child, staleSnap, nil)
+		logger.ApplySyncedConfig(child, staleSnap, nil, 0)
 
 		buf1.Reset()
 		buf2.Reset()
@@ -619,10 +621,160 @@ var _ = Describe("Logger WrapHandler proxy", func() {
 
 		// Stale SyncFrom snapshot older than child's lastSyncGen is ignored completely
 		child.SyncFrom(root, nil)
-		logger.ApplySyncedConfig(child, staleSnap, nil)
+		logger.ApplySyncedConfig(child, staleSnap, nil, 0)
 		Expect(child.Handler().Enabled(context.Background(), slog.LevelDebug)).To(BeTrue())
+
+		// 5. SyncFromAtEpoch rejects stale Boot-era overrides after a newer Reset epoch
+		warnLvl := slog.LevelWarn
+		child.SyncFromAtEpoch(root, &warnLvl, 1)
+		Expect(child.Handler().Enabled(context.Background(), slog.LevelInfo)).To(BeFalse())
+		Expect(child.Handler().Enabled(context.Background(), slog.LevelWarn)).To(BeTrue())
+
+		root.SetLogLevel(slog.LevelError)
+		child.SyncFromAtEpoch(root, nil, 2)
+		Expect(child.Handler().Enabled(context.Background(), slog.LevelWarn)).To(BeFalse())
+		Expect(child.Handler().Enabled(context.Background(), slog.LevelError)).To(BeTrue())
+
+		// Even with post-Reset root snapshot, stale epoch=1 WARN override is rejected
+		postResetSnap := logger.SnapshotConfig(root)
+		logger.ApplySyncedConfig(child, postResetSnap, &warnLvl, 1)
+		Expect(child.Handler().Enabled(context.Background(), slog.LevelWarn)).To(BeFalse())
+		Expect(child.Handler().Enabled(context.Background(), slog.LevelError)).To(BeTrue())
+	})
+
+	It("isolates derived.Reset() wrappers, resolves owner in CloneTracked/NewTrackedChild, and propagates to grandchildren", func() {
+		var buf1, buf2 bytes.Buffer
+		root := logger.NewLogger()
+		root.SetOutput(&buf1)
+		root.SetColor(false)
+		root.SetLogLevel(slog.LevelInfo)
+
+		var mu sync.Mutex
+		var seen []string
+		root.WrapHandler(func(next slog.Handler) slog.Handler {
+			return newSpyHandler(next, "rootwrap", &seen, &mu)
+		})
+
+		derived := root.With("k", "v")
+		sibling := root.With("s", "1")
+
+		// Resetting a derived logger clears only its own wrapper chain, not root or siblings
+		derived.Reset()
+		derived.Info("from-derived")
+		root.Info("from-root")
+		sibling.Info("from-sibling")
+		Expect(seen).To(Equal([]string{"rootwrap:from-root", "rootwrap:from-sibling"}))
+
+		// CloneTracked and NewTrackedChild on a derivative resolve owner and register on root
+		attachedDerived := root.With("tag", "t1")
+		trackedFromDerived := attachedDerived.CloneTracked()
+		shallowFromDerived := attachedDerived.NewTrackedChild()
+		grandchild := trackedFromDerived.CloneTracked()
+
+		root.SetOutput(&buf2)
+		root.SetLogLevel(slog.LevelDebug)
+
+		buf1.Reset()
+		buf2.Reset()
+		trackedFromDerived.Debug("tracked-from-derived")
+		shallowFromDerived.Debug("shallow-from-derived")
+		grandchild.Debug("grandchild-msg")
+
+		Expect(buf1.String()).To(BeEmpty())
+		Expect(buf2.String()).To(ContainSubstring("tracked-from-derived"))
+		Expect(buf2.String()).To(ContainSubstring("shallow-from-derived"))
+		Expect(buf2.String()).To(ContainSubstring("grandchild-msg"))
+	})
+
+	It("keeps With owner and proxy base consistent when a LogValuer detaches the source derivative", func() {
+		var buf bytes.Buffer
+		root := logger.NewLogger()
+		root.SetOutput(&buf)
+		root.SetColor(false)
+		root.SetLogLevel(slog.LevelInfo)
+
+		derived := root.With("a", "1")
+		child := derived.With("b", detachingValuer{target: derived})
+
+		// derived detached to ERROR during LogValuer, while child captured root's proxy+owner atomically
+		Expect(derived.GetHandlerOptions().Level.Level()).To(Equal(slog.LevelError))
+		Expect(derived.Handler().Enabled(context.Background(), slog.LevelInfo)).To(BeFalse())
+		Expect(child.GetHandlerOptions().Level.Level()).To(Equal(slog.LevelInfo))
+		Expect(child.Handler().Enabled(context.Background(), slog.LevelInfo)).To(BeTrue())
+
+		child.Info("child-consistent")
+		Expect(buf.String()).To(ContainSubstring("child-consistent"))
+		Expect(buf.String()).To(ContainSubstring("a=1"))
+		Expect(buf.String()).To(ContainSubstring("b=detached"))
+	})
+
+	It("serializes concurrent writes across handler rebuilds on the same unsynchronized io.Writer", func() {
+		var plainBuf bytes.Buffer
+		root := logger.NewLogger()
+		root.SetOutput(&plainBuf)
+		root.SetColor(false)
+		root.SetLogLevel(slog.LevelInfo)
+
+		child := root.CloneTracked()
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+
+		for i := range 4 {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				for j := range 20 {
+					root.Info("root-write", "w", idx, "i", j)
+					child.Info("child-write", "w", idx, "i", j)
+				}
+			}(i)
+		}
+
+		wg.Go(func() {
+			<-start
+			for j := range 15 {
+				root.SetOutput(&plainBuf)
+				if j%2 == 0 {
+					root.SetFormat("%level(%v) %msg(%v)")
+				} else {
+					root.SetFormat(logger.DefaultFormat)
+				}
+			}
+		})
+
+		close(start)
+		wg.Wait()
+	})
+
+	It("handles SetOutput with structs wrapping non-comparable writers without panicking", func() {
+		var buf bytes.Buffer
+		lg := logger.NewLogger()
+		lg.SetColor(false)
+
+		wrapped := struct{ io.Writer }{Writer: writerFunc(buf.Write)}
+		lg.SetOutput(wrapped)
+		lg.SetOutput(wrapped)
+
+		lg.Info("non-comparable-writer")
+		Expect(buf.String()).To(ContainSubstring("non-comparable-writer"))
 	})
 })
+
+type writerFunc func(p []byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) {
+	return f(p)
+}
+
+type detachingValuer struct {
+	target *logger.Logger
+}
+
+func (this detachingValuer) LogValue() slog.Value {
+	this.target.SetHandlerOptions(&slog.HandlerOptions{Level: slog.LevelError})
+	return slog.StringValue("detached")
+}
 
 type reentrantValuer struct {
 	lg    *logger.Logger

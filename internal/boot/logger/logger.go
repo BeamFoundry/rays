@@ -8,11 +8,35 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"reflect"
 	"runtime"
 	"slices"
 	"sync"
 	"time"
 )
+
+type syncWriter struct {
+	w  io.Writer
+	mu *sync.Mutex
+}
+
+func (this *syncWriter) Write(p []byte) (int, error) {
+	this.mu.Lock()
+	defer this.mu.Unlock()
+	//nolint:wrapcheck // Preserve underlying io.Writer error directly
+	return this.w.Write(p)
+}
+
+func wrapOutput(prev, next io.Writer) io.Writer {
+	if sw, ok := prev.(*syncWriter); ok {
+		prevVal, nextVal := reflect.ValueOf(sw.w), reflect.ValueOf(next)
+		if prevVal.IsValid() && nextVal.IsValid() && prevVal.Type() == nextVal.Type() &&
+			prevVal.Comparable() && nextVal.Comparable() && sw.w == next {
+			return sw
+		}
+	}
+	return &syncWriter{w: next, mu: &sync.Mutex{}}
+}
 
 type loggerConfig struct {
 	output      io.Writer
@@ -30,22 +54,24 @@ type loggerConfig struct {
 // dynamic format patterns, ANSI color modes, and handler configuration.
 type Logger struct {
 	*slog.Logger
-	output          io.Writer
-	mu              *sync.Mutex
-	owner           *Logger
-	options         *slog.HandlerOptions
-	handlerFunc     func(io.Writer, *slog.HandlerOptions) slog.Handler
-	color           *bool
-	format          string
-	tracked         []*Logger
-	configGen       uint64
-	outputGen       uint64
-	levelGen        uint64
-	lastOutputGen   uint64
-	lastLevelGen    uint64
-	lastSyncGen     uint64
-	formatSet       bool
-	levelOverridden bool
+	output           io.Writer
+	mu               *sync.Mutex
+	owner            *Logger
+	options          *slog.HandlerOptions
+	handlerFunc      func(io.Writer, *slog.HandlerOptions) slog.Handler
+	color            *bool
+	format           string
+	tracked          []*Logger
+	configGen        uint64
+	outputGen        uint64
+	levelGen         uint64
+	lastOutputGen    uint64
+	lastLevelGen     uint64
+	lastSyncGen      uint64
+	lastRoutingEpoch uint64
+	formatSet        bool
+	levelOverridden  bool
+	derived          bool
 }
 
 // NewLogger initializes and returns a new Logger writing to os.Stderr with default settings.
@@ -58,7 +84,7 @@ func NewLogger() *Logger {
 //nolint:gocritic // Value receiver preserves Logger{}.New() construction idiom
 func (this Logger) New() *Logger {
 	this.mu = &sync.Mutex{}
-	this.output = os.Stderr
+	this.output = wrapOutput(nil, os.Stderr)
 	this.handlerFunc = defaultHandlerfunc
 	this.options = defaultHandlerOptions()
 	this.configGen = 1
@@ -84,6 +110,13 @@ func (this *Logger) currentOwner() *Logger {
 	owner := this.owner
 	this.unlock()
 	return owner
+}
+
+func (this *Logger) resolveOwner() *Logger {
+	if owner := this.currentOwner(); owner != nil {
+		return owner
+	}
+	return this
 }
 
 func cloneBoolPtr(b *bool) *bool {
@@ -171,7 +204,7 @@ func (this *Logger) snapshotForClone() (*loggerConfig, *wrapperChain) {
 	defer this.unlock()
 	var shared *wrapperChain
 	if p := this.proxyHandler(); p != nil {
-		shared = p.shared
+		shared = p.shared.Load()
 	}
 	return this.snapshotConfigLocked(), shared
 }
@@ -210,16 +243,13 @@ func (this *Logger) WrapHandler(wrapper func(slog.Handler) slog.Handler) {
 		return
 	}
 	if p := this.proxyHandler(); p != nil {
-		p.shared.add(wrapper)
+		p.shared.Load().add(wrapper)
 	}
 }
 
 // Clone creates a duplicate copy of the Logger with independent configuration.
 func (this *Logger) Clone() *Logger {
-	src := this
-	if owner := this.currentOwner(); owner != nil {
-		src = owner
-	}
+	src := this.resolveOwner()
 	cfg, shared := src.snapshotForClone()
 	handler := buildHandler(cfg)
 	return &Logger{
@@ -238,7 +268,8 @@ func (this *Logger) Clone() *Logger {
 // CloneTracked creates a duplicate copy of the Logger that remains tracked by the
 // parent for output and non-overridden log level propagation.
 func (this *Logger) CloneTracked() *Logger {
-	cfg, shared := this.snapshotForClone()
+	src := this.resolveOwner()
+	cfg, shared := src.snapshotForClone()
 	handler := buildHandler(cfg)
 	child := &Logger{
 		Logger:        slog.New(newProxyHandler(newBaseHolder(handler, 1), shared)),
@@ -255,14 +286,43 @@ func (this *Logger) CloneTracked() *Logger {
 		lastSyncGen:   cfg.configGen,
 	}
 
-	this.lock()
-	this.tracked = append(this.tracked, child)
-	stale := this.configGen != cfg.configGen
-	this.unlock()
+	src.lock()
+	src.tracked = append(src.tracked, child)
+	stale := src.configGen != cfg.configGen
+	src.unlock()
 
 	if stale {
-		child.SyncFrom(this, nil)
+		child.SyncFrom(src, nil)
 	}
+	return child
+}
+
+// NewTrackedChild creates and registers a tracked child Logger borrowing this Logger's
+// current effective base handler without invoking handlerFunc. Callers should synchronize
+// the child via SyncFrom / SyncFromAtEpoch once registered.
+func (this *Logger) NewTrackedChild() *Logger {
+	src := this.resolveOwner()
+	src.lock()
+	p := src.proxyHandler()
+	if p == nil {
+		src.unlock()
+		return src.CloneTracked()
+	}
+	cfg := src.snapshotConfigLocked()
+	child := &Logger{
+		Logger:        slog.New(newProxyHandler(newBaseHolder(p.base.Load().snapshot().handler, 0), p.shared.Load())),
+		mu:            &sync.Mutex{},
+		output:        cfg.output,
+		handlerFunc:   cfg.handlerFunc,
+		options:       cfg.options,
+		color:         cfg.color,
+		format:        cfg.format,
+		formatSet:     cfg.formatSet,
+		lastOutputGen: cfg.outputGen,
+		lastLevelGen:  cfg.levelGen,
+	}
+	src.tracked = append(src.tracked, child)
+	src.unlock()
 	return child
 }
 
@@ -280,14 +340,27 @@ func (this *Logger) Untrack(child *Logger) {
 // as this Logger's level and marks the level as overridden; otherwise src's level is used.
 // Generation checks ensure stale snapshots cannot overwrite newer parent updates.
 func (this *Logger) SyncFrom(src *Logger, levelOverride *slog.Level) {
-	this.applySyncedConfig(src.snapshotConfig(), levelOverride)
+	this.applySyncedConfig(src.snapshotConfig(), levelOverride, 0)
 }
 
-func (this *Logger) applySyncedConfig(cfg *loggerConfig, levelOverride *slog.Level) {
+// SyncFromAtEpoch behaves like SyncFrom while additionally gating the sync against a
+// monotonic lifecycle routingEpoch so stale overrides from an earlier Boot cannot undo a Reset.
+func (this *Logger) SyncFromAtEpoch(src *Logger, levelOverride *slog.Level, routingEpoch uint64) {
+	this.applySyncedConfig(src.snapshotConfig(), levelOverride, routingEpoch)
+}
+
+func (this *Logger) applySyncedConfig(cfg *loggerConfig, levelOverride *slog.Level, routingEpoch uint64) {
 	this.lock()
-	if cfg.configGen < this.lastSyncGen {
+	if routingEpoch > 0 && routingEpoch < this.lastRoutingEpoch {
 		this.unlock()
 		return
+	}
+	if routingEpoch <= this.lastRoutingEpoch && cfg.configGen < this.lastSyncGen {
+		this.unlock()
+		return
+	}
+	if routingEpoch > this.lastRoutingEpoch {
+		this.lastRoutingEpoch = routingEpoch
 	}
 	this.lastSyncGen = cfg.configGen
 
@@ -390,23 +463,29 @@ func (this *Logger) syncLogLevelFromParent(level slog.Level, levelGen uint64) {
 	}
 	this.options.Level = level
 	this.lastLevelGen = levelGen
+	this.levelGen++
 	this.configGen++
 	cfg := this.snapshotConfigLocked()
+	tracked := slices.Clone(this.tracked)
 	this.unlock()
 
 	this.publishConfig(cfg)
+
+	for _, child := range tracked {
+		child.syncLogLevelFromParent(level, cfg.levelGen)
+	}
 }
 
 // SetOutput redirects logging output to the specified io.Writer.
 func (this *Logger) SetOutput(output io.Writer) {
 	cfg, tracked := this.prepareMutate(func() {
-		this.output = output
+		this.output = wrapOutput(this.output, output)
 		this.outputGen++
 	})
 	this.publishConfig(cfg)
 
 	for _, child := range tracked {
-		child.syncOutputFromParent(output, cfg.outputGen)
+		child.syncOutputFromParent(cfg.output, cfg.outputGen)
 	}
 }
 
@@ -418,11 +497,17 @@ func (this *Logger) syncOutputFromParent(output io.Writer, outputGen uint64) {
 	}
 	this.output = output
 	this.lastOutputGen = outputGen
+	this.outputGen++
 	this.configGen++
 	cfg := this.snapshotConfigLocked()
+	tracked := slices.Clone(this.tracked)
 	this.unlock()
 
 	this.publishConfig(cfg)
+
+	for _, child := range tracked {
+		child.syncOutputFromParent(output, cfg.outputGen)
+	}
 }
 
 func (this *Logger) rawHandler() slog.Handler {
@@ -494,8 +579,12 @@ func (this *Logger) Reset() {
 		this.formatSet = false
 		this.color = nil
 		this.handlerFunc = defaultHandlerfunc
-		if p := this.proxyHandler(); p != nil && p.shared != nil {
-			p.shared.clear()
+		if p := this.proxyHandler(); p != nil {
+			if this.derived {
+				p.shared.Store(&wrapperChain{})
+			} else {
+				p.shared.Load().clear()
+			}
 		}
 	})
 	this.publishConfig(cfg)
@@ -526,41 +615,40 @@ func (this *Logger) Printf(format string, v ...any) {
 	this.log(context.Background(), LevelInfo, fmt.Sprintf(format, v...))
 }
 
-func deriveLogger(derivedSlog, origSlog *slog.Logger, owner *Logger) *Logger {
-	if derivedSlog == origSlog {
-		if p, ok := origSlog.Handler().(*proxyHandler); ok {
-			derivedSlog = slog.New(p.cloneProxy())
-		}
+func (this *Logger) captureForDerive() (lg *slog.Logger, owner *Logger) {
+	this.lock()
+	lg = this.Logger
+	owner = this.owner
+	if owner == nil {
+		owner = this
 	}
-	return &Logger{
-		Logger: derivedSlog,
-		mu:     &sync.Mutex{},
-		owner:  owner,
+	if p := this.proxyHandler(); p != nil {
+		lg = slog.New(p.cloneProxy())
 	}
+	this.unlock()
+	return lg, owner
 }
 
 // With returns a new Logger that includes the given attributes in each subsequent log output.
 func (this *Logger) With(args ...any) *Logger {
-	this.lock()
-	lg := this.Logger
-	owner := this.owner
-	if owner == nil {
-		owner = this
+	lg, owner := this.captureForDerive()
+	return &Logger{
+		Logger:  lg.With(args...),
+		mu:      &sync.Mutex{},
+		owner:   owner,
+		derived: true,
 	}
-	this.unlock()
-	return deriveLogger(lg.With(args...), lg, owner)
 }
 
 // WithGroup returns a new Logger that starts a group with the given name.
 func (this *Logger) WithGroup(name string) *Logger {
-	this.lock()
-	lg := this.Logger
-	owner := this.owner
-	if owner == nil {
-		owner = this
+	lg, owner := this.captureForDerive()
+	return &Logger{
+		Logger:  lg.WithGroup(name),
+		mu:      &sync.Mutex{},
+		owner:   owner,
+		derived: true,
 	}
-	this.unlock()
-	return deriveLogger(lg.WithGroup(name), lg, owner)
 }
 
 // GetHandlerOptions returns a copy of the underlying slog.HandlerOptions.

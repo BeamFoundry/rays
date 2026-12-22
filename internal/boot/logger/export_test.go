@@ -62,7 +62,7 @@ var (
 	SnapshotConfig = func(l *Logger) *loggerConfig {
 		return l.snapshotConfig()
 	}
-	ApplySyncedConfig = func(l *Logger, cfg *loggerConfig, levelOverride *slog.Level) {
-		l.applySyncedConfig(cfg, levelOverride)
+	ApplySyncedConfig = func(l *Logger, cfg *loggerConfig, levelOverride *slog.Level, routingEpoch uint64) {
+		l.applySyncedConfig(cfg, levelOverride, routingEpoch)
 	}
 )
