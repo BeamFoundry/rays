@@ -32,10 +32,11 @@ type logRoutingSnapshot struct {
 }
 
 type packageLoggerEntry struct {
-	lg      *logger.Logger
-	ready   chan struct{}
-	syncing bool
-	synced  bool
+	lg       *logger.Logger
+	ready    chan struct{}
+	syncing  bool
+	synced   bool
+	deferred bool
 }
 
 type pendingPackageSync struct {
@@ -218,12 +219,9 @@ func (this *BootLoader) Boot() Error {
 			if unmarshalErr := cfg.Unmarshal(props); unmarshalErr != nil {
 				return unmarshalErr
 			}
-			sortedLoggers := slices.Sorted(maps.Keys(props.MapLevels()))
-			slices.Reverse(sortedLoggers)
 			this.logRouting.Store(&logRoutingSnapshot{
-				props:   props,
-				loggers: sortedLoggers,
-				epoch:   this.routingEpoch.Add(1),
+				props: props,
+				epoch: this.routingEpoch.Add(1),
 			})
 			level := props.LogLevel()
 			this.logger.SetLogLevel(level.Level())
@@ -243,6 +241,13 @@ func (this *BootLoader) Boot() Error {
 				this.logger.SetHandler(handler.Handler(props.Format()))
 			}
 			props.LogColor().Apply(this.logger)
+			sortedLoggers := slices.Sorted(maps.Keys(props.MapLevels()))
+			slices.Reverse(sortedLoggers)
+			this.logRouting.Store(&logRoutingSnapshot{
+				props:   props,
+				loggers: sortedLoggers,
+				epoch:   this.routingEpoch.Add(1),
+			})
 		} else if err.Name() != keyNotFoundErrorName {
 			return err
 		}
@@ -331,11 +336,15 @@ func (this *BootLoader) LoggerForPackage(pkg string) Logging {
 		this.packageLoggersMu.Lock()
 		existing, ok := this.packageLoggers[pkg]
 		if ok {
-			if existing.synced || inFactory {
+			if existing.synced {
 				this.packageLoggersMu.Unlock()
 				return &logging{existing.lg}
 			}
 			if existing.syncing {
+				if inFactory || existing.deferred {
+					this.packageLoggersMu.Unlock()
+					return &logging{existing.lg}
+				}
 				ready := existing.ready
 				this.packageLoggersMu.Unlock()
 				<-ready
@@ -344,16 +353,16 @@ func (this *BootLoader) LoggerForPackage(pkg string) Logging {
 			existing.ready = make(chan struct{})
 			existing.syncing = true
 			entry = existing
-			this.packageLoggersMu.Unlock()
-			break
+		} else {
+			entry = &packageLoggerEntry{
+				lg:      this.logger.NewTrackedChild(),
+				ready:   make(chan struct{}),
+				syncing: true,
+			}
+			this.packageLoggers[pkg] = entry
 		}
-		entry = &packageLoggerEntry{
-			lg:      this.logger.NewTrackedChild(),
-			ready:   make(chan struct{}),
-			syncing: true,
-		}
-		this.packageLoggers[pkg] = entry
 		if inFactory {
+			entry.deferred = true
 			state.pending = append(state.pending, pendingPackageSync{
 				pkg:   pkg,
 				entry: entry,
@@ -403,6 +412,7 @@ func (this *BootLoader) completeEntrySync(entry *packageLoggerEntry) {
 	this.packageLoggersMu.Lock()
 	entry.synced = true
 	entry.syncing = false
+	entry.deferred = false
 	ready := entry.ready
 	this.packageLoggersMu.Unlock()
 	close(ready)
@@ -411,6 +421,7 @@ func (this *BootLoader) completeEntrySync(entry *packageLoggerEntry) {
 func (this *BootLoader) releaseEntrySync(entry *packageLoggerEntry) {
 	this.packageLoggersMu.Lock()
 	entry.syncing = false
+	entry.deferred = false
 	ready := entry.ready
 	this.packageLoggersMu.Unlock()
 	close(ready)

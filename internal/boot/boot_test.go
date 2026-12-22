@@ -984,9 +984,10 @@ var _ = Describe("BootLoader", func() {
 		})
 
 		It("allows unconditional class, type, and package logger lookups inside SetLoggingHandler during Boot without recursing or deadlocking", func() {
-			var clsLg, typeLg, typesLg, pkgLg Logging
+			var clsLg, typeLg, typesLg, pkgLg, workerClsLg, workerPkgLg Logging
 			var factoryCalls atomic.Int32
 			var observedFormat string
+			var ranWorker atomic.Bool
 
 			bl.SetLoggingHandler(func(w io.Writer, opts *slog.HandlerOptions) slog.Handler {
 				factoryCalls.Add(1)
@@ -998,6 +999,15 @@ var _ = Describe("BootLoader", func() {
 				typeLg = bl.LoggerForType(reflect.TypeFor[*DummyStruct]())
 				typesLg = bl.LoggerForTypes(reflect.TypeFor[*DummyStruct](), reflect.TypeFor[io.Reader]())
 				pkgLg = bl.LoggerForPackage("gorm.io/gorm")
+				// Delegating both a matching class lookup and a deferred package lookup to a worker must not recurse or deadlock
+				if ranWorker.CompareAndSwap(false, true) {
+					var wg sync.WaitGroup
+					wg.Go(func() {
+						workerClsLg = bl.LoggerForClass(&DummyStruct{})
+						workerPkgLg = bl.LoggerForPackage("gorm.io/gorm")
+					})
+					wg.Wait()
+				}
 				return slog.NewTextHandler(w, opts)
 			})
 
@@ -1015,9 +1025,12 @@ var _ = Describe("BootLoader", func() {
 			Expect(observedFormat).To(Equal("%level(%v) %msg(%v)"))
 			Expect(bl.LoggingProperties()).NotTo(BeNil())
 			Expect(clsLg).NotTo(BeNil())
+			Expect(workerClsLg).NotTo(BeNil())
 			Expect(typeLg).NotTo(BeNil())
 			Expect(typesLg).NotTo(BeNil())
 			Expect(pkgLg).NotTo(BeNil())
+			Expect(workerPkgLg).NotTo(BeNil())
+			Expect(workerPkgLg.Handler()).To(Equal(pkgLg.Handler()))
 			Expect(pkgLg.Handler().Enabled(context.Background(), slog.LevelInfo)).To(BeFalse())
 			Expect(pkgLg.Handler().Enabled(context.Background(), slog.LevelWarn)).To(BeTrue())
 		})
@@ -1330,6 +1343,44 @@ var _ = Describe("BootLoader", func() {
 			pkgDLg := bl.LoggerForPackage("example.com/pkg-d")
 			Expect(pkgDLg.Handler().Enabled(context.Background(), slog.LevelWarn)).To(BeFalse())
 			Expect(pkgDLg.Handler().Enabled(context.Background(), slog.LevelError)).To(BeTrue())
+		})
+
+		It("claims and repairs a previously failed package entry when looked up again inside a factory", func() {
+			var panicOnce atomic.Bool
+			var lookupFailedInFactory atomic.Bool
+			var repairedLg Logging
+
+			bl.SetLoggingHandler(func(w io.Writer, opts *slog.HandlerOptions) slog.Handler {
+				if panicOnce.CompareAndSwap(true, false) {
+					panic("initial sync failure")
+				}
+				if lookupFailedInFactory.CompareAndSwap(true, false) {
+					repairedLg = bl.LoggerForPackage("example.com/factory-retry")
+				}
+				return slog.NewTextHandler(w, opts)
+			})
+			Expect(bl.LoadConfigAt(map[string]any{
+				"level": "INFO",
+				"loggers": map[string]any{
+					"example.com/factory-retry": "WARN",
+				},
+			}, "rays.logging")).NotTo(HaveOccurred())
+			Expect(bl.Boot()).NotTo(HaveOccurred())
+
+			// Fail initial registration so entry is left with synced=false, syncing=false
+			panicOnce.Store(true)
+			Expect(func() {
+				_ = bl.LoggerForPackage("example.com/factory-retry")
+			}).To(Panic())
+
+			// Looking up that failed entry from inside a subsequent factory call must queue and repair it
+			var buf bytes.Buffer
+			lookupFailedInFactory.Store(true)
+			services.Get().Logger.SetOutput(&buf)
+
+			Expect(repairedLg).NotTo(BeNil())
+			Expect(repairedLg.Handler().Enabled(context.Background(), slog.LevelInfo)).To(BeFalse())
+			Expect(repairedLg.Handler().Enabled(context.Background(), slog.LevelWarn)).To(BeTrue())
 		})
 	})
 })
