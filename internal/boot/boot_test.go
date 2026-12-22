@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"reflect"
+	"sync"
 	"sync/atomic"
 	"testing/fstest"
 	"time"
@@ -980,6 +981,69 @@ var _ = Describe("BootLoader", func() {
 			Expect(gormHandler.Enabled(context.Background(), slog.LevelDebug)).To(BeTrue())
 			derivedGorm.Debug("second-boot-debug")
 			Expect(buf.String()).To(ContainSubstring("second-boot-debug"))
+		})
+
+		It("allows SetLoggingHandler factories to look up class, type, and package loggers during Boot without deadlocking", func() {
+			var ranLookups atomic.Bool
+			var clsLg, typeLg, typesLg, pkgLg Logging
+
+			bl.SetLoggingHandler(func(w io.Writer, opts *slog.HandlerOptions) slog.Handler {
+				if ranLookups.CompareAndSwap(false, true) {
+					Expect(bl.LoggingProperties()).NotTo(BeNil())
+					clsLg = bl.LoggerForClass(&DummyStruct{})
+					typeLg = bl.LoggerForType(reflect.TypeFor[*DummyStruct]())
+					typesLg = bl.LoggerForTypes(reflect.TypeFor[*DummyStruct](), reflect.TypeFor[io.Reader]())
+					pkgLg = bl.LoggerForPackage("gorm.io/gorm")
+				}
+				return slog.NewTextHandler(w, opts)
+			})
+
+			Expect(bl.LoadConfigAt(map[string]any{
+				"level": "INFO",
+				"loggers": map[string]any{
+					"gorm.io/gorm": "WARN",
+				},
+			}, "rays.logging")).NotTo(HaveOccurred())
+			Expect(bl.Boot()).NotTo(HaveOccurred())
+
+			Expect(ranLookups.Load()).To(BeTrue())
+			Expect(clsLg).NotTo(BeNil())
+			Expect(typeLg).NotTo(BeNil())
+			Expect(typesLg).NotTo(BeNil())
+			Expect(pkgLg).NotTo(BeNil())
+			Expect(pkgLg.Handler().Enabled(context.Background(), slog.LevelInfo)).To(BeFalse())
+			Expect(pkgLg.Handler().Enabled(context.Background(), slog.LevelWarn)).To(BeTrue())
+		})
+
+		It("deduplicates concurrent first-time LoggerForPackage registrations cleanly", func() {
+			blockFirst := make(chan struct{})
+			releaseFirst := make(chan struct{})
+			var armBlock atomic.Bool
+
+			bl.SetLoggingHandler(func(w io.Writer, opts *slog.HandlerOptions) slog.Handler {
+				if armBlock.CompareAndSwap(true, false) {
+					close(blockFirst)
+					<-releaseFirst
+				}
+				return slog.NewTextHandler(w, opts)
+			})
+			Expect(bl.Boot()).NotTo(HaveOccurred())
+			armBlock.Store(true)
+
+			var lg1, lg2 Logging
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				lg1 = bl.LoggerForPackage("example.com/concurrent")
+			})
+
+			<-blockFirst
+			lg2 = bl.LoggerForPackage("example.com/concurrent")
+			close(releaseFirst)
+			wg.Wait()
+
+			Expect(lg1).NotTo(BeNil())
+			Expect(lg2).NotTo(BeNil())
+			Expect(lg1.Handler()).To(Equal(lg2.Handler()))
 		})
 	})
 })

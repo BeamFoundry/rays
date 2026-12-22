@@ -59,4 +59,10 @@ var (
 		defer functionLock.Unlock()
 		return len(functionCache)
 	}
+	SnapshotConfig = func(l *Logger) *loggerConfig {
+		return l.snapshotConfig()
+	}
+	ApplySyncedConfig = func(l *Logger, cfg *loggerConfig, levelOverride *slog.Level) {
+		l.applySyncedConfig(cfg, levelOverride)
+	}
 )

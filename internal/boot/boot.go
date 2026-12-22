@@ -24,6 +24,11 @@ import (
 
 const keyNotFoundErrorName = "KeyNotFoundError"
 
+type logRoutingSnapshot struct {
+	props   *LoggingProperties
+	loggers []string
+}
+
 // BootLoader coordinates application initialization by orchestrating configuration
 // loading, logging setup, localization setup, scheduler initialization, and dependency
 // service registration across bootstrap phases.
@@ -33,15 +38,15 @@ type BootLoader struct {
 	messageValidator    i18n.MessageSourceValidator
 	localizer           services.Localizer
 	*config.Config
-	loggingProperties      *LoggingProperties
 	localizationProperties *LocalizationProperties
 	schedulerProperties    *SchedulerProperties
 	handler                func(io.Writer, *slog.HandlerOptions) slog.Handler
 	logger                 *logger.Logger
 	scheduler              *scheduler.Scheduler
 	packageLoggers         map[string]*logger.Logger
-	loggers                []string
+	logRouting             atomic.Pointer[logRoutingSnapshot]
 	lock                   sync.Mutex
+	packageLoggersMu       sync.Mutex
 	booted                 atomic.Int32
 }
 
@@ -77,7 +82,6 @@ func NewBootLoader() *BootLoader {
 		logger:              quietLogger,
 		scheduler:           defaultScheduler,
 		packageLoggers:      make(map[string]*logger.Logger),
-		loggers:             []string{},
 	}
 }
 
@@ -108,7 +112,10 @@ func (this *BootLoader) WrapLoggingHandler(wrapper func(slog.Handler) slog.Handl
 // LoggingProperties returns the unmarshaled logging configuration properties
 // populated during the bootstrap sequence, or nil if Boot has not yet been invoked.
 func (this *BootLoader) LoggingProperties() *LoggingProperties {
-	return this.loggingProperties
+	if snap := this.logRouting.Load(); snap != nil {
+		return snap.props
+	}
+	return nil
 }
 
 // LocalizationProperties returns the unmarshaled localization configuration properties
@@ -182,23 +189,27 @@ func (this *BootLoader) Boot() Error {
 	}
 	if raysCfg != nil {
 		if cfg, err := raysCfg.GetMapSubConfig("logging"); err == nil {
-			this.loggingProperties = &LoggingProperties{}
-			if unmarshalErr := cfg.Unmarshal(this.loggingProperties); unmarshalErr != nil {
+			props := &LoggingProperties{}
+			if unmarshalErr := cfg.Unmarshal(props); unmarshalErr != nil {
 				return unmarshalErr
 			}
-			level := this.loggingProperties.LogLevel()
+			sortedLoggers := slices.Sorted(maps.Keys(props.MapLevels()))
+			slices.Reverse(sortedLoggers)
+			this.logRouting.Store(&logRoutingSnapshot{
+				props:   props,
+				loggers: sortedLoggers,
+			})
+			level := props.LogLevel()
 			this.logger.SetLogLevel(level.Level())
-			if this.loggingProperties.AddSource() {
+			if props.AddSource() {
 				this.logger.AddSource()
 			}
 			if this.handler != nil {
 				this.logger.SetHandler(this.handler)
-			} else if handler := this.loggingProperties.LogHandler(); handler.Handler(this.loggingProperties.Format()) != nil {
-				this.logger.SetHandler(handler.Handler(this.loggingProperties.Format()))
+			} else if handler := props.LogHandler(); handler.Handler(props.Format()) != nil {
+				this.logger.SetHandler(handler.Handler(props.Format()))
 			}
-			this.loggingProperties.LogColor().Apply(this.logger)
-			this.loggers = slices.Sorted(maps.Keys(this.loggingProperties.MapLevels()))
-			slices.Reverse(this.loggers)
+			props.LogColor().Apply(this.logger)
 		} else if err.Name() != keyNotFoundErrorName {
 			return err
 		}
@@ -279,36 +290,51 @@ func (this *BootLoader) LoggerForPackage(pkg string) Logging {
 		return this.Logger()
 	}
 
-	this.lock.Lock()
-	defer this.lock.Unlock()
-
+	this.packageLoggersMu.Lock()
 	if lg, ok := this.packageLoggers[pkg]; ok {
+		this.packageLoggersMu.Unlock()
 		return &logging{lg}
 	}
+	this.packageLoggersMu.Unlock()
 
-	lg := this.logger.CloneTracked()
+	candidate := this.logger.CloneTracked()
 	if lvl, ok := this.matchPackageLevel(pkg); ok {
-		lg.SetLogLevel(lvl.Level())
+		candidate.SetLogLevel(lvl.Level())
 	}
-	this.packageLoggers[pkg] = lg
-	return &logging{lg}
+
+	this.packageLoggersMu.Lock()
+	if existing, ok := this.packageLoggers[pkg]; ok {
+		this.packageLoggersMu.Unlock()
+		this.logger.Untrack(candidate)
+		return &logging{existing}
+	}
+	this.packageLoggers[pkg] = candidate
+	this.packageLoggersMu.Unlock()
+	return &logging{candidate}
 }
 
 func (this *BootLoader) matchPackageLevel(pkg string) (LogLevel, bool) {
-	if this.loggingProperties == nil {
+	snap := this.logRouting.Load()
+	if snap == nil {
 		return LogLevel{}, false
 	}
-	for _, level := range this.loggers {
+	for _, level := range snap.loggers {
 		if (!String(level).EndsWith("/") || !String(pkg).StartsWith(level)) && pkg != level {
 			continue
 		}
-		return this.loggingProperties.MapLevels()[level], true
+		return snap.props.MapLevels()[level], true
 	}
 	return LogLevel{}, false
 }
 
+func (this *BootLoader) snapshotPackageLoggers() map[string]*logger.Logger {
+	this.packageLoggersMu.Lock()
+	defer this.packageLoggersMu.Unlock()
+	return maps.Clone(this.packageLoggers)
+}
+
 func (this *BootLoader) syncPackageLoggers() {
-	for pkg, lg := range this.packageLoggers {
+	for pkg, lg := range this.snapshotPackageLoggers() {
 		var levelOverride *slog.Level
 		if lvl, ok := this.matchPackageLevel(pkg); ok {
 			l := lvl.Level()
@@ -325,10 +351,11 @@ func (this *BootLoader) LoggerForClass(class any) Logging {
 	return this.LoggerForType(rtype)
 }
 
-// matchLogLevel searches this.loggers for the first matching override for any of the given types,
+// matchLogLevel searches the active routing snapshot for the first matching override for any of the given types,
 // evaluating candidate types in the order supplied and choosing the most specific matching override.
 func (this *BootLoader) matchLogLevel(types ...reflect.Type) (LogLevel, bool) {
-	if this.loggingProperties == nil {
+	snap := this.logRouting.Load()
+	if snap == nil {
 		return LogLevel{}, false
 	}
 
@@ -360,11 +387,11 @@ func (this *BootLoader) matchLogLevel(types ...reflect.Type) (LogLevel, bool) {
 	}
 
 	for _, info := range infos {
-		for _, level := range this.loggers {
+		for _, level := range snap.loggers {
 			if (!String(level).EndsWith("/") || !String(info.pkg).StartsWith(level)) && info.pkg != level && info.name != level {
 				continue
 			}
-			return this.loggingProperties.MapLevels()[level], true
+			return snap.props.MapLevels()[level], true
 		}
 	}
 	return LogLevel{}, false
@@ -373,8 +400,6 @@ func (this *BootLoader) matchLogLevel(types ...reflect.Type) (LogLevel, bool) {
 // LoggerForType returns a specialized core.Logging instance configured for the provided
 // reflect.Type, applying the most specific log level override defined for its package path or type.
 func (this *BootLoader) LoggerForType(rtype reflect.Type) Logging {
-	this.lock.Lock()
-	defer this.lock.Unlock()
 	if logLevel, ok := this.matchLogLevel(rtype); ok {
 		this.logger.Trace("Creating specific new logger", "type", rtype.String())
 		lg := this.logger.Clone()
@@ -387,8 +412,6 @@ func (this *BootLoader) LoggerForType(rtype reflect.Type) Logging {
 // LoggerForTypes returns a specialized core.Logging instance configured for the first
 // matching reflect.Type among candidate types, applying the most specific log level override.
 func (this *BootLoader) LoggerForTypes(types ...reflect.Type) Logging {
-	this.lock.Lock()
-	defer this.lock.Unlock()
 	if logLevel, ok := this.matchLogLevel(types...); ok {
 		this.logger.Trace("Creating specific new logger for types")
 		lg := this.logger.Clone()
@@ -413,10 +436,9 @@ func (this *BootLoader) Reset() {
 	defer this.lock.Unlock()
 	this.Config.Reset()
 	this.handler = nil
-	this.loggingProperties = nil
+	this.logRouting.Store(nil)
 	this.localizationProperties = nil
 	this.schedulerProperties = nil
-	this.loggers = []string{}
 	this.logger.Reset()
 	this.logger.SetLogLevel(slog.LevelError)
 	this.logger.SetDefault()

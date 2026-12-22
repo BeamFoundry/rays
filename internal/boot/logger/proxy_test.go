@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -312,6 +313,15 @@ var _ = Describe("Logger WrapHandler proxy", func() {
 		Expect(trackedHandler.Enabled(context.Background(), slog.LevelInfo)).To(BeTrue())
 		root.SetLogLevel(slog.LevelDebug)
 		Expect(trackedHandler.Enabled(context.Background(), slog.LevelDebug)).To(BeTrue())
+
+		// Untrack stops future root propagation to the detached child
+		var buf3 bytes.Buffer
+		buf2.Reset()
+		root.Untrack(tracked)
+		root.SetOutput(&buf3)
+		slog.New(trackedHandler).Debug("after-untrack")
+		Expect(buf3.String()).To(BeEmpty())
+		Expect(buf2.String()).To(ContainSubstring("after-untrack"))
 	})
 
 	It("is race-free under concurrent logging and reconfiguration", func() {
@@ -363,7 +373,222 @@ var _ = Describe("Logger WrapHandler proxy", func() {
 		close(start)
 		wg.Wait()
 	})
+
+	It("allows LogValuer in Logger.With to read logger configuration without deadlocking", func() {
+		var buf bytes.Buffer
+		lg := logger.NewLogger()
+		lg.SetOutput(&buf)
+		lg.SetColor(false)
+		lg.SetFormat("%level(%v) %msg(%v)%attr( %k=%v)")
+
+		calls := 0
+		derived := lg.With("meta", reentrantValuer{lg: lg, calls: &calls})
+		Expect(calls).To(Equal(1))
+
+		derived.Info("hello")
+		Expect(calls).To(Equal(1))
+		Expect(buf.String()).To(ContainSubstring("meta=%level(%v) %msg(%v)%attr( %k=%v)"))
+	})
+
+	It("isolates SetHandlerOptions on With/WithGroup derivatives while keeping reads live before detach", func() {
+		var buf1, buf2, buf3 bytes.Buffer
+		root := logger.NewLogger()
+		root.SetOutput(&buf1)
+		root.SetColor(false)
+		root.SetLogLevel(slog.LevelInfo)
+
+		derived := root.With("req", "r1")
+		nested := derived.WithGroup("sub")
+		sibling := root.With("req", "r2")
+
+		// Before detaching, derived reads live config from owner and stays live on parent updates
+		root.SetOutput(&buf2)
+		root.SetFormat("%level(%v) %msg(%v)%attr( %k=%v)")
+		root.SetColor(true)
+		Expect(derived.GetFormat()).To(Equal("%level(%v) %msg(%v)%attr( %k=%v)"))
+		Expect(derived.IsColor()).To(BeTrue())
+		Expect(derived.GetHandlerOptions().Level.Level()).To(Equal(slog.LevelInfo))
+
+		root.SetColor(false)
+		clonedFromDerived := derived.Clone()
+		Expect(clonedFromDerived.GetFormat()).To(Equal("%level(%v) %msg(%v)%attr( %k=%v)"))
+
+		// Mutating derived detaches its own baseHolder without mutating root, sibling, or nested
+		derived.SetHandlerOptions(&slog.HandlerOptions{Level: slog.LevelError})
+		Expect(derived.GetHandlerOptions().Level.Level()).To(Equal(slog.LevelError))
+		Expect(root.GetHandlerOptions().Level.Level()).To(Equal(slog.LevelInfo))
+		Expect(sibling.GetHandlerOptions().Level.Level()).To(Equal(slog.LevelInfo))
+
+		derived.Warn("dropped-derived-warn")
+		derived.Error("kept-derived-err")
+		root.Info("root-still-info")
+		sibling.Info("sibling-still-info")
+		nested.Info("nested-still-info", "k", "v")
+
+		Expect(buf1.String()).To(BeEmpty())
+		out2 := buf2.String()
+		Expect(out2).NotTo(ContainSubstring("dropped-derived-warn"))
+		Expect(out2).To(ContainSubstring("kept-derived-err"))
+		Expect(out2).To(ContainSubstring("req=r1"))
+		Expect(out2).To(ContainSubstring("root-still-info"))
+		Expect(out2).To(ContainSubstring("sibling-still-info"))
+		Expect(out2).To(ContainSubstring("nested-still-info"))
+
+		// Subsequent root output redirection updates root and sibling, but not the detached derivative
+		buf2.Reset()
+		root.SetOutput(&buf3)
+		root.Info("root-on-buf3")
+		sibling.Info("sibling-on-buf3")
+		derived.Error("derived-still-on-buf2")
+		Expect(buf3.String()).To(ContainSubstring("root-on-buf3"))
+		Expect(buf3.String()).To(ContainSubstring("sibling-on-buf3"))
+		Expect(buf3.String()).NotTo(ContainSubstring("derived-still-on-buf2"))
+		Expect(buf2.String()).To(ContainSubstring("derived-still-on-buf2"))
+	})
+
+	It("invokes handler factories outside Logger.mu and discards stale out-of-order updates", func() {
+		var buf1, buf2, buf3 bytes.Buffer
+		root := logger.NewLogger()
+		root.SetOutput(&buf1)
+		root.SetColor(false)
+		root.SetLogLevel(slog.LevelInfo)
+
+		child := root.CloneTracked()
+
+		// 1. Out-of-order SetOutput: goroutine 1 blocks in factory while goroutine 2 completes buf2
+		blockFirst := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		var armFirst atomic.Bool
+
+		root.SetHandler(func(w io.Writer, opts *slog.HandlerOptions) slog.Handler {
+			// Verify factory can read logger state without deadlocking on Logger.mu
+			_ = root.GetHandlerOptions()
+			if armFirst.CompareAndSwap(true, false) {
+				close(blockFirst)
+				<-releaseFirst
+			}
+			return slog.NewTextHandler(w, opts)
+		})
+		armFirst.Store(true)
+
+		done1 := make(chan struct{})
+		go func() {
+			defer close(done1)
+			root.SetOutput(&buf1)
+		}()
+
+		<-blockFirst
+		root.SetOutput(&buf2)
+		close(releaseFirst)
+		<-done1
+
+		// Both root and child must remain on buf2, never overwritten by stale buf1
+		buf1.Reset()
+		buf2.Reset()
+		root.Info("root-latest")
+		child.Info("child-latest")
+		Expect(buf1.String()).To(BeEmpty())
+		Expect(buf2.String()).To(ContainSubstring("root-latest"))
+		Expect(buf2.String()).To(ContainSubstring("child-latest"))
+
+		// 2. Out-of-order SetLogLevel: goroutine 1 blocks in factory while goroutine 2 sets LevelDebug
+		blockLvl := make(chan struct{})
+		releaseLvl := make(chan struct{})
+		var armLvl atomic.Bool
+		root.SetHandler(func(w io.Writer, opts *slog.HandlerOptions) slog.Handler {
+			if armLvl.CompareAndSwap(true, false) {
+				close(blockLvl)
+				<-releaseLvl
+			}
+			return slog.NewTextHandler(w, opts)
+		})
+		armLvl.Store(true)
+
+		doneLvl := make(chan struct{})
+		go func() {
+			defer close(doneLvl)
+			root.SetLogLevel(slog.LevelError)
+		}()
+
+		<-blockLvl
+		root.SetLogLevel(slog.LevelDebug)
+		close(releaseLvl)
+		<-doneLvl
+
+		Expect(root.Handler().Enabled(context.Background(), slog.LevelDebug)).To(BeTrue())
+		Expect(child.Handler().Enabled(context.Background(), slog.LevelDebug)).To(BeTrue())
+
+		// 3. CloneTracked catches up when parent mutates while child handler factory is running
+		blockClone := make(chan struct{})
+		releaseClone := make(chan struct{})
+		var armClone atomic.Bool
+		root.SetHandler(func(w io.Writer, opts *slog.HandlerOptions) slog.Handler {
+			if armClone.CompareAndSwap(true, false) {
+				close(blockClone)
+				<-releaseClone
+			}
+			return slog.NewTextHandler(w, opts)
+		})
+		armClone.Store(true)
+
+		var caughtUpChild *logger.Logger
+		doneClone := make(chan struct{})
+		go func() {
+			defer close(doneClone)
+			caughtUpChild = root.CloneTracked()
+		}()
+
+		<-blockClone
+		root.SetOutput(&buf3)
+		close(releaseClone)
+		<-doneClone
+
+		buf2.Reset()
+		buf3.Reset()
+		caughtUpChild.Info("caught-up")
+		Expect(buf2.String()).To(BeEmpty())
+		Expect(buf3.String()).To(ContainSubstring("caught-up"))
+
+		// 4. SyncFrom preserves newer child output/level and rejects stale full-sync snapshots
+		root.SetHandler(func(w io.Writer, opts *slog.HandlerOptions) slog.Handler {
+			return slog.NewTextHandler(w, opts)
+		})
+		root.SetOutput(&buf1)
+		root.SetLogLevel(slog.LevelInfo)
+		child.SyncFrom(root, nil)
+
+		staleSnap := logger.SnapshotConfig(root)
+
+		// Newer SetOutput and SetLogLevel reach child before staleSnap is applied
+		root.SetOutput(&buf2)
+		root.SetLogLevel(slog.LevelDebug)
+		logger.ApplySyncedConfig(child, staleSnap, nil)
+
+		buf1.Reset()
+		buf2.Reset()
+		Expect(child.Handler().Enabled(context.Background(), slog.LevelDebug)).To(BeTrue())
+		child.Debug("kept-newer-output-and-level")
+		Expect(buf1.String()).To(BeEmpty())
+		Expect(buf2.String()).To(ContainSubstring("kept-newer-output-and-level"))
+
+		// Stale SyncFrom snapshot older than child's lastSyncGen is ignored completely
+		child.SyncFrom(root, nil)
+		logger.ApplySyncedConfig(child, staleSnap, nil)
+		Expect(child.Handler().Enabled(context.Background(), slog.LevelDebug)).To(BeTrue())
+	})
 })
+
+type reentrantValuer struct {
+	lg    *logger.Logger
+	calls *int
+}
+
+func (this reentrantValuer) LogValue() slog.Value {
+	*this.calls++
+	_ = this.lg.GetHandlerOptions()
+	_ = this.lg.IsColor()
+	return slog.StringValue(this.lg.GetFormat())
+}
 
 type syncBuffer struct {
 	buf bytes.Buffer

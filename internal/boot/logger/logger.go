@@ -20,6 +20,9 @@ type loggerConfig struct {
 	handlerFunc func(io.Writer, *slog.HandlerOptions) slog.Handler
 	color       *bool
 	format      string
+	configGen   uint64
+	outputGen   uint64
+	levelGen    uint64
 	formatSet   bool
 }
 
@@ -29,11 +32,18 @@ type Logger struct {
 	*slog.Logger
 	output          io.Writer
 	mu              *sync.Mutex
+	owner           *Logger
 	options         *slog.HandlerOptions
 	handlerFunc     func(io.Writer, *slog.HandlerOptions) slog.Handler
 	color           *bool
 	format          string
 	tracked         []*Logger
+	configGen       uint64
+	outputGen       uint64
+	levelGen        uint64
+	lastOutputGen   uint64
+	lastLevelGen    uint64
+	lastSyncGen     uint64
 	formatSet       bool
 	levelOverridden bool
 }
@@ -51,8 +61,9 @@ func (this Logger) New() *Logger {
 	this.output = os.Stderr
 	this.handlerFunc = defaultHandlerfunc
 	this.options = defaultHandlerOptions()
+	this.configGen = 1
 	handler := this.handlerFunc(this.output, this.cloneOptions())
-	this.setEffectiveHandlerLocked(handler)
+	this.Logger = slog.New(newProxyHandler(newBaseHolder(handler, this.configGen), &wrapperChain{}))
 	return &this
 }
 
@@ -66,6 +77,13 @@ func (this *Logger) unlock() {
 	if this.mu != nil {
 		this.mu.Unlock()
 	}
+}
+
+func (this *Logger) currentOwner() *Logger {
+	this.lock()
+	owner := this.owner
+	this.unlock()
+	return owner
 }
 
 func cloneBoolPtr(b *bool) *bool {
@@ -94,18 +112,95 @@ func (this *Logger) Handler() slog.Handler {
 	return this.Logger.Handler()
 }
 
-func (this *Logger) setEffectiveHandlerLocked(handler slog.Handler) {
-	if p := this.proxyHandler(); p != nil {
-		p.base.set(handler)
-		return
+func buildHandler(cfg *loggerConfig) slog.Handler {
+	handler := cfg.handlerFunc(cfg.output, cfg.options)
+	if cfg.formatSet {
+		if h, ok := handler.(interface{ SetFormat(string) }); ok {
+			h.SetFormat(cfg.format)
+		}
 	}
-	this.Logger = slog.New(newProxyHandler(newBaseHolder(handler), &wrapperChain{}))
+	if cfg.color != nil {
+		if h, ok := handler.(interface{ SetColor(bool) }); ok {
+			h.SetColor(*cfg.color)
+		}
+	} else {
+		switch h := handler.(type) {
+		case interface{ EnableColor() }:
+			h.EnableColor()
+		case interface{ SetColor(bool) }:
+			h.SetColor(isTerminal(cfg.output))
+		default:
+		}
+	}
+	return handler
 }
 
-func (this *Logger) rebuildHandlerLocked() {
-	handler := this.handlerFunc(this.output, this.cloneOptions())
-	handler = this.applyHandlerSettingsLocked(handler)
-	this.setEffectiveHandlerLocked(handler)
+func (this *Logger) publishConfig(cfg *loggerConfig) {
+	handler := buildHandler(cfg)
+	if p := this.proxyHandler(); p != nil {
+		p.base.Load().setOrdered(handler, cfg.configGen)
+		return
+	}
+	this.lock()
+	this.Logger = slog.New(newProxyHandler(newBaseHolder(handler, cfg.configGen), &wrapperChain{}))
+	this.unlock()
+}
+
+func (this *Logger) snapshotConfigLocked() *loggerConfig {
+	return &loggerConfig{
+		output:      this.output,
+		handlerFunc: this.handlerFunc,
+		options:     this.cloneOptions(),
+		color:       cloneBoolPtr(this.color),
+		format:      this.format,
+		formatSet:   this.formatSet,
+		configGen:   this.configGen,
+		outputGen:   this.outputGen,
+		levelGen:    this.levelGen,
+	}
+}
+
+func (this *Logger) snapshotConfig() *loggerConfig {
+	this.lock()
+	defer this.unlock()
+	return this.snapshotConfigLocked()
+}
+
+func (this *Logger) snapshotForClone() (*loggerConfig, *wrapperChain) {
+	this.lock()
+	defer this.unlock()
+	var shared *wrapperChain
+	if p := this.proxyHandler(); p != nil {
+		shared = p.shared
+	}
+	return this.snapshotConfigLocked(), shared
+}
+
+func (this *Logger) prepareMutate(mutate func()) (*loggerConfig, []*Logger) {
+	var ownerCfg *loggerConfig
+	if owner := this.currentOwner(); owner != nil {
+		ownerCfg = owner.snapshotConfig()
+	}
+
+	this.lock()
+	if this.owner != nil {
+		this.output = ownerCfg.output
+		this.handlerFunc = ownerCfg.handlerFunc
+		this.options = ownerCfg.options
+		this.color = ownerCfg.color
+		this.format = ownerCfg.format
+		this.formatSet = ownerCfg.formatSet
+		this.owner = nil
+		if p := this.proxyHandler(); p != nil {
+			p.base.Store(newBaseHolder(p.base.Load().snapshot().handler, 0))
+		}
+	}
+	mutate()
+	this.configGen++
+	cfg := this.snapshotConfigLocked()
+	tracked := slices.Clone(this.tracked)
+	this.unlock()
+	return cfg, tracked
 }
 
 // WrapHandler registers a wrapper function to decorate the underlying slog.Handler
@@ -119,100 +214,112 @@ func (this *Logger) WrapHandler(wrapper func(slog.Handler) slog.Handler) {
 	}
 }
 
-func (this *Logger) cloneLocked() *Logger {
-	var shared *wrapperChain
-	if p := this.proxyHandler(); p != nil {
-		shared = p.shared
-	}
-	child := &Logger{
-		mu:          &sync.Mutex{},
-		output:      this.output,
-		handlerFunc: this.handlerFunc,
-		options:     this.cloneOptions(),
-		format:      this.format,
-		formatSet:   this.formatSet,
-		color:       cloneBoolPtr(this.color),
-	}
-	handler := child.handlerFunc(child.output, child.options)
-	handler = child.applyHandlerSettingsLocked(handler)
-	child.Logger = slog.New(newProxyHandler(newBaseHolder(handler), shared))
-	return child
-}
-
 // Clone creates a duplicate copy of the Logger with independent configuration.
 func (this *Logger) Clone() *Logger {
-	this.lock()
-	defer this.unlock()
-	return this.cloneLocked()
+	src := this
+	if owner := this.currentOwner(); owner != nil {
+		src = owner
+	}
+	cfg, shared := src.snapshotForClone()
+	handler := buildHandler(cfg)
+	return &Logger{
+		Logger:      slog.New(newProxyHandler(newBaseHolder(handler, 1), shared)),
+		mu:          &sync.Mutex{},
+		output:      cfg.output,
+		handlerFunc: cfg.handlerFunc,
+		options:     cfg.options,
+		color:       cfg.color,
+		format:      cfg.format,
+		formatSet:   cfg.formatSet,
+		configGen:   1,
+	}
 }
 
 // CloneTracked creates a duplicate copy of the Logger that remains tracked by the
 // parent for output and non-overridden log level propagation.
 func (this *Logger) CloneTracked() *Logger {
+	cfg, shared := this.snapshotForClone()
+	handler := buildHandler(cfg)
+	child := &Logger{
+		Logger:        slog.New(newProxyHandler(newBaseHolder(handler, 1), shared)),
+		mu:            &sync.Mutex{},
+		output:        cfg.output,
+		handlerFunc:   cfg.handlerFunc,
+		options:       cfg.options,
+		color:         cfg.color,
+		format:        cfg.format,
+		formatSet:     cfg.formatSet,
+		configGen:     1,
+		lastOutputGen: cfg.outputGen,
+		lastLevelGen:  cfg.levelGen,
+		lastSyncGen:   cfg.configGen,
+	}
+
 	this.lock()
-	defer this.unlock()
-	child := this.cloneLocked()
 	this.tracked = append(this.tracked, child)
+	stale := this.configGen != cfg.configGen
+	this.unlock()
+
+	if stale {
+		child.SyncFrom(this, nil)
+	}
 	return child
 }
 
-func (this *Logger) snapshotConfig() loggerConfig {
+// Untrack removes child from this Logger's tracked children list.
+func (this *Logger) Untrack(child *Logger) {
 	this.lock()
 	defer this.unlock()
-	return loggerConfig{
-		output:      this.output,
-		handlerFunc: this.handlerFunc,
-		options:     this.cloneOptions(),
-		color:       cloneBoolPtr(this.color),
-		format:      this.format,
-		formatSet:   this.formatSet,
-	}
+	this.tracked = slices.DeleteFunc(this.tracked, func(c *Logger) bool {
+		return c == child
+	})
 }
 
 // SyncFrom copies handler, output, format, color, and options from src and updates
 // this Logger's underlying handler in place. When levelOverride is non-nil, it is used
 // as this Logger's level and marks the level as overridden; otherwise src's level is used.
+// Generation checks ensure stale snapshots cannot overwrite newer parent updates.
 func (this *Logger) SyncFrom(src *Logger, levelOverride *slog.Level) {
-	cfg := src.snapshotConfig()
+	this.applySyncedConfig(src.snapshotConfig(), levelOverride)
+}
 
+func (this *Logger) applySyncedConfig(cfg *loggerConfig, levelOverride *slog.Level) {
 	this.lock()
-	defer this.unlock()
-	this.output = cfg.output
+	if cfg.configGen < this.lastSyncGen {
+		this.unlock()
+		return
+	}
+	this.lastSyncGen = cfg.configGen
+
+	prevLevel := this.options.Level
 	this.handlerFunc = cfg.handlerFunc
 	this.options = cfg.options
 	this.color = cfg.color
 	this.format = cfg.format
 	this.formatSet = cfg.formatSet
+
+	if cfg.outputGen >= this.lastOutputGen {
+		this.output = cfg.output
+		this.lastOutputGen = cfg.outputGen
+	}
+
 	if levelOverride != nil {
 		this.options.Level = *levelOverride
 		this.levelOverridden = true
 	} else {
 		this.levelOverridden = false
+		if cfg.levelGen < this.lastLevelGen {
+			this.options.Level = prevLevel
+		} else {
+			this.lastLevelGen = cfg.levelGen
+		}
 	}
-	this.rebuildHandlerLocked()
-}
 
-// applyHandlerSettingsLocked applies format, level, and color configurations to the target handler.
-func (this *Logger) applyHandlerSettingsLocked(handler slog.Handler) slog.Handler {
-	if this.formatSet {
-		if h, ok := handler.(interface{ SetFormat(string) }); ok {
-			h.SetFormat(this.format)
-		}
-	}
-	if this.color != nil {
-		if h, ok := handler.(interface{ SetColor(bool) }); ok {
-			h.SetColor(*this.color)
-		}
-	} else {
-		switch h := handler.(type) {
-		case interface{ EnableColor() }:
-			h.EnableColor()
-		case interface{ SetColor(bool) }:
-			h.SetColor(isTerminal(this.output))
-		default:
-		}
-	}
-	return handler
+	this.configGen++
+	childCfg := this.snapshotConfigLocked()
+	this.unlock()
+
+	this.publishConfig(childCfg)
 }
 
 // getFramePointer captures the program counter of the calling stack frame skipping the requested depth.
@@ -247,78 +354,98 @@ func (this *Logger) log(ctx context.Context, level slog.Level, msg string, args 
 
 // AddSource enables source file and line number reporting in log outputs.
 func (this *Logger) AddSource() {
-	this.lock()
-	defer this.unlock()
-	this.options.AddSource = true
-	this.rebuildHandlerLocked()
+	cfg, _ := this.prepareMutate(func() {
+		this.options.AddSource = true
+	})
+	this.publishConfig(cfg)
 }
 
 // SetHandler configures a new handler factory function and rebuilds the underlying slog.Logger.
 func (this *Logger) SetHandler(handlerFunc func(io.Writer, *slog.HandlerOptions) slog.Handler) {
-	this.lock()
-	defer this.unlock()
-	this.handlerFunc = handlerFunc
-	this.rebuildHandlerLocked()
+	cfg, _ := this.prepareMutate(func() {
+		this.handlerFunc = handlerFunc
+	})
+	this.publishConfig(cfg)
 }
 
 // SetLogLevel sets the minimum logging level required to emit records.
 func (this *Logger) SetLogLevel(level slog.Level) {
-	this.lock()
-	this.options.Level = level
-	this.levelOverridden = true
-	this.rebuildHandlerLocked()
-	tracked := slices.Clone(this.tracked)
-	this.unlock()
+	cfg, tracked := this.prepareMutate(func() {
+		this.options.Level = level
+		this.levelOverridden = true
+		this.levelGen++
+	})
+	this.publishConfig(cfg)
 
 	for _, child := range tracked {
-		child.syncLogLevelFromParent(level)
+		child.syncLogLevelFromParent(level, cfg.levelGen)
 	}
 }
 
-func (this *Logger) syncLogLevelFromParent(level slog.Level) {
+func (this *Logger) syncLogLevelFromParent(level slog.Level, levelGen uint64) {
 	this.lock()
-	defer this.unlock()
-	if this.levelOverridden {
+	if this.levelOverridden || levelGen < this.lastLevelGen {
+		this.unlock()
 		return
 	}
 	this.options.Level = level
-	this.rebuildHandlerLocked()
+	this.lastLevelGen = levelGen
+	this.configGen++
+	cfg := this.snapshotConfigLocked()
+	this.unlock()
+
+	this.publishConfig(cfg)
 }
 
 // SetOutput redirects logging output to the specified io.Writer.
 func (this *Logger) SetOutput(output io.Writer) {
-	this.lock()
-	this.output = output
-	this.rebuildHandlerLocked()
-	tracked := slices.Clone(this.tracked)
-	this.unlock()
+	cfg, tracked := this.prepareMutate(func() {
+		this.output = output
+		this.outputGen++
+	})
+	this.publishConfig(cfg)
 
 	for _, child := range tracked {
-		child.SetOutput(output)
+		child.syncOutputFromParent(output, cfg.outputGen)
 	}
+}
+
+func (this *Logger) syncOutputFromParent(output io.Writer, outputGen uint64) {
+	this.lock()
+	if outputGen < this.lastOutputGen {
+		this.unlock()
+		return
+	}
+	this.output = output
+	this.lastOutputGen = outputGen
+	this.configGen++
+	cfg := this.snapshotConfigLocked()
+	this.unlock()
+
+	this.publishConfig(cfg)
 }
 
 func (this *Logger) rawHandler() slog.Handler {
 	if p := this.proxyHandler(); p != nil {
-		return p.base.snapshot().handler
+		return p.base.Load().snapshot().handler
 	}
 	return nil
 }
 
 // SetFormat configures the pattern layout format on the underlying handler if supported.
 func (this *Logger) SetFormat(format string) {
-	this.lock()
-	defer this.unlock()
-	this.format = format
-	this.formatSet = true
-	if h, ok := this.rawHandler().(interface{ SetFormat(string) }); ok {
-		h.SetFormat(format)
-		this.proxyHandler().base.bump()
-	}
+	cfg, _ := this.prepareMutate(func() {
+		this.format = format
+		this.formatSet = true
+	})
+	this.publishConfig(cfg)
 }
 
 // GetFormat returns the currently configured pattern layout format string.
 func (this *Logger) GetFormat() string {
+	if owner := this.currentOwner(); owner != nil {
+		return owner.GetFormat()
+	}
 	this.lock()
 	defer this.unlock()
 	if h, ok := this.rawHandler().(interface{ GetFormat() string }); ok {
@@ -329,33 +456,25 @@ func (this *Logger) GetFormat() string {
 
 // SetColor explicitly forces ANSI color output on or off.
 func (this *Logger) SetColor(enabled bool) {
-	this.lock()
-	defer this.unlock()
-	this.color = &enabled
-	if h, ok := this.rawHandler().(interface{ SetColor(bool) }); ok {
-		h.SetColor(enabled)
-		this.proxyHandler().base.bump()
-	}
+	cfg, _ := this.prepareMutate(func() {
+		this.color = &enabled
+	})
+	this.publishConfig(cfg)
 }
 
 // EnableColor sets ANSI color output to automatic detection based on terminal capability.
 func (this *Logger) EnableColor() {
-	this.lock()
-	defer this.unlock()
-	this.color = nil
-	switch h := this.rawHandler().(type) {
-	case interface{ EnableColor() }:
-		h.EnableColor()
-		this.proxyHandler().base.bump()
-	case interface{ SetColor(bool) }:
-		h.SetColor(isTerminal(this.output))
-		this.proxyHandler().base.bump()
-	default:
-	}
+	cfg, _ := this.prepareMutate(func() {
+		this.color = nil
+	})
+	this.publishConfig(cfg)
 }
 
 // IsColor reports whether ANSI color output is enabled.
 func (this *Logger) IsColor() bool {
+	if owner := this.currentOwner(); owner != nil {
+		return owner.IsColor()
+	}
 	this.lock()
 	defer this.unlock()
 	if h, ok := this.rawHandler().(interface{ IsColor() bool }); ok {
@@ -370,17 +489,16 @@ func (this *Logger) IsColor() bool {
 // Reset restores the logger to its default handler, format, and color mode
 // while preserving the logger's output and handler options, including the configured log level.
 func (this *Logger) Reset() {
-	this.lock()
-	defer this.unlock()
-	this.format = ""
-	this.formatSet = false
-	this.color = nil
-	this.handlerFunc = defaultHandlerfunc
-	if p := this.proxyHandler(); p != nil && p.shared != nil {
-		p.shared.clear()
-	}
-	handler := this.handlerFunc(this.output, this.cloneOptions())
-	this.setEffectiveHandlerLocked(handler)
+	cfg, _ := this.prepareMutate(func() {
+		this.format = ""
+		this.formatSet = false
+		this.color = nil
+		this.handlerFunc = defaultHandlerfunc
+		if p := this.proxyHandler(); p != nil && p.shared != nil {
+			p.shared.clear()
+		}
+	})
+	this.publishConfig(cfg)
 }
 
 // Fatal logs a message at LevelFatal using context.Background().
@@ -411,37 +529,40 @@ func (this *Logger) Printf(format string, v ...any) {
 // With returns a new Logger that includes the given attributes in each subsequent log output.
 func (this *Logger) With(args ...any) *Logger {
 	this.lock()
-	defer this.unlock()
+	lg := this.Logger
+	owner := this.owner
+	if owner == nil {
+		owner = this
+	}
+	this.unlock()
 	return &Logger{
-		Logger:      this.Logger.With(args...),
-		mu:          &sync.Mutex{},
-		output:      this.output,
-		handlerFunc: this.handlerFunc,
-		options:     this.cloneOptions(),
-		color:       cloneBoolPtr(this.color),
-		format:      this.format,
-		formatSet:   this.formatSet,
+		Logger: lg.With(args...),
+		mu:     &sync.Mutex{},
+		owner:  owner,
 	}
 }
 
 // WithGroup returns a new Logger that starts a group with the given name.
 func (this *Logger) WithGroup(name string) *Logger {
 	this.lock()
-	defer this.unlock()
+	lg := this.Logger
+	owner := this.owner
+	if owner == nil {
+		owner = this
+	}
+	this.unlock()
 	return &Logger{
-		Logger:      this.Logger.WithGroup(name),
-		mu:          &sync.Mutex{},
-		output:      this.output,
-		handlerFunc: this.handlerFunc,
-		options:     this.cloneOptions(),
-		color:       cloneBoolPtr(this.color),
-		format:      this.format,
-		formatSet:   this.formatSet,
+		Logger: lg.WithGroup(name),
+		mu:     &sync.Mutex{},
+		owner:  owner,
 	}
 }
 
 // GetHandlerOptions returns a copy of the underlying slog.HandlerOptions.
 func (this *Logger) GetHandlerOptions() slog.HandlerOptions {
+	if owner := this.currentOwner(); owner != nil {
+		return owner.GetHandlerOptions()
+	}
 	this.lock()
 	defer this.unlock()
 	if this.options == nil {
@@ -455,11 +576,11 @@ func (this *Logger) SetHandlerOptions(options *slog.HandlerOptions) {
 	if options == nil {
 		options = &slog.HandlerOptions{}
 	}
-	this.lock()
-	defer this.unlock()
-	this.options = options
-	this.levelOverridden = options.Level != nil
-	this.rebuildHandlerLocked()
+	cfg, _ := this.prepareMutate(func() {
+		this.options = options
+		this.levelOverridden = options.Level != nil
+	})
+	this.publishConfig(cfg)
 }
 
 // cloneOptions returns a copy of the logger's HandlerOptions.
