@@ -2,6 +2,7 @@ SHELL := /usr/bin/env bash
 .SHELLFLAGS := -eu -o pipefail -c
 .DEFAULT_GOAL := help
 .NOTPARALLEL:
+unexport CDPATH
 
 GO                  ?= go
 GOLANGCI_LINT       ?= golangci-lint
@@ -79,10 +80,14 @@ lint: ## Run golangci-lint linters configured in .golangci.yml
 
 .PHONY: test
 test: ## Run Ginkgo test suites with race detector and exact 100% statement coverage
-	@rm -f -- "$(COVERPROFILE)"
-	$(GINKGO) run $(GINKGO_FLAGS) --coverprofile="$(COVERPROFILE)" ./...
-	@test -f "$(COVERPROFILE)" || { echo "Error: $(COVERPROFILE) was not generated" >&2; exit 1; }
-	@awk -f scripts/check-coverage.awk "$(COVERPROFILE)" >&2
+	@cov_dir=$$(dirname -- "$(COVERPROFILE)"); \
+	cov_file=$$(basename -- "$(COVERPROFILE)"); \
+	mkdir -p -- "$$cov_dir"; \
+	abs_cov_dir=$$(CDPATH= cd -- "$$cov_dir" && pwd); \
+	rm -f -- "$(COVERPROFILE)"; \
+	$(GINKGO) run $(GINKGO_FLAGS) --output-dir="$$abs_cov_dir" --coverprofile="$$cov_file" ./...; \
+	test -f "$(COVERPROFILE)" || { echo "Error: $(COVERPROFILE) was not generated" >&2; exit 1; }; \
+	awk -f scripts/check-coverage.awk "$(COVERPROFILE)" >&2
 
 .PHONY: build-check
 build-check: ## Cross-compile (linux/darwin/windows, CGO_ENABLED=0), run no-CGO container tests, and compile benchmarks
@@ -119,8 +124,12 @@ benchmark: ## Run opt-in Ginkgo/gmeasure benchmarks
 coverage: ## Display per-function and total coverage report (regenerates if stale)
 	@if [ ! -f "$(COVERPROFILE)" ] || [ -n "$$(find . -path './.git' -prune -o -path './docs' -prune -o -type f \( -name '*.go' -o -name 'go.mod' -o -name 'go.sum' \) -newer "$(COVERPROFILE)" -print -quit)" ]; then \
 		echo "Generating fresh $(COVERPROFILE)..." >&2; \
+		cov_dir=$$(dirname -- "$(COVERPROFILE)"); \
+		cov_file=$$(basename -- "$(COVERPROFILE)"); \
+		mkdir -p -- "$$cov_dir"; \
+		abs_cov_dir=$$(CDPATH= cd -- "$$cov_dir" && pwd); \
 		rm -f -- "$(COVERPROFILE)"; \
-		$(GINKGO) run --coverprofile="$(COVERPROFILE)" ./...; \
+		$(GINKGO) run --output-dir="$$abs_cov_dir" --coverprofile="$$cov_file" ./...; \
 	fi
 	$(GO) tool cover -func="$(COVERPROFILE)"
 
