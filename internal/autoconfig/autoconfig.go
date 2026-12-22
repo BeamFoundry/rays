@@ -9,15 +9,15 @@ import (
 	. "github.com/BeamFoundry/rays/pkg/tx"
 )
 
-// TransactionConfiguration provides default transaction Beams such as [TransactionManager].
-type TransactionConfiguration struct {
-	Configuration
-}
-
 // FS contains the embedded default YAML configuration files for Rays.
 //
 //go:embed config
 var FS embed.FS
+
+// TransactionConfiguration provides default transaction Beams such as [TransactionManager].
+type TransactionConfiguration struct {
+	Configuration
+}
 
 var _, _ = any(&TransactionConfiguration{}).(Stereotype)
 
