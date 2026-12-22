@@ -328,6 +328,8 @@ type ContainerConfiguration interface {
 	LoggerForPackage(pkg string) Logging
 
 	// SetLoggingHandler() lets define a different log handler, override the current log mecanism.
+	// The factory replaces the active handler; do not wrap a previously captured Logger().Handler()
+	// (which is a live proxy). Use [ContainerConfiguration.WrapLoggingHandler] to decorate handlers.
 	SetLoggingHandler(handler func(io.Writer, *slog.HandlerOptions) slog.Handler)
 
 	// WrapLoggingHandler() registers a wrapper function to decorate the active [slog.Handler].

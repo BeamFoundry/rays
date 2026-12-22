@@ -137,7 +137,9 @@ func (this *Logger) proxyHandler() *proxyHandler {
 	return nil
 }
 
-// Handler returns the live slog.Handler for this Logger.
+// Handler returns the live slog.Handler proxy for this Logger.
+// To decorate the active handler, use WrapHandler rather than wrapping a
+// captured Handler() inside SetHandler.
 func (this *Logger) Handler() slog.Handler {
 	if this.Logger == nil {
 		return nil
