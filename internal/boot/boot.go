@@ -8,6 +8,7 @@ import (
 	"maps"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -38,6 +39,7 @@ type BootLoader struct {
 	handler                func(io.Writer, *slog.HandlerOptions) slog.Handler
 	logger                 *logger.Logger
 	scheduler              *scheduler.Scheduler
+	packageLoggers         map[string]*logger.Logger
 	loggers                []string
 	lock                   sync.Mutex
 	booted                 atomic.Int32
@@ -74,6 +76,7 @@ func NewBootLoader() *BootLoader {
 		localizer:           defaultLocalization.localizer,
 		logger:              quietLogger,
 		scheduler:           defaultScheduler,
+		packageLoggers:      make(map[string]*logger.Logger),
 		loggers:             []string{},
 	}
 }
@@ -201,6 +204,7 @@ func (this *BootLoader) Boot() Error {
 		}
 	}
 	this.logger.SetDefault()
+	this.syncPackageLoggers()
 
 	// 3. Initializing localization properties ("rays.locale" and "rays.localization")
 	var defaultLocale Locale
@@ -266,6 +270,54 @@ func (this *BootLoader) Logger() Logging {
 	return &logging{this.logger}
 }
 
+// LoggerForPackage returns a live core.Logging instance associated with the given Go
+// package path. Safe to call before Boot() (e.g. from init()); its handler, output, and
+// level are automatically synchronized when the BootLoader boots or resets.
+func (this *BootLoader) LoggerForPackage(pkg string) Logging {
+	pkg = strings.TrimRight(strings.TrimSpace(pkg), "/")
+	if pkg == "" {
+		return this.Logger()
+	}
+
+	this.lock.Lock()
+	defer this.lock.Unlock()
+
+	if lg, ok := this.packageLoggers[pkg]; ok {
+		return &logging{lg}
+	}
+
+	lg := this.logger.CloneTracked()
+	if lvl, ok := this.matchPackageLevel(pkg); ok {
+		lg.SetLogLevel(lvl.Level())
+	}
+	this.packageLoggers[pkg] = lg
+	return &logging{lg}
+}
+
+func (this *BootLoader) matchPackageLevel(pkg string) (LogLevel, bool) {
+	if this.loggingProperties == nil {
+		return LogLevel{}, false
+	}
+	for _, level := range this.loggers {
+		if (!String(level).EndsWith("/") || !String(pkg).StartsWith(level)) && pkg != level {
+			continue
+		}
+		return this.loggingProperties.MapLevels()[level], true
+	}
+	return LogLevel{}, false
+}
+
+func (this *BootLoader) syncPackageLoggers() {
+	for pkg, lg := range this.packageLoggers {
+		var levelOverride *slog.Level
+		if lvl, ok := this.matchPackageLevel(pkg); ok {
+			l := lvl.Level()
+			levelOverride = &l
+		}
+		lg.SyncFrom(this.logger, levelOverride)
+	}
+}
+
 // LoggerForClass returns a specialized core.Logging instance configured for the package
 // or type of the provided struct pointer, respecting package-specific log level overrides.
 func (this *BootLoader) LoggerForClass(class any) Logging {
@@ -321,6 +373,8 @@ func (this *BootLoader) matchLogLevel(types ...reflect.Type) (LogLevel, bool) {
 // LoggerForType returns a specialized core.Logging instance configured for the provided
 // reflect.Type, applying the most specific log level override defined for its package path or type.
 func (this *BootLoader) LoggerForType(rtype reflect.Type) Logging {
+	this.lock.Lock()
+	defer this.lock.Unlock()
 	if logLevel, ok := this.matchLogLevel(rtype); ok {
 		this.logger.Trace("Creating specific new logger", "type", rtype.String())
 		lg := this.logger.Clone()
@@ -333,6 +387,8 @@ func (this *BootLoader) LoggerForType(rtype reflect.Type) Logging {
 // LoggerForTypes returns a specialized core.Logging instance configured for the first
 // matching reflect.Type among candidate types, applying the most specific log level override.
 func (this *BootLoader) LoggerForTypes(types ...reflect.Type) Logging {
+	this.lock.Lock()
+	defer this.lock.Unlock()
 	if logLevel, ok := this.matchLogLevel(types...); ok {
 		this.logger.Trace("Creating specific new logger for types")
 		lg := this.logger.Clone()
@@ -364,6 +420,7 @@ func (this *BootLoader) Reset() {
 	this.logger.Reset()
 	this.logger.SetLogLevel(slog.LevelError)
 	this.logger.SetDefault()
+	this.syncPackageLoggers()
 	this.SetLogger(this.logger)
 
 	defaultLocalization := newDefaultLocalization()

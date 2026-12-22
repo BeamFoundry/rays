@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"strconv"
 	"sync"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -190,7 +191,191 @@ var _ = Describe("Logger WrapHandler proxy", func() {
 		Expect(out).To(ContainSubstring("top=resolved-1"))
 		Expect(out).To(ContainSubstring("nested.inner=resolved-2"))
 	})
+
+	It("keeps captured and derived slog.Handler live across in-place reconfigurations", func() {
+		var buf1, buf2 bytes.Buffer
+		lg := logger.NewLogger()
+		lg.SetOutput(&buf1)
+		lg.SetColor(false)
+
+		captured := lg.Handler()
+		derived := captured.WithAttrs([]slog.Attr{slog.String("pkg", "gorm")}).WithGroup("sql")
+		derivedLogger := slog.New(derived)
+
+		// SetOutput updates captured and derived handlers in place
+		lg.SetOutput(&buf2)
+		derivedLogger.Info("after-output", "op", "select")
+		Expect(buf1.String()).To(BeEmpty())
+		Expect(buf2.String()).To(ContainSubstring("after-output"))
+		Expect(buf2.String()).To(ContainSubstring("pkg=gorm"))
+		Expect(buf2.String()).To(ContainSubstring("sql.op=select"))
+
+		// SetLogLevel filters on captured/derived handlers in place
+		buf2.Reset()
+		lg.SetLogLevel(slog.LevelWarn)
+		Expect(derived.Enabled(context.Background(), slog.LevelInfo)).To(BeFalse())
+		Expect(derived.Enabled(context.Background(), slog.LevelWarn)).To(BeTrue())
+		derivedLogger.Info("filtered-info")
+		derivedLogger.Warn("allowed-warn")
+		Expect(buf2.String()).NotTo(ContainSubstring("filtered-info"))
+		Expect(buf2.String()).To(ContainSubstring("allowed-warn"))
+
+		// SetFormat bumps base version so derived handlers rebuild with the new format
+		buf2.Reset()
+		lg.SetFormat("%level(%v)|%msg(%v)")
+		derivedLogger.Warn("formatted-msg")
+		Expect(buf2.String()).To(Equal("WARN|formatted-msg\n"))
+
+		// SetColor and EnableColor bump base version on derived handlers
+		buf2.Reset()
+		lg.SetFormat("%clr(%level(%v)) %msg(%v)")
+		lg.SetColor(true)
+		derivedLogger.Warn("colored-msg")
+		Expect(buf2.String()).To(ContainSubstring("\x1b["))
+		buf2.Reset()
+		lg.EnableColor()
+		derivedLogger.Warn("auto-color-msg")
+		Expect(buf2.String()).NotTo(ContainSubstring("\x1b["))
+
+		// SetHandler swaps handler factory in place
+		buf2.Reset()
+		lg.SetHandler(func(w io.Writer, opts *slog.HandlerOptions) slog.Handler {
+			return slog.NewJSONHandler(w, opts)
+		})
+		derivedLogger.Warn("json-msg", "rows", 3)
+		Expect(buf2.String()).To(ContainSubstring(`"msg":"json-msg"`))
+		Expect(buf2.String()).To(ContainSubstring(`"pkg":"gorm"`))
+
+		// AddSource updates handler options in place
+		buf2.Reset()
+		lg.SetHandlerOptions(&slog.HandlerOptions{Level: slog.LevelWarn, AddSource: false})
+		lg.AddSource()
+		derivedLogger.Warn("with-source")
+		Expect(buf2.String()).To(ContainSubstring(`"source":`))
+
+		// WrapHandler and Reset apply to captured/derived handlers in place
+		var mu sync.Mutex
+		var seen []string
+		lg.WrapHandler(func(next slog.Handler) slog.Handler {
+			return newSpyHandler(next, "wrap", &seen, &mu)
+		})
+		derivedLogger.Warn("wrapped-msg")
+		Expect(seen).To(Equal([]string{"wrap:wrapped-msg"}))
+
+		buf2.Reset()
+		seen = nil
+		lg.Reset()
+		derivedLogger.Warn("after-reset")
+		Expect(seen).To(BeEmpty())
+		Expect(buf2.String()).To(ContainSubstring("after-reset"))
+		Expect(buf2.String()).NotTo(ContainSubstring(`"msg":`))
+	})
+
+	It("propagates SetOutput and non-overridden SetLogLevel to CloneTracked children and supports SyncFrom", func() {
+		var buf1, buf2 bytes.Buffer
+		root := logger.NewLogger()
+		root.SetOutput(&buf1)
+		root.SetColor(false)
+		root.SetLogLevel(slog.LevelError)
+
+		tracked := root.CloneTracked()
+		trackedHandler := tracked.Handler()
+
+		// Root SetOutput and SetLogLevel propagate to non-overridden tracked child
+		root.SetOutput(&buf2)
+		root.SetLogLevel(slog.LevelDebug)
+		Expect(trackedHandler.Enabled(context.Background(), slog.LevelDebug)).To(BeTrue())
+		slog.New(trackedHandler).Debug("propagated-debug")
+		Expect(buf1.String()).To(BeEmpty())
+		Expect(buf2.String()).To(ContainSubstring("propagated-debug"))
+
+		// Child-specific SetLogLevel marks level as overridden so root SetLogLevel does not overwrite it
+		tracked.SetLogLevel(slog.LevelWarn)
+		root.SetLogLevel(slog.LevelInfo)
+		Expect(trackedHandler.Enabled(context.Background(), slog.LevelInfo)).To(BeFalse())
+		Expect(trackedHandler.Enabled(context.Background(), slog.LevelWarn)).To(BeTrue())
+
+		// SyncFrom with override copies root handler/output and locks child level
+		buf2.Reset()
+		root.SetHandler(func(w io.Writer, opts *slog.HandlerOptions) slog.Handler {
+			return slog.NewJSONHandler(w, opts)
+		})
+		override := slog.LevelError
+		tracked.SyncFrom(root, &override)
+		Expect(trackedHandler.Enabled(context.Background(), slog.LevelWarn)).To(BeFalse())
+		Expect(trackedHandler.Enabled(context.Background(), slog.LevelError)).To(BeTrue())
+		slog.New(trackedHandler).Error("synced-override")
+		Expect(buf2.String()).To(ContainSubstring(`"msg":"synced-override"`))
+
+		// SyncFrom with nil override clears override and restores root level propagation
+		tracked.SyncFrom(root, nil)
+		Expect(trackedHandler.Enabled(context.Background(), slog.LevelInfo)).To(BeTrue())
+		root.SetLogLevel(slog.LevelDebug)
+		Expect(trackedHandler.Enabled(context.Background(), slog.LevelDebug)).To(BeTrue())
+	})
+
+	It("is race-free under concurrent logging and reconfiguration", func() {
+		buf := &syncBuffer{}
+		root := logger.NewLogger()
+		root.SetOutput(buf)
+		root.SetColor(false)
+
+		child := root.CloneTracked()
+		captured := slog.New(child.Handler().WithAttrs([]slog.Attr{slog.String("k", "v")}))
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+
+		for i := range 8 {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				for j := range 25 {
+					captured.Info("msg", "worker", idx, "iter", j)
+					child.With("w", idx).Debug("with-msg")
+					_ = child.GetFormat()
+					_ = child.IsColor()
+					_ = child.GetHandlerOptions()
+				}
+			}(i)
+		}
+
+		wg.Go(func() {
+			<-start
+			for j := range 15 {
+				root.SetOutput(buf)
+				if j%2 == 0 {
+					root.SetLogLevel(slog.LevelDebug)
+					root.SetFormat("%level(%v) %msg(%v)")
+					lvl := slog.LevelInfo
+					child.SyncFrom(root, &lvl)
+				} else {
+					root.SetLogLevel(slog.LevelInfo)
+					root.SetColor(false)
+					child.SyncFrom(root, nil)
+				}
+				root.WrapHandler(func(next slog.Handler) slog.Handler { return next })
+				time.Sleep(time.Millisecond)
+			}
+		})
+
+		close(start)
+		wg.Wait()
+	})
 })
+
+type syncBuffer struct {
+	buf bytes.Buffer
+	mu  sync.Mutex
+}
+
+func (this *syncBuffer) Write(p []byte) (int, error) {
+	this.mu.Lock()
+	defer this.mu.Unlock()
+	//nolint:wrapcheck // Test io.Writer helper
+	return this.buf.Write(p)
+}
 
 type countingValuer struct {
 	calls *int

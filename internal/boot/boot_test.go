@@ -2,6 +2,7 @@ package boot_test
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -297,7 +298,9 @@ var _ = Describe("BootLoader", func() {
 		bl.Reset()
 		Expect(bl.LoggingProperties()).To(BeNil())
 		Expect(bl.SchedulerProperties()).To(BeNil())
-		Expect(slog.Default()).NotTo(Equal(bootedDefault))
+		Expect(slog.Default()).To(Equal(bootedDefault))
+		Expect(slog.Default().Enabled(context.Background(), slog.LevelInfo)).To(BeFalse())
+		Expect(slog.Default().Enabled(context.Background(), slog.LevelError)).To(BeTrue())
 		Expect(services.Get().Scheduler).NotTo(Equal(bootedRegistryScheduler))
 		Expect(bl.Scheduler().PoolSize()).To(Equal(scheduler.DefaultPoolSize))
 		Expect(services.Get().Scheduler.PoolSize()).To(Equal(scheduler.DefaultPoolSize))
@@ -889,6 +892,94 @@ var _ = Describe("BootLoader", func() {
 				boot.Locale("en"): boot.ValidationTranslationFunction("123"),
 			}))
 			Expect(err).To(HaveOccurred())
+		})
+	})
+
+	Context("LoggerForPackage", func() {
+		It("synchronizes package loggers registered before Boot across SetOutput, Boot, WrapLoggingHandler, and Reset", func() {
+			// Empty/whitespace/slash-only package paths fall back to the root logger
+			Expect(bl.LoggerForPackage("").Handler()).To(Equal(bl.Logger().Handler()))
+			Expect(bl.LoggerForPackage("  /  ").Handler()).To(Equal(bl.Logger().Handler()))
+
+			// Register package loggers before Boot (simulating init())
+			gormLg := bl.LoggerForPackage("  gorm.io/gorm/  ")
+			Expect(bl.LoggerForPackage("gorm.io/gorm").Handler()).To(Equal(gormLg.Handler()))
+			gormHandler := gormLg.Handler()
+			derivedGorm := slog.New(gormHandler.WithAttrs([]slog.Attr{slog.String("source", "gorm")}))
+
+			prefixLg := bl.LoggerForPackage("gorm.io/driver/sqlite")
+			prefixHandler := prefixLg.Handler()
+
+			unmatchedLg := bl.LoggerForPackage("example.com/unmatched")
+			unmatchedHandler := unmatchedLg.Handler()
+
+			// SetOutput and SetLogLevel on root logger apply immediately before Boot()
+			var buf bytes.Buffer
+			services.Get().Logger.SetOutput(&buf)
+			services.Get().Logger.SetLogLevel(slog.LevelDebug)
+			derivedGorm.Debug("pre-boot-debug")
+			Expect(buf.String()).To(ContainSubstring("pre-boot-debug"))
+			Expect(buf.String()).To(ContainSubstring("source=gorm"))
+
+			// Boot with JSON handler, root INFO level, exact WARN for gorm.io/gorm, prefix DEBUG for gorm.io/
+			buf.Reset()
+			Expect(bl.LoadConfigAt(map[string]any{
+				"level":   "INFO",
+				"handler": "JSON",
+				"color":   "OFF",
+				"loggers": map[string]any{
+					"gorm.io/":     "DEBUG",
+					"gorm.io/gorm": "WARN",
+				},
+			}, "rays.logging")).NotTo(HaveOccurred())
+			Expect(bl.Boot()).NotTo(HaveOccurred())
+
+			Expect(gormHandler.Enabled(context.Background(), slog.LevelInfo)).To(BeFalse())
+			Expect(gormHandler.Enabled(context.Background(), slog.LevelWarn)).To(BeTrue())
+			Expect(prefixHandler.Enabled(context.Background(), slog.LevelDebug)).To(BeTrue())
+			Expect(unmatchedHandler.Enabled(context.Background(), slog.LevelDebug)).To(BeFalse())
+			Expect(unmatchedHandler.Enabled(context.Background(), slog.LevelInfo)).To(BeTrue())
+
+			derivedGorm.Info("dropped-info")
+			derivedGorm.Warn("booted-warn")
+			Expect(buf.String()).NotTo(ContainSubstring("dropped-info"))
+			Expect(buf.String()).To(ContainSubstring(`"msg":"booted-warn"`))
+			Expect(buf.String()).To(ContainSubstring(`"source":"gorm"`))
+
+			// WrapLoggingHandler applies to already-captured package handlers
+			var wrapHits atomic.Int32
+			bl.WrapLoggingHandler(func(next slog.Handler) slog.Handler {
+				wrapHits.Add(1)
+				return next
+			})
+			derivedGorm.Warn("after-wrap")
+			Expect(wrapHits.Load()).To(BeNumerically(">=", 1))
+
+			// LoggerForPackage called after Boot immediately applies matching overrides and is idempotent
+			lateLg := bl.LoggerForPackage("gorm.io/clause")
+			Expect(lateLg.Handler().Enabled(context.Background(), slog.LevelDebug)).To(BeTrue())
+			Expect(bl.LoggerForPackage("gorm.io/clause").Handler()).To(Equal(lateLg.Handler()))
+
+			// Reset keeps package loggers registered, clears wrappers, reverts level to ERROR, and preserves output
+			buf.Reset()
+			bl.Reset()
+			Expect(gormHandler.Enabled(context.Background(), slog.LevelWarn)).To(BeFalse())
+			Expect(gormHandler.Enabled(context.Background(), slog.LevelError)).To(BeTrue())
+			derivedGorm.Error("after-reset-error")
+			Expect(buf.String()).To(ContainSubstring("after-reset-error"))
+			Expect(buf.String()).NotTo(ContainSubstring(`"msg":`))
+
+			// Second Boot picks up new configuration on the exact same captured handler
+			buf.Reset()
+			Expect(bl.LoadConfigAt(map[string]any{
+				"level":   "DEBUG",
+				"handler": "TEXT",
+				"color":   "OFF",
+			}, "rays.logging")).NotTo(HaveOccurred())
+			Expect(bl.Boot()).NotTo(HaveOccurred())
+			Expect(gormHandler.Enabled(context.Background(), slog.LevelDebug)).To(BeTrue())
+			derivedGorm.Debug("second-boot-debug")
+			Expect(buf.String()).To(ContainSubstring("second-boot-debug"))
 		})
 	})
 })

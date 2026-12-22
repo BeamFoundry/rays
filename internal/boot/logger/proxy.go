@@ -8,6 +8,51 @@ import (
 	"sync/atomic"
 )
 
+type baseSnapshot struct {
+	handler slog.Handler
+	version uint64
+}
+
+// baseHolder stores a thread-safe, versioned base slog.Handler shared between
+// a Logger's proxyHandler and all of its derived WithAttrs/WithGroup handlers.
+type baseHolder struct {
+	current atomic.Pointer[baseSnapshot]
+	mu      sync.Mutex
+}
+
+func newBaseHolder(handler slog.Handler) *baseHolder {
+	bh := &baseHolder{}
+	bh.current.Store(&baseSnapshot{
+		handler: handler,
+		version: 1,
+	})
+	return bh
+}
+
+func (this *baseHolder) set(handler slog.Handler) {
+	this.mu.Lock()
+	defer this.mu.Unlock()
+	prev := this.current.Load()
+	this.current.Store(&baseSnapshot{
+		handler: handler,
+		version: prev.version + 1,
+	})
+}
+
+func (this *baseHolder) bump() {
+	this.mu.Lock()
+	defer this.mu.Unlock()
+	prev := this.current.Load()
+	this.current.Store(&baseSnapshot{
+		handler: prev.handler,
+		version: prev.version + 1,
+	})
+}
+
+func (this *baseHolder) snapshot() *baseSnapshot {
+	return this.current.Load()
+}
+
 type wrapperSnapshot struct {
 	wrappers []func(slog.Handler) slog.Handler
 	version  uint64
@@ -86,32 +131,35 @@ func resolveAttrs(attrs []slog.Attr) []slog.Attr {
 	return resolved
 }
 
-// proxyHandler delegates to a base slog.Handler decorated by a shared wrapperChain,
-// lazily rebuilding the effective handler chain whenever new wrappers are registered.
+// proxyHandler delegates to a live baseHolder decorated by a shared wrapperChain,
+// lazily rebuilding the effective handler chain whenever the base handler or
+// registered wrappers change.
 type proxyHandler struct {
-	rootBase      slog.Handler
-	cached        slog.Handler
-	shared        *wrapperChain
-	ops           []handlerOp
-	cachedVersion uint64
-	mu            sync.RWMutex
+	cached               slog.Handler
+	base                 *baseHolder
+	shared               *wrapperChain
+	ops                  []handlerOp
+	cachedBaseVersion    uint64
+	cachedWrapperVersion uint64
+	mu                   sync.RWMutex
 }
 
-func newProxyHandler(base slog.Handler, shared *wrapperChain) *proxyHandler {
+func newProxyHandler(base *baseHolder, shared *wrapperChain) *proxyHandler {
 	if shared == nil {
 		shared = &wrapperChain{}
 	}
 	return &proxyHandler{
-		rootBase: base,
-		shared:   shared,
+		base:   base,
+		shared: shared,
 	}
 }
 
 func (this *proxyHandler) resolve() slog.Handler {
-	snap := this.shared.snapshot()
+	baseSnap := this.base.snapshot()
+	wrapSnap := this.shared.snapshot()
 
 	this.mu.RLock()
-	if this.cached != nil && this.cachedVersion == snap.version {
+	if this.cached != nil && this.cachedBaseVersion == baseSnap.version && this.cachedWrapperVersion == wrapSnap.version {
 		h := this.cached
 		this.mu.RUnlock()
 		return h
@@ -121,8 +169,11 @@ func (this *proxyHandler) resolve() slog.Handler {
 	this.mu.Lock()
 	defer this.mu.Unlock()
 
-	h := this.rootBase
-	for _, wrap := range snap.wrappers {
+	baseSnap = this.base.snapshot()
+	wrapSnap = this.shared.snapshot()
+
+	h := baseSnap.handler
+	for _, wrap := range wrapSnap.wrappers {
 		h = wrap(h)
 	}
 	for _, op := range this.ops {
@@ -133,7 +184,8 @@ func (this *proxyHandler) resolve() slog.Handler {
 		}
 	}
 	this.cached = h
-	this.cachedVersion = snap.version
+	this.cachedBaseVersion = baseSnap.version
+	this.cachedWrapperVersion = wrapSnap.version
 	return h
 }
 
@@ -158,9 +210,9 @@ func (this *proxyHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 	copy(ops, this.ops)
 	ops[len(this.ops)] = handlerOp{attrs: resolveAttrs(attrs)}
 	return &proxyHandler{
-		rootBase: this.rootBase,
-		shared:   this.shared,
-		ops:      ops,
+		base:   this.base,
+		shared: this.shared,
+		ops:    ops,
 	}
 }
 
@@ -173,8 +225,8 @@ func (this *proxyHandler) WithGroup(name string) slog.Handler {
 	copy(ops, this.ops)
 	ops[len(this.ops)] = handlerOp{group: name}
 	return &proxyHandler{
-		rootBase: this.rootBase,
-		shared:   this.shared,
-		ops:      ops,
+		base:   this.base,
+		shared: this.shared,
+		ops:    ops,
 	}
 }
