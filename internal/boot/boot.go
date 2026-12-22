@@ -32,13 +32,19 @@ type logRoutingSnapshot struct {
 }
 
 type packageLoggerEntry struct {
-	lg    *logger.Logger
-	ready chan struct{}
+	lg      *logger.Logger
+	ready   chan struct{}
+	syncing bool
+	synced  bool
 }
 
 type pendingPackageSync struct {
 	entry *packageLoggerEntry
 	pkg   string
+}
+
+type factorySyncState struct {
+	pending []pendingPackageSync
 }
 
 // BootLoader coordinates application initialization by orchestrating configuration
@@ -49,7 +55,7 @@ type BootLoader struct {
 	messageSource       i18n.MessageSource
 	messageValidator    i18n.MessageSourceValidator
 	localizer           services.Localizer
-	inHandlerFactory    routine.ThreadLocal[bool]
+	factoryState        routine.ThreadLocal[*factorySyncState]
 	*config.Config
 	localizationProperties *LocalizationProperties
 	schedulerProperties    *SchedulerProperties
@@ -58,7 +64,6 @@ type BootLoader struct {
 	scheduler              *scheduler.Scheduler
 	packageLoggers         map[string]*packageLoggerEntry
 	logRouting             atomic.Pointer[logRoutingSnapshot]
-	pendingPackageSyncs    []pendingPackageSync
 	routingEpoch           atomic.Uint64
 	lock                   sync.Mutex
 	packageLoggersMu       sync.Mutex
@@ -94,7 +99,7 @@ func NewBootLoader() *BootLoader {
 		messageSource:       defaultLocalization.source,
 		messageValidator:    defaultLocalization.validator,
 		localizer:           defaultLocalization.localizer,
-		inHandlerFactory:    routine.NewThreadLocal[bool](),
+		factoryState:        routine.NewThreadLocal[*factorySyncState](),
 		logger:              quietLogger,
 		scheduler:           defaultScheduler,
 		packageLoggers:      make(map[string]*packageLoggerEntry),
@@ -228,15 +233,11 @@ func (this *BootLoader) Boot() Error {
 			if this.handler != nil {
 				factory := this.handler
 				this.logger.SetHandler(func(w io.Writer, opts *slog.HandlerOptions) slog.Handler {
-					prev := this.inHandlerFactory.Get()
-					this.inHandlerFactory.Set(true)
-					defer func() {
-						this.inHandlerFactory.Set(prev)
-						if !prev {
-							this.drainPendingPackageSyncs()
-						}
-					}()
-					return factory(w, opts)
+					var h slog.Handler
+					this.withFactoryScope(func() {
+						h = factory(w, opts)
+					})
+					return h
 				})
 			} else if handler := props.LogHandler(); handler.Handler(props.Format()) != nil {
 				this.logger.SetHandler(handler.Handler(props.Format()))
@@ -322,59 +323,128 @@ func (this *BootLoader) LoggerForPackage(pkg string) Logging {
 		return this.Logger()
 	}
 
-	inFactory := this.inHandlerFactory.Get()
+	state := this.factoryState.Get()
+	inFactory := state != nil
 
-	this.packageLoggersMu.Lock()
-	if entry, ok := this.packageLoggers[pkg]; ok {
-		this.packageLoggersMu.Unlock()
-		if !inFactory {
-			<-entry.ready
+	var entry *packageLoggerEntry
+	for {
+		this.packageLoggersMu.Lock()
+		existing, ok := this.packageLoggers[pkg]
+		if ok {
+			if existing.synced || inFactory {
+				this.packageLoggersMu.Unlock()
+				return &logging{existing.lg}
+			}
+			if existing.syncing {
+				ready := existing.ready
+				this.packageLoggersMu.Unlock()
+				<-ready
+				continue
+			}
+			existing.ready = make(chan struct{})
+			existing.syncing = true
+			entry = existing
+			this.packageLoggersMu.Unlock()
+			break
 		}
-		return &logging{entry.lg}
-	}
-	entry := &packageLoggerEntry{
-		lg:    this.logger.NewTrackedChild(),
-		ready: make(chan struct{}),
-	}
-	this.packageLoggers[pkg] = entry
-	if inFactory {
-		this.pendingPackageSyncs = append(this.pendingPackageSyncs, pendingPackageSync{
-			pkg:   pkg,
-			entry: entry,
-		})
+		entry = &packageLoggerEntry{
+			lg:      this.logger.NewTrackedChild(),
+			ready:   make(chan struct{}),
+			syncing: true,
+		}
+		this.packageLoggers[pkg] = entry
+		if inFactory {
+			state.pending = append(state.pending, pendingPackageSync{
+				pkg:   pkg,
+				entry: entry,
+			})
+			this.packageLoggersMu.Unlock()
+			return &logging{entry.lg}
+		}
 		this.packageLoggersMu.Unlock()
-		return &logging{entry.lg}
+		break
 	}
-	this.packageLoggersMu.Unlock()
 
-	defer close(entry.ready)
+	completed := false
+	defer func() {
+		if !completed {
+			this.releaseEntrySync(entry)
+		}
+	}()
 	this.syncPackageLogger(pkg, entry.lg)
+	completed = true
+	this.completeEntrySync(entry)
 	return &logging{entry.lg}
 }
 
-func (this *BootLoader) drainPendingPackageSyncs() {
-	for {
-		this.packageLoggersMu.Lock()
-		pending := this.pendingPackageSyncs
-		this.pendingPackageSyncs = nil
-		this.packageLoggersMu.Unlock()
-		if len(pending) == 0 {
-			return
+func (this *BootLoader) withFactoryScope(fn func()) {
+	prev := this.factoryState.Get()
+	state := prev
+	if state == nil {
+		state = &factorySyncState{}
+		this.factoryState.Set(state)
+	}
+	completed := false
+	defer func() {
+		if prev == nil {
+			this.factoryState.Set(nil)
+			if completed {
+				this.drainPendingPackageSyncs(state)
+			} else {
+				this.releasePendingEntries(state.pending)
+			}
 		}
-		this.syncPendingEntries(pending)
+	}()
+	fn()
+	completed = true
+}
+
+func (this *BootLoader) completeEntrySync(entry *packageLoggerEntry) {
+	this.packageLoggersMu.Lock()
+	entry.synced = true
+	entry.syncing = false
+	ready := entry.ready
+	this.packageLoggersMu.Unlock()
+	close(ready)
+}
+
+func (this *BootLoader) releaseEntrySync(entry *packageLoggerEntry) {
+	this.packageLoggersMu.Lock()
+	entry.syncing = false
+	ready := entry.ready
+	this.packageLoggersMu.Unlock()
+	close(ready)
+}
+
+func (this *BootLoader) releasePendingEntries(items []pendingPackageSync) {
+	for _, item := range items {
+		this.releaseEntrySync(item.entry)
 	}
 }
 
-func (this *BootLoader) syncPendingEntries(pending []pendingPackageSync) {
+func (this *BootLoader) drainPendingPackageSyncs(state *factorySyncState) {
+	this.factoryState.Set(state)
+	defer this.factoryState.Set(nil)
+	for len(state.pending) > 0 {
+		batch := state.pending
+		state.pending = nil
+		this.syncPendingEntries(state, batch)
+	}
+}
+
+func (this *BootLoader) syncPendingEntries(state *factorySyncState, batch []pendingPackageSync) {
 	idx := 0
 	defer func() {
-		for _, item := range pending[idx:] {
-			close(item.entry.ready)
+		if idx < len(batch) {
+			remaining := append(slices.Clone(batch[idx:]), state.pending...)
+			state.pending = nil
+			this.releasePendingEntries(remaining)
 		}
 	}()
-	for ; idx < len(pending); idx++ {
-		this.runSyncPackageLogger(pending[idx].pkg, pending[idx].entry.lg)
-		close(pending[idx].entry.ready)
+	for ; idx < len(batch); idx++ {
+		item := batch[idx]
+		this.runSyncPackageLogger(item.pkg, item.entry.lg)
+		this.completeEntrySync(item.entry)
 	}
 }
 
@@ -391,21 +461,13 @@ func matchPackageLevelFromSnapshot(snap *logRoutingSnapshot, pkg string) (LogLev
 	return LogLevel{}, false
 }
 
-func (this *BootLoader) snapshotPackageLoggers() map[string]*logger.Logger {
+func (this *BootLoader) snapshotPackageLoggers() map[string]*packageLoggerEntry {
 	this.packageLoggersMu.Lock()
 	defer this.packageLoggersMu.Unlock()
-	snapshot := make(map[string]*logger.Logger, len(this.packageLoggers))
-	for pkg, entry := range this.packageLoggers {
-		snapshot[pkg] = entry.lg
-	}
-	return snapshot
+	return maps.Clone(this.packageLoggers)
 }
 
 func (this *BootLoader) runSyncPackageLogger(pkg string, lg *logger.Logger) {
-	prev := this.inHandlerFactory.Get()
-	this.inHandlerFactory.Set(true)
-	defer this.inHandlerFactory.Set(prev)
-
 	snap := this.logRouting.Load()
 	var levelOverride *slog.Level
 	if lvl, ok := matchPackageLevelFromSnapshot(snap, pkg); ok {
@@ -416,16 +478,17 @@ func (this *BootLoader) runSyncPackageLogger(pkg string, lg *logger.Logger) {
 }
 
 func (this *BootLoader) syncPackageLogger(pkg string, lg *logger.Logger) {
-	prev := this.inHandlerFactory.Get()
-	this.runSyncPackageLogger(pkg, lg)
-	if !prev {
-		this.drainPendingPackageSyncs()
-	}
+	this.withFactoryScope(func() {
+		this.runSyncPackageLogger(pkg, lg)
+	})
 }
 
 func (this *BootLoader) syncPackageLoggers() {
-	for pkg, lg := range this.snapshotPackageLoggers() {
-		this.syncPackageLogger(pkg, lg)
+	for pkg, entry := range this.snapshotPackageLoggers() {
+		this.syncPackageLogger(pkg, entry.lg)
+		this.packageLoggersMu.Lock()
+		entry.synced = true
+		this.packageLoggersMu.Unlock()
 	}
 }
 
@@ -439,7 +502,7 @@ func (this *BootLoader) LoggerForClass(class any) Logging {
 // matchLogLevel searches the active routing snapshot for the first matching override for any of the given types,
 // evaluating candidate types in the order supplied and choosing the most specific matching override.
 func (this *BootLoader) matchLogLevel(types ...reflect.Type) (LogLevel, bool) {
-	if this.inHandlerFactory.Get() {
+	if this.factoryState.Get() != nil {
 		return LogLevel{}, false
 	}
 	snap := this.logRouting.Load()

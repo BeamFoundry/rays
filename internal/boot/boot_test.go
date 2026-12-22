@@ -1185,13 +1185,26 @@ var _ = Describe("BootLoader", func() {
 			Expect(lg.Handler().Enabled(context.Background(), slog.LevelWarn)).To(BeTrue())
 		})
 
-		It("closes package readiness channels on factory panic so recovery and Reset do not block subsequent lookups", func() {
+		It("preserves retained live loggers across factory panics and repairs the same instance on retry", func() {
 			var panicOnce atomic.Bool
+			var panicDirectNested atomic.Bool
 			var panicDrain atomic.Bool
+			var panicFactoryNested atomic.Bool
+			var retainedDirectNested, retainedFactoryNested Logging
 
 			bl.SetLoggingHandler(func(w io.Writer, opts *slog.HandlerOptions) slog.Handler {
+				if panicDirectNested.CompareAndSwap(true, false) {
+					// Retain a nested handle before panicking inside direct sync
+					retainedDirectNested = bl.LoggerForPackage("example.com/panic-direct-nested")
+					panic("one-shot direct panic with nested entry")
+				}
+				if panicFactoryNested.CompareAndSwap(true, false) {
+					// Retain a nested handle before panicking inside root SetOutput factory
+					retainedFactoryNested = bl.LoggerForPackage("example.com/panic-factory-nested")
+					panic("one-shot factory panic with nested entry")
+				}
 				if panicOnce.CompareAndSwap(true, false) {
-					panic("one-shot factory panic")
+					panic("one-shot drain panic")
 				}
 				if panicDrain.CompareAndSwap(true, false) {
 					// Queue two pending package loggers, then panic on the first drain sync
@@ -1201,27 +1214,122 @@ var _ = Describe("BootLoader", func() {
 				}
 				return slog.NewTextHandler(w, opts)
 			})
+			Expect(bl.LoadConfigAt(map[string]any{
+				"level": "INFO",
+				"loggers": map[string]any{
+					"example.com/panic-direct":         "WARN",
+					"example.com/panic-direct-nested":  "WARN",
+					"example.com/panic-factory-nested": "WARN",
+					"example.com/panic-drain-1":        "WARN",
+					"example.com/panic-drain-2":        "WARN",
+				},
+			}, "rays.logging")).NotTo(HaveOccurred())
 			Expect(bl.Boot()).NotTo(HaveOccurred())
 
-			// 1. Direct LoggerForPackage sync panic
-			panicOnce.Store(true)
+			// 1. Direct LoggerForPackage sync panic after retaining a nested entry
+			panicDirectNested.Store(true)
 			Expect(func() {
 				_ = bl.LoggerForPackage("example.com/panic-direct")
 			}).To(Panic())
 
-			// 2. Panic while draining queued pending package syncs
-			var buf bytes.Buffer
-			panicDrain.Store(true)
+			// 2. Root SetOutput factory panic after retaining a nested entry
+			var buf1, buf2 bytes.Buffer
+			panicFactoryNested.Store(true)
 			Expect(func() {
-				services.Get().Logger.SetOutput(&buf)
+				services.Get().Logger.SetOutput(&buf1)
 			}).To(Panic())
 
-			// After Reset, none of the affected keys may block on readiness
+			// 3. Panic while draining queued pending package syncs
+			panicDrain.Store(true)
+			Expect(func() {
+				services.Get().Logger.SetOutput(&buf1)
+			}).To(Panic())
+
+			// Retrying repairs the exact same live loggers (including retained nested handles)
+			for _, pkg := range []string{
+				"example.com/panic-direct",
+				"example.com/panic-direct-nested",
+				"example.com/panic-factory-nested",
+				"example.com/panic-drain-1",
+				"example.com/panic-drain-2",
+			} {
+				lg := bl.LoggerForPackage(pkg)
+				Expect(lg).NotTo(BeNil())
+				Expect(lg.Handler().Enabled(context.Background(), slog.LevelInfo)).To(BeFalse(), pkg)
+				Expect(lg.Handler().Enabled(context.Background(), slog.LevelWarn)).To(BeTrue(), pkg)
+			}
+
+			// Retained nested handles are the exact same live handlers and still receive SetOutput
+			Expect(retainedDirectNested.Handler()).To(Equal(bl.LoggerForPackage("example.com/panic-direct-nested").Handler()))
+			Expect(retainedFactoryNested.Handler()).To(Equal(bl.LoggerForPackage("example.com/panic-factory-nested").Handler()))
+			services.Get().Logger.SetOutput(&buf2)
+			retainedDirectNested.Info("dropped-retained-info")
+			retainedDirectNested.Warn("repaired-retained-warn")
+			Expect(buf2.String()).NotTo(ContainSubstring("dropped-retained-info"))
+			Expect(buf2.String()).To(ContainSubstring("repaired-retained-warn"))
+
+			// After Reset and re-Boot, lookups remain non-blocking
 			bl.Reset()
 			Expect(bl.Boot()).NotTo(HaveOccurred())
 			Expect(bl.LoggerForPackage("example.com/panic-direct")).NotTo(BeNil())
-			Expect(bl.LoggerForPackage("example.com/panic-drain-1")).NotTo(BeNil())
-			Expect(bl.LoggerForPackage("example.com/panic-drain-2")).NotTo(BeNil())
+		})
+
+		It("isolates pending-entry abort cleanup to the panicking goroutine when concurrent factories overlap", func() {
+			blockA := make(chan struct{})
+			releaseA := make(chan struct{})
+			var armA atomic.Bool
+			var armPanicC atomic.Bool
+			var pkgBLg Logging
+
+			bl.SetLoggingHandler(func(w io.Writer, opts *slog.HandlerOptions) slog.Handler {
+				if armA.CompareAndSwap(true, false) {
+					// Goroutine A queues package B and waits while goroutine C panics
+					pkgBLg = bl.LoggerForPackage("example.com/pkg-b")
+					close(blockA)
+					<-releaseA
+					return slog.NewTextHandler(w, opts)
+				}
+				if armPanicC.CompareAndSwap(true, false) {
+					_ = bl.LoggerForPackage("example.com/pkg-d")
+					panic("goroutine C factory panic")
+				}
+				return slog.NewTextHandler(w, opts)
+			})
+			Expect(bl.LoadConfigAt(map[string]any{
+				"level": "INFO",
+				"loggers": map[string]any{
+					"example.com/pkg-b": "WARN",
+					"example.com/pkg-d": "ERROR",
+				},
+			}, "rays.logging")).NotTo(HaveOccurred())
+			Expect(bl.Boot()).NotTo(HaveOccurred())
+
+			armA.Store(true)
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				_ = bl.LoggerForPackage("example.com/pkg-a")
+			})
+
+			<-blockA
+
+			// Goroutine C panics in its own factory; it must not abort goroutine A's pending pkg-b
+			armPanicC.Store(true)
+			Expect(func() {
+				_ = bl.LoggerForPackage("example.com/pkg-c")
+			}).To(Panic())
+
+			// Resume goroutine A; its drain must synchronize pkg-b with its WARN override
+			close(releaseA)
+			wg.Wait()
+
+			Expect(pkgBLg).NotTo(BeNil())
+			Expect(pkgBLg.Handler().Enabled(context.Background(), slog.LevelInfo)).To(BeFalse())
+			Expect(pkgBLg.Handler().Enabled(context.Background(), slog.LevelWarn)).To(BeTrue())
+
+			// Retrying pkg-d after goroutine C's panic repairs pkg-d with its ERROR override
+			pkgDLg := bl.LoggerForPackage("example.com/pkg-d")
+			Expect(pkgDLg.Handler().Enabled(context.Background(), slog.LevelWarn)).To(BeFalse())
+			Expect(pkgDLg.Handler().Enabled(context.Background(), slog.LevelError)).To(BeTrue())
 		})
 	})
 })
