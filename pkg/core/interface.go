@@ -428,6 +428,28 @@ type TransactionManager interface {
 	// and starts its underlying transaction if not already enlisted.
 	Enlist(provider TransactionProvider) Error
 
+	// BeforeCommit registers a callback to execute on the current goroutine during [TransactionManager.Commit],
+	// strictly before any enlisted [TransactionProvider] instances commit.
+	// Callbacks run in FIFO registration order while the transaction is still active, allowing provider
+	// enlistment and additional hook registrations. Returning an [Error] or panicking aborts the commit
+	// and triggers rollback.
+	BeforeCommit(fn func() Error) Error
+
+	// AfterCommit registers a callback to execute on the current goroutine during [TransactionManager.End],
+	// strictly after all enlisted [TransactionProvider] instances have committed and ended and goroutine-local
+	// transaction state has been cleared (in [TransactionManager.Transactional], this runs before returning).
+	// Callbacks run in FIFO registration order with [TransactionManager.GetContext] preserved and
+	// [TransactionManager.IsActive] returning false. Registered callbacks are discarded on failure or rollback.
+	AfterCommit(fn func() Error) Error
+
+	// AfterRollback registers a callback to execute on the current goroutine during [TransactionManager.End],
+	// strictly after an unsuccessful transaction has finalized, all enlisted [TransactionProvider] instances have
+	// ended, and goroutine-local transaction state has been cleared (in [TransactionManager.Transactional], this
+	// runs before returning). Callbacks run in LIFO (reverse registration) order with [TransactionManager.GetContext]
+	// preserved and [TransactionManager.IsActive] returning false whenever a transaction ends without committing.
+	// Rollback is best-effort and earlier providers may remain committed if a later provider's Commit fails.
+	AfterRollback(fn func() Error) Error
+
 	// Start begins a new coordinated transaction on the current goroutine.
 	Start() Error
 
