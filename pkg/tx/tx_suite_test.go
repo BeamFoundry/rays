@@ -27,6 +27,7 @@ type ctxKey string
 type mockResource struct {
 	//nolint:containedctx // Stores bound context for test verification
 	ctx        context.Context
+	err        Error
 	name       string
 	started    bool
 	committed  bool
@@ -40,6 +41,9 @@ type mockTransactional struct {
 	commitErr    Error
 	commitSetErr Error
 	rollbackErr  Error
+	onCommit     func()
+	onRollback   func()
+	onEnd        func()
 	local        routine.ThreadLocal[*mockResource]
 	lastSession  routine.ThreadLocal[*mockResource]
 	name         string
@@ -72,6 +76,9 @@ func (this *mockTransactional) Start() Error {
 }
 
 func (this *mockTransactional) Commit() Error {
+	if this.onCommit != nil {
+		this.onCommit()
+	}
 	if this.commitSetErr != nil && this.txManager != nil {
 		this.txManager.SetError(this.commitSetErr)
 		return nil
@@ -86,6 +93,9 @@ func (this *mockTransactional) Commit() Error {
 }
 
 func (this *mockTransactional) Rollback() Error {
+	if this.onRollback != nil {
+		this.onRollback()
+	}
 	if this.reentrantRb && this.txManager != nil {
 		this.txManager.SetError(NewError("ReentrantError", "reentrant SetError during Rollback"))
 	}
@@ -99,6 +109,9 @@ func (this *mockTransactional) Rollback() Error {
 }
 
 func (this *mockTransactional) End() {
+	if this.onEnd != nil {
+		this.onEnd()
+	}
 	if res := this.local.Get(); res != nil {
 		res.ended = true
 	}
@@ -127,6 +140,7 @@ func (this *mockTransactional) Get() *mockResource {
 			return &mockResource{
 				name: this.name,
 				ctx:  this.txManager.GetContext(),
+				err:  err,
 			}
 		}
 		return this.local.Get()
@@ -248,6 +262,28 @@ var _ = Describe("DefaultTransactionManager", func() {
 			Expect(mongoTx.lastSession.Get().committed).To(BeFalse())
 			Expect(mongoTx.lastSession.Get().rolledBack).To(BeTrue())
 			Expect(mongoTx.lastSession.Get().ended).To(BeTrue())
+		})
+
+		It("fails closed when a previously unenlisted provider is accessed after SetError in the same Transactional action", func() {
+			sqlErr := NewError("SqlError", "constraint violation")
+			var lateMongoRes *mockResource
+
+			err := txMgr.Transactional(func() Error {
+				_ = sqlTx.Get()
+				sqlTx.SetError(sqlErr)
+
+				// Transaction has not ended yet, so IsActive() must remain true and lazy Get() must fail via Enlist
+				Expect(txMgr.IsActive()).To(BeTrue())
+				lateMongoRes = mongoTx.Get()
+				return nil
+			})
+
+			Expect(err).To(Equal(sqlErr))
+			Expect(lateMongoRes).NotTo(BeNil())
+			Expect(lateMongoRes.started).To(BeFalse())
+			Expect(lateMongoRes.err).To(Equal(sqlErr))
+			Expect(mongoTx.lastSession.Get()).To(BeNil())
+			Expect(txMgr.IsActive()).To(BeFalse())
 		})
 
 		It("rolls back all participating providers when Transactional closure returns an Error or panics", func() {
@@ -445,6 +481,485 @@ var _ = Describe("DefaultTransactionManager", func() {
 			}
 
 			wg.Wait()
+		})
+	})
+
+	Context("Lifecycle Hooks (BeforeCommit, AfterCommit, AfterRollback)", func() {
+		It("rejects invalid hook registrations (nil callback, inactive, errored, finalized, or mid-finalization)", func() {
+			noop := func() Error { return nil }
+
+			// No active transaction
+			Expect(txMgr.BeforeCommit(noop)).To(HaveOccurred())
+			Expect(txMgr.AfterCommit(noop)).To(HaveOccurred())
+			Expect(txMgr.AfterRollback(noop)).To(HaveOccurred())
+
+			// Nil callbacks
+			Expect(txMgr.Start()).To(Succeed())
+			Expect(txMgr.BeforeCommit(nil)).To(HaveOccurred())
+			Expect(txMgr.AfterCommit(nil)).To(HaveOccurred())
+			Expect(txMgr.AfterRollback(nil)).To(HaveOccurred())
+
+			// Finalized (committed) before End(): IsActive stays true until End() so lazy providers fail closed
+			_ = sqlTx.Get()
+			Expect(txMgr.Commit()).To(Succeed())
+			Expect(txMgr.IsActive()).To(BeTrue())
+			Expect(txMgr.BeforeCommit(noop)).To(HaveOccurred())
+			Expect(txMgr.AfterCommit(noop)).To(HaveOccurred())
+			Expect(txMgr.AfterRollback(noop)).To(HaveOccurred())
+			txMgr.End()
+			Expect(txMgr.IsActive()).To(BeFalse())
+
+			// Finalized (rolled back) before End(): IsActive stays true until End() so lazy providers fail closed
+			Expect(txMgr.Start()).To(Succeed())
+			_ = sqlTx.Get()
+			Expect(txMgr.Rollback()).To(Succeed())
+			Expect(txMgr.IsActive()).To(BeTrue())
+			Expect(txMgr.BeforeCommit(noop)).To(HaveOccurred())
+			Expect(txMgr.AfterCommit(noop)).To(HaveOccurred())
+			Expect(txMgr.AfterRollback(noop)).To(HaveOccurred())
+			txMgr.End()
+			Expect(txMgr.IsActive()).To(BeFalse())
+
+			// Errored transaction returns recorded error and keeps IsActive true until End()
+			txErr := NewError("TxHookErr", "already errored")
+			Expect(txMgr.Start()).To(Succeed())
+			_ = sqlTx.Get()
+			txMgr.SetError(txErr)
+			Expect(txMgr.IsActive()).To(BeTrue())
+			Expect(txMgr.BeforeCommit(noop)).To(Equal(txErr))
+			Expect(txMgr.AfterCommit(noop)).To(Equal(txErr))
+			Expect(txMgr.AfterRollback(noop)).To(Equal(txErr))
+			txMgr.End()
+			Expect(txMgr.IsActive()).To(BeFalse())
+
+			// Mid-provider Commit() and mid-Rollback() reject registration, Enlist, and re-entrant Commit
+			var commitChecksRan, rollbackChecksRan bool
+			sqlTx.onCommit = func() {
+				commitChecksRan = true
+				Expect(txMgr.IsActive()).To(BeTrue())
+				Expect(txMgr.Enlist(mongoTx)).To(HaveOccurred())
+				Expect(txMgr.BeforeCommit(noop)).To(HaveOccurred())
+				Expect(txMgr.AfterCommit(noop)).To(HaveOccurred())
+				Expect(txMgr.AfterRollback(noop)).To(HaveOccurred())
+				Expect(txMgr.Commit()).To(HaveOccurred())
+			}
+			Expect(txMgr.Transactional(func() Error {
+				_ = sqlTx.Get()
+				return nil
+			})).To(Succeed())
+			Expect(commitChecksRan).To(BeTrue())
+			sqlTx.onCommit = nil
+
+			sqlTx.onRollback = func() {
+				rollbackChecksRan = true
+				Expect(txMgr.IsActive()).To(BeTrue())
+				Expect(txMgr.Enlist(mongoTx)).To(HaveOccurred())
+				Expect(txMgr.BeforeCommit(noop)).To(HaveOccurred())
+				Expect(txMgr.AfterCommit(noop)).To(HaveOccurred())
+				Expect(txMgr.AfterRollback(noop)).To(HaveOccurred())
+				Expect(txMgr.Commit()).To(HaveOccurred())
+			}
+			Expect(txMgr.Start()).To(Succeed())
+			_ = sqlTx.Get()
+			Expect(txMgr.Rollback()).To(Succeed())
+			txMgr.End()
+			Expect(rollbackChecksRan).To(BeTrue())
+			sqlTx.onRollback = nil
+		})
+
+		It("runs BeforeCommit FIFO before providers commit, and AfterCommit FIFO after providers commit and end", func() {
+			var events []string
+			customCtx := context.WithValue(context.Background(), ctxKey("req"), "order-1")
+			txMgr.SetContext(customCtx)
+
+			sqlTx.onCommit = func() { events = append(events, "sql-commit") }
+			sqlTx.onEnd = func() { events = append(events, "sql-end") }
+			mongoTx.onCommit = func() { events = append(events, "mongo-commit") }
+			mongoTx.onEnd = func() { events = append(events, "mongo-end") }
+
+			err := txMgr.Transactional(func() Error {
+				_ = sqlTx.Get()
+				Expect(txMgr.BeforeCommit(func() Error {
+					events = append(events, "before-1")
+					Expect(txMgr.IsActive()).To(BeTrue())
+					Expect(txMgr.GetContext()).To(Equal(customCtx))
+					// Re-entrant Commit inside BeforeCommit must fail safely
+					Expect(txMgr.Commit()).To(HaveOccurred())
+					// Dynamically enlist another provider and register more hooks during BeforeCommit
+					_ = mongoTx.Get()
+					Expect(txMgr.BeforeCommit(func() Error {
+						events = append(events, "before-3-dynamic")
+						return nil
+					})).To(Succeed())
+					Expect(txMgr.AfterCommit(func() Error {
+						events = append(events, "after-commit-2-dynamic")
+						return nil
+					})).To(Succeed())
+					return nil
+				})).To(Succeed())
+
+				Expect(txMgr.BeforeCommit(func() Error {
+					events = append(events, "before-2")
+					return nil
+				})).To(Succeed())
+
+				Expect(txMgr.AfterCommit(func() Error {
+					events = append(events, "after-commit-1")
+					Expect(txMgr.IsActive()).To(BeFalse())
+					Expect(txMgr.GetContext()).To(Equal(customCtx))
+					return nil
+				})).To(Succeed())
+
+				Expect(txMgr.AfterRollback(func() Error {
+					events = append(events, "after-rollback-unexpected")
+					return nil
+				})).To(Succeed())
+
+				return nil
+			})
+
+			Expect(err).To(Succeed())
+			Expect(events).To(Equal([]string{
+				"before-1",
+				"before-2",
+				"before-3-dynamic",
+				"sql-commit",
+				"mongo-commit",
+				"mongo-end",
+				"sql-end",
+				"after-commit-1",
+				"after-commit-2-dynamic",
+			}))
+		})
+
+		It("runs AfterCommit during End() in manual mode and allows repo reads and nested Transactional() inside AfterCommit and AfterRollback", func() {
+			customCtx := context.WithValue(context.Background(), ctxKey("trace"), "t-42")
+			txMgr.SetContext(customCtx)
+
+			var afterCommitRan, nestedHookRan bool
+			var initialSession *mockResource
+
+			Expect(txMgr.Start()).To(Succeed())
+			initialSession = sqlTx.Get()
+			Expect(txMgr.AfterCommit(func() Error {
+				afterCommitRan = true
+				Expect(txMgr.IsActive()).To(BeFalse())
+				Expect(txMgr.GetContext()).To(Equal(customCtx))
+
+				// Provider has already ended, so Get() returns a fresh non-transactional resource
+				fresh := sqlTx.Get()
+				Expect(fresh).NotTo(BeIdenticalTo(initialSession))
+				Expect(fresh.started).To(BeFalse())
+				Expect(fresh.ctx).To(Equal(customCtx))
+
+				// Starting a brand-new transaction inside AfterCommit succeeds cleanly
+				return txMgr.Transactional(func() Error {
+					nested := sqlTx.Get()
+					Expect(nested.started).To(BeTrue())
+					Expect(nested).NotTo(BeIdenticalTo(initialSession))
+					return txMgr.AfterCommit(func() Error {
+						nestedHookRan = true
+						return nil
+					})
+				})
+			})).To(Succeed())
+
+			Expect(txMgr.Commit()).To(Succeed())
+			Expect(afterCommitRan).To(BeFalse())
+			Expect(txMgr.IsActive()).To(BeTrue())
+
+			txMgr.End()
+			Expect(txMgr.IsActive()).To(BeFalse())
+			Expect(afterCommitRan).To(BeTrue())
+			Expect(nestedHookRan).To(BeTrue())
+
+			// Also verify zero-provider transaction runs BeforeCommit and AfterCommit
+			var zeroProviderEvents []string
+			Expect(txMgr.Transactional(func() Error {
+				Expect(txMgr.BeforeCommit(func() Error {
+					zeroProviderEvents = append(zeroProviderEvents, "before")
+					return nil
+				})).To(Succeed())
+				Expect(txMgr.AfterCommit(func() Error {
+					zeroProviderEvents = append(zeroProviderEvents, "after")
+					return nil
+				})).To(Succeed())
+				return nil
+			})).To(Succeed())
+			Expect(zeroProviderEvents).To(Equal([]string{"before", "after"}))
+
+			// Verify nested Transactional() and fresh repo read also work inside AfterRollback
+			var afterRollbackNestedRan bool
+			Expect(txMgr.Start()).To(Succeed())
+			rbInitial := sqlTx.Get()
+			Expect(txMgr.AfterRollback(func() Error {
+				Expect(txMgr.IsActive()).To(BeFalse())
+				Expect(txMgr.GetContext()).To(Equal(customCtx))
+				fresh := sqlTx.Get()
+				Expect(fresh).NotTo(BeIdenticalTo(rbInitial))
+				Expect(fresh.started).To(BeFalse())
+				return txMgr.Transactional(func() Error {
+					afterRollbackNestedRan = true
+					_ = mongoTx.Get()
+					return nil
+				})
+			})).To(Succeed())
+			Expect(txMgr.Rollback()).To(Succeed())
+			txMgr.End()
+			Expect(afterRollbackNestedRan).To(BeTrue())
+		})
+
+		It("aborts Commit and runs AfterRollback LIFO when BeforeCommit fails, panics, calls SetError, or calls Rollback", func() {
+			// 1. BeforeCommit returns an Error
+			beforeErr := NewError("BeforeCommitError", "validation failed")
+			var events []string
+			err := txMgr.Transactional(func() Error {
+				_ = sqlTx.Get()
+				Expect(txMgr.BeforeCommit(func() Error {
+					events = append(events, "before-1-fail")
+					return beforeErr
+				})).To(Succeed())
+				Expect(txMgr.BeforeCommit(func() Error {
+					events = append(events, "before-2-skipped")
+					return nil
+				})).To(Succeed())
+				Expect(txMgr.AfterCommit(func() Error {
+					events = append(events, "after-commit-skipped")
+					return nil
+				})).To(Succeed())
+				Expect(txMgr.AfterRollback(func() Error {
+					events = append(events, "after-rb-1")
+					return nil
+				})).To(Succeed())
+				Expect(txMgr.AfterRollback(func() Error {
+					events = append(events, "after-rb-2")
+					return nil
+				})).To(Succeed())
+				return nil
+			})
+			Expect(err).To(Equal(beforeErr))
+			Expect(sqlTx.lastSession.Get().committed).To(BeFalse())
+			Expect(sqlTx.lastSession.Get().rolledBack).To(BeTrue())
+			Expect(events).To(Equal([]string{"before-1-fail", "after-rb-2", "after-rb-1"}))
+
+			// 2. BeforeCommit panics
+			events = nil
+			err = txMgr.Transactional(func() Error {
+				_ = sqlTx.Get()
+				Expect(txMgr.BeforeCommit(func() Error {
+					panic("boom in beforeCommit")
+				})).To(Succeed())
+				Expect(txMgr.AfterCommit(func() Error {
+					events = append(events, "after-commit-skipped")
+					return nil
+				})).To(Succeed())
+				Expect(txMgr.AfterRollback(func() Error {
+					events = append(events, "after-rb")
+					return nil
+				})).To(Succeed())
+				return nil
+			})
+			Expect(err).To(HaveOccurred())
+			Expect(sqlTx.lastSession.Get().rolledBack).To(BeTrue())
+			Expect(events).To(Equal([]string{"after-rb"}))
+
+			// 3. BeforeCommit calls SetError and returns nil
+			setErr := NewError("BeforeCommitSetError", "marked failed")
+			events = nil
+			err = txMgr.Transactional(func() Error {
+				_ = sqlTx.Get()
+				Expect(txMgr.BeforeCommit(func() Error {
+					txMgr.SetError(setErr)
+					return nil
+				})).To(Succeed())
+				Expect(txMgr.AfterCommit(func() Error {
+					events = append(events, "after-commit-skipped")
+					return nil
+				})).To(Succeed())
+				Expect(txMgr.AfterRollback(func() Error {
+					events = append(events, "after-rb")
+					return nil
+				})).To(Succeed())
+				return nil
+			})
+			Expect(err).To(Equal(setErr))
+			Expect(sqlTx.lastSession.Get().rolledBack).To(BeTrue())
+			Expect(events).To(Equal([]string{"after-rb"}))
+
+			// 4. BeforeCommit calls Rollback() directly and returns nil
+			events = nil
+			err = txMgr.Transactional(func() Error {
+				_ = sqlTx.Get()
+				Expect(txMgr.BeforeCommit(func() Error {
+					return txMgr.Rollback()
+				})).To(Succeed())
+				Expect(txMgr.AfterCommit(func() Error {
+					events = append(events, "after-commit-skipped")
+					return nil
+				})).To(Succeed())
+				Expect(txMgr.AfterRollback(func() Error {
+					events = append(events, "after-rb")
+					return nil
+				})).To(Succeed())
+				return nil
+			})
+			Expect(err).To(HaveOccurred())
+			Expect(sqlTx.lastSession.Get().rolledBack).To(BeTrue())
+			Expect(events).To(Equal([]string{"after-rb"}))
+		})
+
+		It("discards AfterCommit and runs AfterRollback LIFO on Rollback, SetError, provider Commit failure, action error/panic, and uncommitted End()", func() {
+			// 1. SetError mid-transaction: AfterRollback must wait until End()
+			var events []string
+			Expect(txMgr.Start()).To(Succeed())
+			_ = sqlTx.Get()
+			Expect(txMgr.AfterCommit(func() Error {
+				events = append(events, "after-commit-skipped")
+				return nil
+			})).To(Succeed())
+			Expect(txMgr.AfterRollback(func() Error {
+				events = append(events, "rb-1")
+				return nil
+			})).To(Succeed())
+			Expect(txMgr.AfterRollback(func() Error {
+				events = append(events, "rb-2")
+				return nil
+			})).To(Succeed())
+			txMgr.SetError(NewError("MidTxErr", "failed"))
+			Expect(events).To(BeEmpty())
+			txMgr.End()
+			Expect(events).To(Equal([]string{"rb-2", "rb-1"}))
+
+			// 2. Provider Commit() failure (returned error)
+			events = nil
+			mongoTx.commitErr = NewError("MongoCommitErr", "commit failed")
+			err := txMgr.Transactional(func() Error {
+				_ = sqlTx.Get()
+				_ = mongoTx.Get()
+				Expect(txMgr.AfterCommit(func() Error {
+					events = append(events, "after-commit-skipped")
+					return nil
+				})).To(Succeed())
+				Expect(txMgr.AfterRollback(func() Error {
+					events = append(events, "rb-commit-fail")
+					return nil
+				})).To(Succeed())
+				return nil
+			})
+			Expect(err).To(Equal(mongoTx.commitErr))
+			Expect(events).To(Equal([]string{"rb-commit-fail"}))
+			mongoTx.commitErr = nil
+
+			// 3. Provider Commit() calls SetError and returns nil
+			events = nil
+			sqlTx.commitSetErr = NewError("SqlCommitSetErr", "set error in commit")
+			err = txMgr.Transactional(func() Error {
+				_ = sqlTx.Get()
+				Expect(txMgr.AfterCommit(func() Error {
+					events = append(events, "after-commit-skipped")
+					return nil
+				})).To(Succeed())
+				Expect(txMgr.AfterRollback(func() Error {
+					events = append(events, "rb-commit-seterr")
+					return nil
+				})).To(Succeed())
+				return nil
+			})
+			Expect(err).To(Equal(sqlTx.commitSetErr))
+			Expect(events).To(Equal([]string{"rb-commit-seterr"}))
+			sqlTx.commitSetErr = nil
+
+			// 4. Transactional action error & panic
+			events = nil
+			actionErr := NewError("ActionErr", "failed action")
+			err = txMgr.Transactional(func() Error {
+				_ = sqlTx.Get()
+				Expect(txMgr.AfterCommit(func() Error {
+					events = append(events, "after-commit-skipped")
+					return nil
+				})).To(Succeed())
+				Expect(txMgr.AfterRollback(func() Error {
+					events = append(events, "rb-action-err")
+					return nil
+				})).To(Succeed())
+				return actionErr
+			})
+			Expect(err).To(Equal(actionErr))
+			Expect(events).To(Equal([]string{"rb-action-err"}))
+
+			events = nil
+			err = txMgr.Transactional(func() Error {
+				_ = sqlTx.Get()
+				Expect(txMgr.AfterCommit(func() Error {
+					events = append(events, "after-commit-skipped")
+					return nil
+				})).To(Succeed())
+				Expect(txMgr.AfterRollback(func() Error {
+					events = append(events, "rb-action-panic")
+					return nil
+				})).To(Succeed())
+				panic("action panic")
+			})
+			Expect(err).To(HaveOccurred())
+			Expect(events).To(Equal([]string{"rb-action-panic"}))
+
+			// 5. Manual Start() followed by End() without Commit() or Rollback()
+			events = nil
+			Expect(txMgr.Start()).To(Succeed())
+			_ = sqlTx.Get()
+			Expect(txMgr.AfterCommit(func() Error {
+				events = append(events, "after-commit-skipped")
+				return nil
+			})).To(Succeed())
+			Expect(txMgr.AfterRollback(func() Error {
+				events = append(events, "rb-uncommitted-end")
+				return nil
+			})).To(Succeed())
+			txMgr.End()
+			Expect(events).To(Equal([]string{"rb-uncommitted-end"}))
+		})
+
+		It("isolates errors and panics across AfterCommit and AfterRollback hooks both with and without logger", func() {
+			for _, mgr := range []TransactionManager{txMgr, DefaultTransactionManager{}.New()} {
+				// AfterCommit isolation (FIFO)
+				var commitRan []string
+				err := mgr.Transactional(func() Error {
+					Expect(mgr.AfterCommit(func() Error {
+						commitRan = append(commitRan, "c1-err")
+						return NewError("HookErr", "hook 1 error")
+					})).To(Succeed())
+					Expect(mgr.AfterCommit(func() Error {
+						commitRan = append(commitRan, "c2-panic")
+						panic("hook 2 panic")
+					})).To(Succeed())
+					Expect(mgr.AfterCommit(func() Error {
+						commitRan = append(commitRan, "c3-ok")
+						return nil
+					})).To(Succeed())
+					return nil
+				})
+				Expect(err).To(Succeed())
+				Expect(commitRan).To(Equal([]string{"c1-err", "c2-panic", "c3-ok"}))
+
+				// AfterRollback isolation (LIFO)
+				var rbRan []string
+				Expect(mgr.Start()).To(Succeed())
+				Expect(mgr.AfterRollback(func() Error {
+					rbRan = append(rbRan, "r1-ok")
+					return nil
+				})).To(Succeed())
+				Expect(mgr.AfterRollback(func() Error {
+					rbRan = append(rbRan, "r2-panic")
+					panic("rb hook 2 panic")
+				})).To(Succeed())
+				Expect(mgr.AfterRollback(func() Error {
+					rbRan = append(rbRan, "r3-err")
+					return NewError("RbHookErr", "rb hook 3 error")
+				})).To(Succeed())
+				Expect(mgr.Rollback()).To(Succeed())
+				mgr.End()
+				Expect(rbRan).To(Equal([]string{"r3-err", "r2-panic", "r1-ok"}))
+			}
 		})
 	})
 })

@@ -602,11 +602,28 @@ can be injected directly (``txManager TransactionManager `@:"Inject"` ``).
   Automatically runs `Start()`, commits on success, or rolls back on returned `Error`, panic, or any provider
   `SetError(err)`, and always calls `End()`.
 - **Imperative Control**: `Start()`, `IsActive()`, `Commit()`, `Rollback()`, `defer End()`. (`End()` auto-rolls back if
-  neither `Commit()` nor `Rollback()` was called.) Providers commit sequentially and multi-provider commits are **not
+  neither `Commit()` nor `Rollback()` was called.) `IsActive()` remains `true` until `End()` clears goroutine-local
+  transaction state so lazy `Transactional[T].Get()` calls still fail closed through `Enlist(...)` after `SetError` or
+  finalization. Providers commit sequentially and multi-provider commits are **not
   atomic**: if a provider's `Commit()` fails, earlier providers remain committed while rollback of the failing provider
   and any later uncommitted providers is **best-effort** — with `DefaultTransactionManager{}.New()`, rollback failures
   are logged only when a logger is injected (without one, `Commit()` returns the original commit error without logging
   the rollback error), and `End()` does not retry the rollback.
+- **Lifecycle Hooks (`BeforeCommit`, `AfterCommit`, `AfterRollback`)**: All three require an active transaction
+  (mirroring `Enlist(...)`: rejecting `nil`, inactive, errored, or finalized/committing/rolling-back states) and take
+  `func() Error`.
+  - `BeforeCommit`: runs **FIFO** (draining dynamically added hooks until empty) inside `Commit()` strictly before
+    enlisted providers commit while the transaction is still active (allowing `Enlist` and registering additional
+    hooks). Any returned `Error`, panic, `SetError`, or `Rollback` aborts commit, triggers rollback, discards
+    `AfterCommit`, and preserves `AfterRollback` for `End()`.
+  - `AfterCommit` (**FIFO**) and `AfterRollback` (**LIFO**): execute inside `End()` strictly **after** the transaction
+    has finalized, all enlisted providers have ended (`provider.End()`), and goroutine-local transaction state has been
+    removed (`IsActive() == false`, `GetContext()` preserved), so hooks can safely query repositories or start fresh
+    `Transactional(...)` blocks. `AfterCommit` runs only when all providers committed; `AfterRollback` runs whenever an
+    unsuccessful transaction ends without committing (rollback is best-effort and earlier providers may remain committed
+    if a later provider's `Commit()` failed). In `Transactional(...)`, `End()` runs before returning. Each hook is
+    wrapped in `Try(...)` so errors/panics are logged and isolated across remaining hooks without affecting an
+    already-committed transaction.
 - **Cross-Provider Error Propagation**: `SetError(err)` records the error and **immediately rolls back all enlisted
   providers** on the current goroutine; `Error()` retrieves it.
 

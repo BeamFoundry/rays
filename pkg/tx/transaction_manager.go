@@ -13,11 +13,16 @@ import (
 const transactionErrorName = "TransactionError"
 
 type transactionState struct {
-	err         Error
-	providers   []TransactionProvider
-	committed   bool
-	rolledBack  bool
-	rollingBack bool
+	err                 Error
+	providers           []TransactionProvider
+	beforeCommit        []func() Error
+	afterCommit         []func() Error
+	afterRollback       []func() Error
+	beforeCommitting    bool
+	committingProviders bool
+	committed           bool
+	rolledBack          bool
+	rollingBack         bool
 }
 
 // DefaultTransactionManager is the default [TransactionManager] implementation,
@@ -90,7 +95,7 @@ func (this *DefaultTransactionManager) Enlist(provider TransactionProvider) Erro
 	if state.err != nil {
 		return state.err
 	}
-	if state.committed || state.rolledBack {
+	if state.committed || state.rolledBack || state.rollingBack || state.committingProviders {
 		return NewError(transactionErrorName, "Transaction already finalized")
 	}
 	if slices.Contains(state.providers, provider) {
@@ -105,6 +110,59 @@ func (this *DefaultTransactionManager) Enlist(provider TransactionProvider) Erro
 	return nil
 }
 
+func (this *DefaultTransactionManager) validateHookRegistration(fn func() Error, name string) (*transactionState, Error) {
+	if fn == nil {
+		return nil, NewError(transactionErrorName, "Cannot register nil "+name+" callback")
+	}
+	state := this.txLocal.Get()
+	if state == nil {
+		return nil, NewError(transactionErrorName, "No active transaction")
+	}
+	if state.err != nil {
+		return nil, state.err
+	}
+	if state.committed || state.rolledBack || state.rollingBack || state.committingProviders {
+		return nil, NewError(transactionErrorName, "Transaction already finalized")
+	}
+	return state, nil
+}
+
+// BeforeCommit registers a callback to execute on the current goroutine during [DefaultTransactionManager.Commit],
+// strictly before any enlisted [TransactionProvider] instances commit.
+func (this *DefaultTransactionManager) BeforeCommit(fn func() Error) Error {
+	state, err := this.validateHookRegistration(fn, "BeforeCommit")
+	if err != nil {
+		return err
+	}
+	state.beforeCommit = append(state.beforeCommit, fn)
+	return nil
+}
+
+// AfterCommit registers a callback to execute on the current goroutine during [DefaultTransactionManager.End],
+// strictly after all enlisted [TransactionProvider] instances have committed and ended and goroutine-local
+// transaction state has been cleared.
+func (this *DefaultTransactionManager) AfterCommit(fn func() Error) Error {
+	state, err := this.validateHookRegistration(fn, "AfterCommit")
+	if err != nil {
+		return err
+	}
+	state.afterCommit = append(state.afterCommit, fn)
+	return nil
+}
+
+// AfterRollback registers a callback to execute on the current goroutine during [DefaultTransactionManager.End],
+// strictly after an unsuccessful transaction has finalized, all enlisted [TransactionProvider] instances have ended,
+// and goroutine-local transaction state has been cleared. Rollback is best-effort and earlier providers may remain
+// committed if a later provider fails during [DefaultTransactionManager.Commit].
+func (this *DefaultTransactionManager) AfterRollback(fn func() Error) Error {
+	state, err := this.validateHookRegistration(fn, "AfterRollback")
+	if err != nil {
+		return err
+	}
+	state.afterRollback = append(state.afterRollback, fn)
+	return nil
+}
+
 // SetError records an [Error] on the current goroutine's active transaction and immediately
 // triggers [TransactionProvider.Rollback] on all enlisted providers.
 func (this *DefaultTransactionManager) SetError(err Error) {
@@ -115,6 +173,10 @@ func (this *DefaultTransactionManager) SetError(err Error) {
 	if state == nil {
 		return
 	}
+	this.setErrorState(state, err)
+}
+
+func (this *DefaultTransactionManager) setErrorState(state *transactionState, err Error) {
 	if state.err == nil {
 		state.err = err
 	}
@@ -148,20 +210,32 @@ func (this *DefaultTransactionManager) Commit() Error {
 	if state.committed {
 		return NewError(transactionErrorName, "Transaction has already been committed")
 	}
+	if state.beforeCommitting || state.committingProviders || state.rollingBack {
+		return NewError(transactionErrorName, "Transaction is already finalizing")
+	}
 
 	if this.logger != nil {
 		this.logger.Trace("Commit Transaction", "manager", "DefaultTransactionManager", "providers", len(state.providers))
 	}
 
+	if err := this.runBeforeCommitHooks(state); err != nil {
+		return err
+	}
+
+	state.committingProviders = true
 	for i, provider := range state.providers {
 		err := provider.Commit()
 		if err == nil {
 			if state.err != nil {
+				state.committingProviders = false
+				state.afterCommit = nil
 				return state.err
 			}
 			continue
 		}
 		state.err = err
+		state.committingProviders = false
+		state.afterCommit = nil
 		state.rollingBack = true
 		for j := len(state.providers) - 1; j >= i; j-- {
 			if rbErr := state.providers[j].Rollback(); rbErr != nil && this.logger != nil {
@@ -173,7 +247,37 @@ func (this *DefaultTransactionManager) Commit() Error {
 		return err
 	}
 
+	state.committingProviders = false
 	state.committed = true
+	state.afterRollback = nil
+	return nil
+}
+
+func (this *DefaultTransactionManager) runBeforeCommitHooks(state *transactionState) Error {
+	state.beforeCommitting = true
+	defer func() {
+		state.beforeCommitting = false
+	}()
+
+	for len(state.beforeCommit) > 0 {
+		hook := state.beforeCommit[0]
+		state.beforeCommit[0] = nil
+		state.beforeCommit = state.beforeCommit[1:]
+
+		if hookErr := Try(func() {
+			RaiseErr(hook())
+		}); hookErr != nil {
+			this.setErrorState(state, hookErr)
+			return state.err
+		}
+		if state.err != nil {
+			return state.err
+		}
+		if state.rolledBack {
+			return NewError(transactionErrorName, "Transaction has already been rolled back")
+		}
+	}
+	state.beforeCommit = nil
 	return nil
 }
 
@@ -196,6 +300,8 @@ func (this *DefaultTransactionManager) rollbackState(state *transactionState) Er
 	if this.logger != nil {
 		this.logger.Trace("Rollback Transaction", "manager", "DefaultTransactionManager", "providers", len(state.providers))
 	}
+	state.beforeCommit = nil
+	state.afterCommit = nil
 	state.rollingBack = true
 	defer func() {
 		state.rollingBack = false
@@ -236,7 +342,37 @@ func (this *DefaultTransactionManager) End() {
 	for _, v := range slices.Backward(state.providers) {
 		v.End()
 	}
+
+	committed := state.committed
+	afterCommit := state.afterCommit
+	afterRollback := state.afterRollback
+	state.beforeCommit = nil
+	state.afterCommit = nil
+	state.afterRollback = nil
+
 	this.txLocal.Remove()
+
+	if committed {
+		for _, hook := range afterCommit {
+			this.runAfterHook("AfterCommit", hook)
+		}
+	} else {
+		for _, hook := range slices.Backward(afterRollback) {
+			this.runAfterHook("AfterRollback", hook)
+		}
+	}
+}
+
+func (this *DefaultTransactionManager) runAfterHook(phase string, hook func() Error) {
+	if err := Try(func() {
+		RaiseErr(hook())
+	}); err != nil {
+		if this.logger != nil {
+			this.logger.Error(phase+" hook failed", "error", err.Error())
+		} else {
+			err.LogError()
+		}
+	}
 }
 
 // Transactional executes action inside a coordinated transaction on the current goroutine,
