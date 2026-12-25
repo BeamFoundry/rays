@@ -306,9 +306,7 @@ func (this *DefaultTransactionManager) runBeforeCommitHooks(state *transactionSt
 		state.beforeCommit[0] = nil
 		state.beforeCommit = state.beforeCommit[1:]
 
-		if hookErr := Try(func() {
-			RaiseErr(hook())
-		}); hookErr != nil {
+		if hookErr := invokeHookSafely("BeforeCommit", hook); hookErr != nil {
 			this.setErrorState(state, hookErr)
 			return state.err
 		}
@@ -378,15 +376,16 @@ func (this *DefaultTransactionManager) End() {
 	defer func() {
 		state.ending = false
 	}()
+	savedCtx := this.ctxLocal.Get()
 	if this.logger != nil {
 		this.logger.Trace("End Transaction", "manager", "DefaultTransactionManager", "providers", len(state.providers))
 	}
-	if !state.committed && !state.rolledBack {
-		//nolint:errcheck // Best-effort rollback on cleanup when transaction was not finalized
-		this.rollbackState(state)
-	}
 
 	var firstPanic any
+	if !state.committed && !state.rolledBack {
+		firstPanic = this.rollbackStateSafely(state)
+	}
+
 	for _, v := range slices.Backward(state.providers) {
 		if r := endProviderSafely(v); r != nil && firstPanic == nil {
 			firstPanic = r
@@ -401,8 +400,8 @@ func (this *DefaultTransactionManager) End() {
 	state.afterRollback = nil
 
 	this.txLocal.Remove()
+	this.restoreContext(savedCtx)
 
-	savedCtx := this.ctxLocal.Get()
 	if committed {
 		for _, hook := range afterCommit {
 			this.runAfterHook(savedCtx, "AfterCommit", hook)
@@ -418,12 +417,32 @@ func (this *DefaultTransactionManager) End() {
 	}
 }
 
+func (this *DefaultTransactionManager) rollbackStateSafely(state *transactionState) (recovered any) {
+	defer func() {
+		recovered = recover()
+	}()
+	//nolint:errcheck // Best-effort rollback on cleanup when transaction was not finalized
+	this.rollbackState(state)
+	return nil
+}
+
 func endProviderSafely(provider TransactionProvider) (recovered any) {
 	defer func() {
 		recovered = recover()
 	}()
 	provider.End()
 	return nil
+}
+
+func invokeHookSafely(phase string, hook func() Error) (err Error) {
+	defer func() {
+		if recover() != nil {
+			err = NewError(transactionErrorName, phase+" hook panicked with unconvertible value")
+		}
+	}()
+	return Try(func() {
+		RaiseErr(hook())
+	})
 }
 
 func isTypedNilError(err Error) bool {
@@ -438,14 +457,7 @@ func isTypedNilError(err Error) bool {
 
 func (this *DefaultTransactionManager) runAfterHook(savedCtx context.Context, phase string, hook func() Error) {
 	defer this.restoreContext(savedCtx)
-	defer func() {
-		if recover() != nil {
-			this.logAfterHookError(phase, NewError(transactionErrorName, phase+" hook panicked with unconvertible value"))
-		}
-	}()
-	if err := Try(func() {
-		RaiseErr(hook())
-	}); err != nil {
+	if err := invokeHookSafely(phase, hook); err != nil {
 		this.logAfterHookError(phase, err)
 	}
 }

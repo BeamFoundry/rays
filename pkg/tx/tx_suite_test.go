@@ -823,6 +823,29 @@ var _ = Describe("DefaultTransactionManager", func() {
 			Expect(err).To(HaveOccurred())
 			Expect(sqlTx.lastSession.Get().rolledBack).To(BeTrue())
 			Expect(events).To(Equal([]string{"after-rb"}))
+
+			// 5. BeforeCommit panics with an unconvertible plain error -> records failure, rolls back, and rejects Commit retry
+			events = nil
+			Expect(txMgr.Start()).To(Succeed())
+			_ = sqlTx.Get()
+			Expect(txMgr.BeforeCommit(func() Error {
+				panic(panickingPlainError{})
+			})).To(Succeed())
+			Expect(txMgr.AfterCommit(func() Error {
+				events = append(events, "after-commit-skipped")
+				return nil
+			})).To(Succeed())
+			Expect(txMgr.AfterRollback(func() Error {
+				events = append(events, "after-rb-plain-panic")
+				return nil
+			})).To(Succeed())
+			firstCommitErr := txMgr.Commit()
+			Expect(firstCommitErr).To(HaveOccurred())
+			Expect(txMgr.Commit()).To(Equal(firstCommitErr))
+			Expect(sqlTx.lastSession.Get().committed).To(BeFalse())
+			Expect(sqlTx.lastSession.Get().rolledBack).To(BeTrue())
+			txMgr.End()
+			Expect(events).To(Equal([]string{"after-rb-plain-panic"}))
 		})
 
 		It("discards AfterCommit and runs AfterRollback LIFO on Rollback, SetError, provider Commit failure, action error/panic, and uncommitted End()", func() {
@@ -1049,23 +1072,45 @@ var _ = Describe("DefaultTransactionManager", func() {
 			Expect(mongoTx.lastSession.Get().ended).To(BeTrue())
 			Expect(rbHookRan).To(BeTrue())
 
-			// 3. Provider Rollback() panics during End() auto-rollback -> state.ending resets so a retry End() finishes cleanup
+			// 3. Provider Rollback() panics during End() auto-rollback -> End() still ends providers, clears txLocal, runs AfterRollback, and re-panics
 			rbHookRan = false
 			sqlTx.onRollback = func() { panic("auto-rollback panic") }
 			Expect(txMgr.Start()).To(Succeed())
 			_ = sqlTx.Get()
 			Expect(txMgr.AfterRollback(func() Error {
 				rbHookRan = true
+				Expect(txMgr.IsActive()).To(BeFalse())
 				return nil
 			})).To(Succeed())
 			Expect(func() { txMgr.End() }).To(PanicWith("auto-rollback panic"))
 			sqlTx.onRollback = nil
 
-			// Retry End() must succeed now that state.ending was cleared on panic
-			txMgr.End()
 			Expect(txMgr.IsActive()).To(BeFalse())
 			Expect(sqlTx.lastSession.Get().ended).To(BeTrue())
 			Expect(rbHookRan).To(BeTrue())
+
+			// Nested Start()+defer End() inside hook #1 whose auto-rollback panics must not leak active tx into hook #2
+			var siblingHookRan bool
+			Expect(txMgr.Transactional(func() Error {
+				Expect(txMgr.AfterCommit(func() Error {
+					sqlTx.onRollback = func() { panic("nested auto-rollback panic") }
+					defer func() { sqlTx.onRollback = nil }()
+					Expect(txMgr.Start()).To(Succeed())
+					defer txMgr.End()
+					_ = sqlTx.Get()
+					return nil
+				})).To(Succeed())
+				Expect(txMgr.AfterCommit(func() Error {
+					Expect(txMgr.IsActive()).To(BeFalse())
+					return txMgr.Transactional(func() Error {
+						siblingHookRan = true
+						_ = sqlTx.Get()
+						return nil
+					})
+				})).To(Succeed())
+				return nil
+			})).To(Succeed())
+			Expect(siblingHookRan).To(BeTrue())
 
 			// 4. Manual caller recovers a provider Commit() panic before End() -> retry Commit/Enlist/hooks must be rejected
 			var sqlCommitCount int
@@ -1088,7 +1133,6 @@ var _ = Describe("DefaultTransactionManager", func() {
 			Expect(func() {
 				Expect(txMgr.Commit()).To(Succeed())
 			}).To(PanicWith("mongo commit panic"))
-			sqlTx.onCommit = nil
 			mongoTx.onCommit = nil
 
 			Expect(sqlCommitCount).To(Equal(1))
@@ -1101,6 +1145,7 @@ var _ = Describe("DefaultTransactionManager", func() {
 			Expect(txMgr.BeforeCommit(func() Error { return nil })).To(Equal(txMgr.Error()))
 			Expect(txMgr.AfterCommit(func() Error { return nil })).To(Equal(txMgr.Error()))
 			Expect(txMgr.AfterRollback(func() Error { return nil })).To(Equal(txMgr.Error()))
+			sqlTx.onCommit = nil
 
 			// Cleanup via End() succeeds, discards AfterCommit, and dispatches AfterRollback
 			txMgr.End()
@@ -1262,14 +1307,19 @@ var _ = Describe("DefaultTransactionManager", func() {
 		})
 
 		It("scopes and restores GetContext across independent AfterCommit and AfterRollback hooks", func() {
-			// 1. Bound context is preserved across hooks even when hook #1 calls SetContext + ClearContext
+			// 1. Bound context is preserved across provider End() and across hooks even when provider or hook #1 mutates context
 			outerCtx := context.WithValue(context.Background(), ctxKey("req"), "outer")
 			innerCtx := context.WithValue(context.Background(), ctxKey("req"), "inner")
 			txMgr.SetContext(outerCtx)
 
-			var hook2Ctx context.Context
+			sqlTx.onEnd = func() {
+				txMgr.ClearContext()
+			}
+			var hook1Ctx, hook2Ctx context.Context
 			Expect(txMgr.Transactional(func() Error {
+				_ = sqlTx.Get()
 				Expect(txMgr.AfterCommit(func() Error {
+					hook1Ctx = txMgr.GetContext()
 					txMgr.SetContext(innerCtx)
 					defer txMgr.ClearContext()
 					Expect(txMgr.GetContext()).To(Equal(innerCtx))
@@ -1281,6 +1331,8 @@ var _ = Describe("DefaultTransactionManager", func() {
 				})).To(Succeed())
 				return nil
 			})).To(Succeed())
+			sqlTx.onEnd = nil
+			Expect(hook1Ctx).To(Equal(outerCtx))
 			Expect(hook2Ctx).To(Equal(outerCtx))
 			Expect(txMgr.GetContext()).To(Equal(outerCtx))
 
