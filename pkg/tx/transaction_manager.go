@@ -246,6 +246,8 @@ func (this *DefaultTransactionManager) Commit() Error {
 
 func (this *DefaultTransactionManager) commitProviders(state *transactionState) Error {
 	state.committingProviders = true
+	savedCtx := this.ctxLocal.Get()
+	defer this.restoreContext(savedCtx)
 	finished := false
 	defer func() {
 		state.committingProviders = false
@@ -343,6 +345,8 @@ func (this *DefaultTransactionManager) rollbackState(state *transactionState) Er
 	state.beforeCommit = nil
 	state.afterCommit = nil
 	state.rollingBack = true
+	savedCtx := this.ctxLocal.Get()
+	defer this.restoreContext(savedCtx)
 	defer func() {
 		state.rollingBack = false
 		state.rolledBack = true

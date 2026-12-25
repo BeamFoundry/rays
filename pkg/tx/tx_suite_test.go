@@ -1307,11 +1307,14 @@ var _ = Describe("DefaultTransactionManager", func() {
 		})
 
 		It("scopes and restores GetContext across independent AfterCommit and AfterRollback hooks", func() {
-			// 1. Bound context is preserved across provider End() and across hooks even when provider or hook #1 mutates context
+			// 1. Bound context is preserved across provider Commit()/Rollback()/End() and across hooks even when provider or hook #1 mutates context
 			outerCtx := context.WithValue(context.Background(), ctxKey("req"), "outer")
 			innerCtx := context.WithValue(context.Background(), ctxKey("req"), "inner")
 			txMgr.SetContext(outerCtx)
 
+			sqlTx.onCommit = func() {
+				txMgr.SetContext(innerCtx)
+			}
 			sqlTx.onEnd = func() {
 				txMgr.ClearContext()
 			}
@@ -1331,9 +1334,28 @@ var _ = Describe("DefaultTransactionManager", func() {
 				})).To(Succeed())
 				return nil
 			})).To(Succeed())
+			sqlTx.onCommit = nil
 			sqlTx.onEnd = nil
 			Expect(hook1Ctx).To(Equal(outerCtx))
 			Expect(hook2Ctx).To(Equal(outerCtx))
+			Expect(txMgr.GetContext()).To(Equal(outerCtx))
+
+			// Explicit Rollback() whose provider clears context must also preserve outerCtx for AfterRollback and caller
+			var rbOuterCtx context.Context
+			sqlTx.onRollback = func() {
+				txMgr.ClearContext()
+			}
+			Expect(txMgr.Start()).To(Succeed())
+			_ = sqlTx.Get()
+			Expect(txMgr.AfterRollback(func() Error {
+				rbOuterCtx = txMgr.GetContext()
+				return nil
+			})).To(Succeed())
+			Expect(txMgr.Rollback()).To(Succeed())
+			sqlTx.onRollback = nil
+			Expect(txMgr.GetContext()).To(Equal(outerCtx))
+			txMgr.End()
+			Expect(rbOuterCtx).To(Equal(outerCtx))
 			Expect(txMgr.GetContext()).To(Equal(outerCtx))
 
 			// 2. Unset context stays unset (context.Background()) across hooks even if hook #1 calls SetContext without ClearContext
