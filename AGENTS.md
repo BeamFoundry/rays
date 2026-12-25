@@ -617,15 +617,16 @@ can be injected directly (``txManager TransactionManager `@:"Inject"` ``).
     hooks). Any returned `Error`, panic, `SetError`, or `Rollback` aborts commit, triggers rollback, discards
     `AfterCommit`, and preserves `AfterRollback` for `End()`.
   - `AfterCommit` (**FIFO**) and `AfterRollback` (**LIFO**): execute inside `End()` strictly **after** the transaction
-    has finalized, all enlisted providers have ended (`provider.End()`, recovering any provider `End()` panic until
-    cleanup and hooks finish before re-panicking), and goroutine-local transaction state has been removed (`IsActive()
-    == false`, with `GetContext()` restored around each callback), so hooks can safely query repositories, bind nested
-    contexts, or start fresh `Transactional(...)` blocks without affecting sibling hooks. `AfterCommit` runs only when
-    all providers committed; `AfterRollback` runs whenever an unsuccessful transaction ends without committing (rollback
-    is best-effort and earlier providers may remain committed if a later provider's `Commit()` failed). In
-    `Transactional(...)`, `End()` runs before returning. Each hook and its error reporting are wrapped in `Try(...)`
-    (with typed-nil `Error` handling) so errors/panics are logged and isolated across remaining hooks without affecting
-    an already-committed transaction.
+    has finalized, `provider.End()` has been invoked on all enlisted providers (recovering any provider `End()` panic
+    until cleanup and hooks finish before re-panicking — invoking `End()` and recovering a panic does not guarantee a
+    panicking provider finished its own resource cleanup, so providers should defer thread-local removal), and
+    goroutine-local transaction state has been removed (`IsActive() == false`, with `GetContext()` restored around each
+    callback), so hooks can safely query repositories, bind nested contexts, or start fresh `Transactional(...)` blocks
+    without affecting sibling hooks. `AfterCommit` runs only when all providers committed; `AfterRollback` runs whenever
+    an unsuccessful transaction ends without committing (rollback is best-effort and earlier providers may remain
+    committed if a later provider's `Commit()` failed). In `Transactional(...)`, `End()` runs before returning. Each
+    hook, its panic conversion, and its error reporting are isolated (with typed-nil `Error` handling) so errors/panics
+    are logged and isolated across remaining hooks without affecting an already-committed transaction.
 - **Cross-Provider Error Propagation**: `SetError(err)` records the error and **immediately rolls back all enlisted
   providers** on the current goroutine; `Error()` retrieves it.
 

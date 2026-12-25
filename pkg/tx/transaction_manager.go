@@ -235,40 +235,64 @@ func (this *DefaultTransactionManager) Commit() Error {
 		return err
 	}
 
-	state.committingProviders = true
-	for i, provider := range state.providers {
-		err := provider.Commit()
-		if err == nil {
-			if state.err != nil {
-				state.committingProviders = false
-				state.afterCommit = nil
-				return state.err
-			}
-			if state.rolledBack {
-				state.committingProviders = false
-				state.afterCommit = nil
-				return NewError(transactionErrorName, "Transaction has already been rolled back")
-			}
-			continue
-		}
-		state.err = err
-		state.committingProviders = false
-		state.afterCommit = nil
-		state.rollingBack = true
-		for j := len(state.providers) - 1; j >= i; j-- {
-			if rbErr := state.providers[j].Rollback(); rbErr != nil && this.logger != nil {
-				this.logger.Error("Rollback failed after commit error", "error", rbErr.Error())
-			}
-		}
-		state.rollingBack = false
-		state.rolledBack = true
+	if err := this.commitProviders(state); err != nil {
 		return err
 	}
 
-	state.committingProviders = false
 	state.committed = true
 	state.afterRollback = nil
 	return nil
+}
+
+func (this *DefaultTransactionManager) commitProviders(state *transactionState) Error {
+	state.committingProviders = true
+	finished := false
+	defer func() {
+		state.committingProviders = false
+		if !finished {
+			state.afterCommit = nil
+			if state.err == nil {
+				state.err = NewError(transactionErrorName, "Transaction commit panicked")
+			}
+		}
+	}()
+
+	var retErr Error
+	for i, provider := range state.providers {
+		err := provider.Commit()
+		if err != nil {
+			state.err = err
+			state.afterCommit = nil
+			this.rollbackRemainingProviders(state, i)
+			retErr = err
+			break
+		}
+		if state.err != nil {
+			state.afterCommit = nil
+			retErr = state.err
+			break
+		}
+		if state.rolledBack {
+			state.afterCommit = nil
+			retErr = NewError(transactionErrorName, "Transaction has already been rolled back")
+			break
+		}
+	}
+	finished = true
+	return retErr
+}
+
+func (this *DefaultTransactionManager) rollbackRemainingProviders(state *transactionState, failedIndex int) {
+	state.rollingBack = true
+	defer func() {
+		state.rollingBack = false
+		state.rolledBack = true
+	}()
+	for j := len(state.providers) - 1; j >= failedIndex; j-- {
+		if rbErr := state.providers[j].Rollback(); rbErr != nil && this.logger != nil {
+			this.logger.Error("Rollback failed after commit error", "error", rbErr.Error())
+		}
+	}
 }
 
 func (this *DefaultTransactionManager) runBeforeCommitHooks(state *transactionState) Error {
@@ -351,6 +375,9 @@ func (this *DefaultTransactionManager) End() {
 		return
 	}
 	state.ending = true
+	defer func() {
+		state.ending = false
+	}()
 	if this.logger != nil {
 		this.logger.Trace("End Transaction", "manager", "DefaultTransactionManager", "providers", len(state.providers))
 	}
@@ -411,20 +438,31 @@ func isTypedNilError(err Error) bool {
 
 func (this *DefaultTransactionManager) runAfterHook(savedCtx context.Context, phase string, hook func() Error) {
 	defer this.restoreContext(savedCtx)
+	defer func() {
+		if recover() != nil {
+			this.logAfterHookError(phase, NewError(transactionErrorName, phase+" hook panicked with unconvertible value"))
+		}
+	}()
 	if err := Try(func() {
 		RaiseErr(hook())
 	}); err != nil {
-		//nolint:errcheck // Isolate reporting/formatting panics so remaining hooks still run
-		Try(func() {
-			if isTypedNilError(err) {
-				err = NewError(transactionErrorName, phase+" hook returned typed-nil error")
-			}
-			if this.logger != nil {
-				this.logger.Error(phase+" hook failed", "error", err.Error())
-			} else {
-				err.LogError()
-			}
-		})
+		this.logAfterHookError(phase, err)
+	}
+}
+
+func (this *DefaultTransactionManager) logAfterHookError(phase string, err Error) {
+	defer func() {
+		if recover() != nil {
+			return
+		}
+	}()
+	if isTypedNilError(err) {
+		err = NewError(transactionErrorName, phase+" hook returned typed-nil error")
+	}
+	if this.logger != nil {
+		this.logger.Error(phase+" hook failed", "error", err.Error())
+	} else {
+		err.LogError()
 	}
 }
 

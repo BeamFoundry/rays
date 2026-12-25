@@ -35,6 +35,12 @@ func (panickingReportError) LogError(...any) { panic("LogError() reporting panic
 
 var _ Error = panickingReportError{}
 
+type panickingPlainError struct{}
+
+func (panickingPlainError) Error() string { panic("plain error Error() panic") }
+
+var _ error = panickingPlainError{}
+
 type mockResource struct {
 	//nolint:containedctx // Stores bound context for test verification
 	ctx        context.Context
@@ -987,14 +993,120 @@ var _ = Describe("DefaultTransactionManager", func() {
 						return panickingReportError{}
 					})).To(Succeed())
 					Expect(mgr.AfterCommit(func() Error {
+						ran = append(ran, "panicking-plain-error")
+						panic(panickingPlainError{})
+					})).To(Succeed())
+					Expect(mgr.AfterCommit(func() Error {
 						ran = append(ran, "after-all")
 						return nil
 					})).To(Succeed())
 					return nil
 				})
 				Expect(err).To(Succeed())
-				Expect(ran).To(Equal([]string{"typed-nil", "panicking-report", "after-all"}))
+				Expect(ran).To(Equal([]string{"typed-nil", "panicking-report", "panicking-plain-error", "after-all"}))
 			}
+		})
+
+		It("resets finalization guards on panic so End() can clean up after Commit(), commit-error Rollback(), or auto-rollback panics", func() {
+			// 1. Provider Commit() panics -> deferred End() still rolls back, ends providers, clears txLocal, and runs AfterRollback
+			var rbHookRan bool
+			sqlTx.onCommit = func() { panic("commit panic") }
+			Expect(func() {
+				Expect(txMgr.Transactional(func() Error {
+					_ = sqlTx.Get()
+					Expect(txMgr.AfterRollback(func() Error {
+						rbHookRan = true
+						return nil
+					})).To(Succeed())
+					return nil
+				})).To(Succeed())
+			}).To(PanicWith("commit panic"))
+			sqlTx.onCommit = nil
+			Expect(txMgr.IsActive()).To(BeFalse())
+			Expect(sqlTx.lastSession.Get().rolledBack).To(BeTrue())
+			Expect(sqlTx.lastSession.Get().ended).To(BeTrue())
+			Expect(rbHookRan).To(BeTrue())
+
+			// 2. Provider Rollback() panics during commit-error rollback -> deferred End() still ends providers and runs AfterRollback
+			rbHookRan = false
+			sqlTx.commitErr = NewError("SqlCommitErr", "commit failed")
+			mongoTx.onRollback = func() { panic("commit-error rollback panic") }
+			Expect(func() {
+				Expect(txMgr.Transactional(func() Error {
+					_ = sqlTx.Get()
+					_ = mongoTx.Get()
+					Expect(txMgr.AfterRollback(func() Error {
+						rbHookRan = true
+						return nil
+					})).To(Succeed())
+					return nil
+				})).To(Succeed())
+			}).To(PanicWith("commit-error rollback panic"))
+			sqlTx.commitErr = nil
+			mongoTx.onRollback = nil
+			Expect(txMgr.IsActive()).To(BeFalse())
+			Expect(sqlTx.lastSession.Get().ended).To(BeTrue())
+			Expect(mongoTx.lastSession.Get().ended).To(BeTrue())
+			Expect(rbHookRan).To(BeTrue())
+
+			// 3. Provider Rollback() panics during End() auto-rollback -> state.ending resets so a retry End() finishes cleanup
+			rbHookRan = false
+			sqlTx.onRollback = func() { panic("auto-rollback panic") }
+			Expect(txMgr.Start()).To(Succeed())
+			_ = sqlTx.Get()
+			Expect(txMgr.AfterRollback(func() Error {
+				rbHookRan = true
+				return nil
+			})).To(Succeed())
+			Expect(func() { txMgr.End() }).To(PanicWith("auto-rollback panic"))
+			sqlTx.onRollback = nil
+
+			// Retry End() must succeed now that state.ending was cleared on panic
+			txMgr.End()
+			Expect(txMgr.IsActive()).To(BeFalse())
+			Expect(sqlTx.lastSession.Get().ended).To(BeTrue())
+			Expect(rbHookRan).To(BeTrue())
+
+			// 4. Manual caller recovers a provider Commit() panic before End() -> retry Commit/Enlist/hooks must be rejected
+			var sqlCommitCount int
+			var commitHookRan, manualRbHookRan bool
+			sqlTx.onCommit = func() { sqlCommitCount++ }
+			mongoTx.onCommit = func() { panic("mongo commit panic") }
+
+			Expect(txMgr.Start()).To(Succeed())
+			_ = sqlTx.Get()
+			_ = mongoTx.Get()
+			Expect(txMgr.AfterCommit(func() Error {
+				commitHookRan = true
+				return nil
+			})).To(Succeed())
+			Expect(txMgr.AfterRollback(func() Error {
+				manualRbHookRan = true
+				return nil
+			})).To(Succeed())
+
+			Expect(func() {
+				Expect(txMgr.Commit()).To(Succeed())
+			}).To(PanicWith("mongo commit panic"))
+			sqlTx.onCommit = nil
+			mongoTx.onCommit = nil
+
+			Expect(sqlCommitCount).To(Equal(1))
+			Expect(txMgr.Error()).To(HaveOccurred())
+			// Retrying Commit, Enlist, or hook registration before End() must fail with the recorded error
+			thirdTx := newMockTransactional("redis", txMgr)
+			Expect(txMgr.Commit()).To(Equal(txMgr.Error()))
+			Expect(sqlCommitCount).To(Equal(1))
+			Expect(txMgr.Enlist(thirdTx)).To(Equal(txMgr.Error()))
+			Expect(txMgr.BeforeCommit(func() Error { return nil })).To(Equal(txMgr.Error()))
+			Expect(txMgr.AfterCommit(func() Error { return nil })).To(Equal(txMgr.Error()))
+			Expect(txMgr.AfterRollback(func() Error { return nil })).To(Equal(txMgr.Error()))
+
+			// Cleanup via End() succeeds, discards AfterCommit, and dispatches AfterRollback
+			txMgr.End()
+			Expect(txMgr.IsActive()).To(BeFalse())
+			Expect(commitHookRan).To(BeFalse())
+			Expect(manualRbHookRan).To(BeTrue())
 		})
 
 		It("aborts Commit and runs AfterRollback if a provider calls Rollback() during Commit() and returns nil", func() {
