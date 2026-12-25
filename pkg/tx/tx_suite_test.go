@@ -24,6 +24,17 @@ func TestTx(t *testing.T) {
 
 type ctxKey string
 
+type embeddedError = Error
+
+type panickingReportError struct {
+	embeddedError
+}
+
+func (panickingReportError) Error() string   { panic("Error() formatting panic") }
+func (panickingReportError) LogError(...any) { panic("LogError() reporting panic") }
+
+var _ Error = panickingReportError{}
+
 type mockResource struct {
 	//nolint:containedctx // Stores bound context for test verification
 	ctx        context.Context
@@ -960,6 +971,223 @@ var _ = Describe("DefaultTransactionManager", func() {
 				mgr.End()
 				Expect(rbRan).To(Equal([]string{"r3-err", "r2-panic", "r1-ok"}))
 			}
+		})
+
+		It("handles typed-nil Error returns and reporting panics inside AfterCommit hooks with and without logger", func() {
+			for _, mgr := range []TransactionManager{txMgr, DefaultTransactionManager{}.New()} {
+				var ran []string
+				err := mgr.Transactional(func() Error {
+					Expect(mgr.AfterCommit(func() Error {
+						ran = append(ran, "typed-nil")
+						var typedNil *DefaultError
+						return typedNil
+					})).To(Succeed())
+					Expect(mgr.AfterCommit(func() Error {
+						ran = append(ran, "panicking-report")
+						return panickingReportError{}
+					})).To(Succeed())
+					Expect(mgr.AfterCommit(func() Error {
+						ran = append(ran, "after-all")
+						return nil
+					})).To(Succeed())
+					return nil
+				})
+				Expect(err).To(Succeed())
+				Expect(ran).To(Equal([]string{"typed-nil", "panicking-report", "after-all"}))
+			}
+		})
+
+		It("aborts Commit and runs AfterRollback if a provider calls Rollback() during Commit() and returns nil", func() {
+			var events []string
+			sqlTx.onCommit = func() {
+				events = append(events, "sql-commit-rollback")
+				Expect(txMgr.Rollback()).To(Succeed())
+			}
+			mongoTx.onCommit = func() {
+				events = append(events, "mongo-commit-unexpected")
+			}
+
+			err := txMgr.Transactional(func() Error {
+				_ = sqlTx.Get()
+				_ = mongoTx.Get()
+				Expect(txMgr.AfterCommit(func() Error {
+					events = append(events, "after-commit-unexpected")
+					return nil
+				})).To(Succeed())
+				Expect(txMgr.AfterRollback(func() Error {
+					events = append(events, "after-rollback")
+					return nil
+				})).To(Succeed())
+				return nil
+			})
+
+			Expect(err).To(HaveOccurred())
+			Expect(sqlTx.lastSession.Get().rolledBack).To(BeTrue())
+			Expect(mongoTx.lastSession.Get().committed).To(BeFalse())
+			Expect(mongoTx.lastSession.Get().rolledBack).To(BeTrue())
+			Expect(events).To(Equal([]string{"sql-commit-rollback", "after-rollback"}))
+		})
+
+		It("ignores re-entrant End() calls from BeforeCommit and provider Commit, Rollback, and End methods", func() {
+			// Re-entrant End() during BeforeCommit, provider Commit, and provider End
+			var events []string
+			sqlTx.onCommit = func() {
+				events = append(events, "sql-commit")
+				txMgr.End()
+			}
+			mongoTx.onEnd = func() {
+				events = append(events, "mongo-end")
+				txMgr.End()
+			}
+			sqlTx.onEnd = func() {
+				events = append(events, "sql-end")
+				txMgr.End()
+			}
+
+			err := txMgr.Transactional(func() Error {
+				_ = sqlTx.Get()
+				_ = mongoTx.Get()
+				Expect(txMgr.BeforeCommit(func() Error {
+					events = append(events, "before-commit")
+					txMgr.End()
+					return nil
+				})).To(Succeed())
+				Expect(txMgr.AfterCommit(func() Error {
+					events = append(events, "after-commit")
+					return nil
+				})).To(Succeed())
+				return nil
+			})
+			Expect(err).To(Succeed())
+			Expect(events).To(Equal([]string{
+				"before-commit",
+				"sql-commit",
+				"mongo-end",
+				"sql-end",
+				"after-commit",
+			}))
+
+			// Re-entrant End() during provider Rollback must not dispatch AfterRollback early
+			events = nil
+			sqlTx.onCommit = nil
+			mongoTx.onEnd = func() { events = append(events, "mongo-end") }
+			sqlTx.onEnd = func() { events = append(events, "sql-end") }
+			mongoTx.onRollback = func() {
+				events = append(events, "mongo-rb")
+				txMgr.End()
+			}
+			sqlTx.onRollback = func() {
+				events = append(events, "sql-rb")
+			}
+
+			Expect(txMgr.Start()).To(Succeed())
+			_ = sqlTx.Get()
+			_ = mongoTx.Get()
+			Expect(txMgr.AfterRollback(func() Error {
+				events = append(events, "after-rollback")
+				return nil
+			})).To(Succeed())
+			Expect(txMgr.Rollback()).To(Succeed())
+			Expect(events).To(Equal([]string{"mongo-rb", "sql-rb"}))
+			txMgr.End()
+			Expect(events).To(Equal([]string{"mongo-rb", "sql-rb", "mongo-end", "sql-end", "after-rollback"}))
+		})
+
+		It("ends all providers, clears txLocal, runs outcome hooks, and re-raises the first panic if provider End() panics", func() {
+			var events []string
+			mongoTx.onEnd = func() {
+				events = append(events, "mongo-end-panic")
+				panic("mongo end panic")
+			}
+			sqlTx.onEnd = func() {
+				events = append(events, "sql-end-panic")
+				panic("sql end panic")
+			}
+
+			Expect(txMgr.Start()).To(Succeed())
+			_ = sqlTx.Get()
+			_ = mongoTx.Get()
+			Expect(txMgr.AfterCommit(func() Error {
+				events = append(events, "after-commit")
+				Expect(txMgr.IsActive()).To(BeFalse())
+				return nil
+			})).To(Succeed())
+			Expect(txMgr.Commit()).To(Succeed())
+
+			Expect(func() { txMgr.End() }).To(PanicWith("mongo end panic"))
+			Expect(txMgr.IsActive()).To(BeFalse())
+			Expect(events).To(Equal([]string{"mongo-end-panic", "sql-end-panic", "after-commit"}))
+			// Clean up mock ThreadLocals left populated because onEnd panicked before mock End() called local.Remove()
+			sqlTx.local.Remove()
+			mongoTx.local.Remove()
+
+			// Nested Transactional() inside hook #1 whose provider End() panics must not leak tx state into hook #2
+			sqlTx.onEnd = nil
+			mongoTx.onEnd = nil
+			var hook2Ran bool
+			Expect(txMgr.Transactional(func() Error {
+				Expect(txMgr.AfterCommit(func() Error {
+					mongoTx.onEnd = func() { panic("nested mongo end panic") }
+					defer func() { mongoTx.onEnd = nil }()
+					return txMgr.Transactional(func() Error {
+						_ = sqlTx.Get()
+						_ = mongoTx.Get()
+						return nil
+					})
+				})).To(Succeed())
+				Expect(txMgr.AfterCommit(func() Error {
+					Expect(txMgr.IsActive()).To(BeFalse())
+					Expect(sqlTx.local.Get()).To(BeNil())
+					return txMgr.Transactional(func() Error {
+						hook2Ran = true
+						_ = sqlTx.Get()
+						return nil
+					})
+				})).To(Succeed())
+				return nil
+			})).To(Succeed())
+			Expect(hook2Ran).To(BeTrue())
+		})
+
+		It("scopes and restores GetContext across independent AfterCommit and AfterRollback hooks", func() {
+			// 1. Bound context is preserved across hooks even when hook #1 calls SetContext + ClearContext
+			outerCtx := context.WithValue(context.Background(), ctxKey("req"), "outer")
+			innerCtx := context.WithValue(context.Background(), ctxKey("req"), "inner")
+			txMgr.SetContext(outerCtx)
+
+			var hook2Ctx context.Context
+			Expect(txMgr.Transactional(func() Error {
+				Expect(txMgr.AfterCommit(func() Error {
+					txMgr.SetContext(innerCtx)
+					defer txMgr.ClearContext()
+					Expect(txMgr.GetContext()).To(Equal(innerCtx))
+					return nil
+				})).To(Succeed())
+				Expect(txMgr.AfterCommit(func() Error {
+					hook2Ctx = txMgr.GetContext()
+					return nil
+				})).To(Succeed())
+				return nil
+			})).To(Succeed())
+			Expect(hook2Ctx).To(Equal(outerCtx))
+			Expect(txMgr.GetContext()).To(Equal(outerCtx))
+
+			// 2. Unset context stays unset (context.Background()) across hooks even if hook #1 calls SetContext without ClearContext
+			txMgr.ClearContext()
+			var rbHook1Ctx context.Context
+			Expect(txMgr.Start()).To(Succeed())
+			Expect(txMgr.AfterRollback(func() Error {
+				rbHook1Ctx = txMgr.GetContext()
+				return nil
+			})).To(Succeed())
+			Expect(txMgr.AfterRollback(func() Error {
+				txMgr.SetContext(innerCtx)
+				return nil
+			})).To(Succeed())
+			Expect(txMgr.Rollback()).To(Succeed())
+			txMgr.End()
+			Expect(rbHook1Ctx).To(Equal(context.Background()))
+			Expect(txMgr.GetContext()).To(Equal(context.Background()))
 		})
 	})
 })

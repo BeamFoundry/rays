@@ -2,6 +2,7 @@ package tx
 
 import (
 	"context"
+	"reflect"
 	"slices"
 
 	"github.com/timandy/routine"
@@ -23,6 +24,7 @@ type transactionState struct {
 	committed           bool
 	rolledBack          bool
 	rollingBack         bool
+	ending              bool
 }
 
 // DefaultTransactionManager is the default [TransactionManager] implementation,
@@ -39,7 +41,7 @@ var _ TransactionManager = &DefaultTransactionManager{}
 
 // New creates and initializes a new [DefaultTransactionManager].
 func (this DefaultTransactionManager) New() *DefaultTransactionManager {
-	this.ctxLocal = routine.NewThreadLocalWithInitial(context.Background)
+	this.ctxLocal = routine.NewThreadLocal[context.Context]()
 	this.txLocal = routine.NewThreadLocal[*transactionState]()
 	return &this
 }
@@ -57,12 +59,23 @@ func (this *DefaultTransactionManager) SetContext(ctx context.Context) {
 // GetContext returns the [context.Context] bound to the current goroutine,
 // or [context.Background] if none is set.
 func (this *DefaultTransactionManager) GetContext() context.Context {
-	return this.ctxLocal.Get()
+	if ctx := this.ctxLocal.Get(); ctx != nil {
+		return ctx
+	}
+	return context.Background()
 }
 
 // ClearContext resets the [context.Context] for the current goroutine back to default.
 func (this *DefaultTransactionManager) ClearContext() {
 	this.ctxLocal.Remove()
+}
+
+func (this *DefaultTransactionManager) restoreContext(saved context.Context) {
+	if saved == nil {
+		this.ctxLocal.Remove()
+		return
+	}
+	this.ctxLocal.Set(saved)
 }
 
 // Start begins a new coordinated transaction on the current goroutine.
@@ -231,6 +244,11 @@ func (this *DefaultTransactionManager) Commit() Error {
 				state.afterCommit = nil
 				return state.err
 			}
+			if state.rolledBack {
+				state.committingProviders = false
+				state.afterCommit = nil
+				return NewError(transactionErrorName, "Transaction has already been rolled back")
+			}
 			continue
 		}
 		state.err = err
@@ -329,18 +347,23 @@ func (this *DefaultTransactionManager) rollbackState(state *transactionState) Er
 // instances on the current goroutine.
 func (this *DefaultTransactionManager) End() {
 	state := this.txLocal.Get()
-	if state == nil {
+	if state == nil || state.ending || state.rollingBack || state.committingProviders || state.beforeCommitting {
 		return
 	}
+	state.ending = true
 	if this.logger != nil {
 		this.logger.Trace("End Transaction", "manager", "DefaultTransactionManager", "providers", len(state.providers))
 	}
-	if !state.committed && !state.rolledBack && !state.rollingBack {
+	if !state.committed && !state.rolledBack {
 		//nolint:errcheck // Best-effort rollback on cleanup when transaction was not finalized
 		this.rollbackState(state)
 	}
+
+	var firstPanic any
 	for _, v := range slices.Backward(state.providers) {
-		v.End()
+		if r := endProviderSafely(v); r != nil && firstPanic == nil {
+			firstPanic = r
+		}
 	}
 
 	committed := state.committed
@@ -352,26 +375,56 @@ func (this *DefaultTransactionManager) End() {
 
 	this.txLocal.Remove()
 
+	savedCtx := this.ctxLocal.Get()
 	if committed {
 		for _, hook := range afterCommit {
-			this.runAfterHook("AfterCommit", hook)
+			this.runAfterHook(savedCtx, "AfterCommit", hook)
 		}
 	} else {
 		for _, hook := range slices.Backward(afterRollback) {
-			this.runAfterHook("AfterRollback", hook)
+			this.runAfterHook(savedCtx, "AfterRollback", hook)
 		}
+	}
+
+	if firstPanic != nil {
+		panic(firstPanic)
 	}
 }
 
-func (this *DefaultTransactionManager) runAfterHook(phase string, hook func() Error) {
+func endProviderSafely(provider TransactionProvider) (recovered any) {
+	defer func() {
+		recovered = recover()
+	}()
+	provider.End()
+	return nil
+}
+
+func isTypedNilError(err Error) bool {
+	v := reflect.ValueOf(err)
+	switch v.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Map, reflect.Slice, reflect.Chan, reflect.Func:
+		return v.IsNil()
+	default:
+		return false
+	}
+}
+
+func (this *DefaultTransactionManager) runAfterHook(savedCtx context.Context, phase string, hook func() Error) {
+	defer this.restoreContext(savedCtx)
 	if err := Try(func() {
 		RaiseErr(hook())
 	}); err != nil {
-		if this.logger != nil {
-			this.logger.Error(phase+" hook failed", "error", err.Error())
-		} else {
-			err.LogError()
-		}
+		//nolint:errcheck // Isolate reporting/formatting panics so remaining hooks still run
+		Try(func() {
+			if isTypedNilError(err) {
+				err = NewError(transactionErrorName, phase+" hook returned typed-nil error")
+			}
+			if this.logger != nil {
+				this.logger.Error(phase+" hook failed", "error", err.Error())
+			} else {
+				err.LogError()
+			}
+		})
 	}
 }
 

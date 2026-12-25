@@ -251,6 +251,7 @@ func (this *OrderService) PlaceOrderWithTimeout(order *Order, timeout time.Durat
 Non-database participants (such as cache synchronization in `rays-cache` or event publishing in `rays-windmill`) can register callbacks tied to the transaction outcome without enlisting as a `TransactionProvider`:
 
 ```go
+// Assumes OrderService also injects eventBus, stagingStore, and defines validateTotals.
 func (this *OrderService) PlaceOrder(order *Order) Error {
     return this.txManager.Transactional(func() Error {
         if _, err := this.orderRepo.Save(order); err != nil {
@@ -281,9 +282,9 @@ func (this *OrderService) PlaceOrder(order *Order) Error {
 
 #### Execution Guarantees
 
-- **Active Transaction Required**: All three methods mirror `Enlist(...)` and return a `TransactionError` if `fn == nil`, no transaction is active, or the transaction is already errored/finalized.
+- **Active Transaction Required**: All three methods mirror `Enlist(...)`: they return a `TransactionError` if `fn == nil`, no transaction is active, or the transaction is already finalized, and return the recorded transaction `Error` (for example, a `RepositoryError`) if the transaction has already errored.
 - **`BeforeCommit` (FIFO)**: Executes inside `Commit()` strictly before enlisted providers commit. The transaction remains active (`IsActive() == true`), so callbacks may enlist additional providers or register more `BeforeCommit` / `AfterCommit` / `AfterRollback` hooks (drained FIFO until empty). Returning an `Error`, calling `SetError`/`Rollback`, or panicking aborts the commit, rolls back providers, discards `AfterCommit` hooks, and triggers `AfterRollback` on `End()`.
-- **`AfterCommit` (FIFO) & `AfterRollback` (LIFO)**: Execute inside `End()` strictly **after** the transaction has finalized, all enlisted providers have ended (`provider.End()`), and goroutine-local transaction state has been cleared (`IsActive() == false`). `AfterCommit` runs only when every provider committed; `AfterRollback` runs whenever a transaction ends without committing (note that rollback is best-effort and earlier providers may remain committed if a later provider failed during `Commit()`). Because `GetContext()` remains intact and provider sessions are already cleaned up, post-finalization hooks can safely read from repositories or start new `Transactional(...)` blocks. In `Transactional(...)`, `End()` runs via `defer` before `Transactional(...)` returns.
+- **`AfterCommit` (FIFO) & `AfterRollback` (LIFO)**: Execute inside `End()` strictly **after** the transaction has finalized, all enlisted providers have ended (`provider.End()`), and goroutine-local transaction state has been cleared (`IsActive() == false`). `AfterCommit` runs only when every provider committed; `AfterRollback` runs whenever a transaction ends without committing (note that rollback is best-effort and earlier providers may remain committed if a later provider failed during `Commit()`). The goroutine's `GetContext()` binding is preserved and restored around each callback, and provider sessions are already cleaned up, so post-finalization hooks can safely read from repositories, bind nested contexts, or start new `Transactional(...)` blocks without affecting sibling hooks. In `Transactional(...)`, `End()` runs via `defer` before `Transactional(...)` returns.
 - **Error & Panic Isolation**: Each `AfterCommit` and `AfterRollback` callback is wrapped in `Try(...)`; returned errors or panics are logged and isolated so all remaining hooks still execute and an already-committed transaction is never turned into a commit error.
 
 ---
