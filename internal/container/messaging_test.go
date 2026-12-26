@@ -853,9 +853,22 @@ var _ = Describe("Container MessageListener", func() {
 		AddBeamFor(bootSvc)
 
 		Expect(GetContainer().Initialize()).To(Succeed())
+		Expect(sub.lastCtxErr()).To(Succeed())
 		Expect(bootSvc.subAtBoot.Load()).To(Equal(int64(0)))
 		Expect(sub.subCalls).To(Equal(2))
 		Expect(GetContainer().Shutdown()).To(Succeed())
+		Expect(sub.lastCtxErr()).To(Equal(context.Canceled))
+
+		// Reset also cancels the active subscription context when Shutdown was not called directly
+		GetContainer().Reset()
+		subReset := &customSubscriber{}
+		testListenerCustomSub = subReset
+		AddBeamFor(&customSubscriberConfig{})
+		AddBeamFor(&listenerTwoDefaultTopics{})
+		Expect(GetContainer().Initialize()).To(Succeed())
+		Expect(subReset.lastCtxErr()).To(Succeed())
+		GetContainer().Reset()
+		Expect(subReset.lastCtxErr()).To(Equal(context.Canceled))
 	})
 
 	It("rejects late subscription commits after Shutdown starts during Subscribe and closes every opened subscription", func() {

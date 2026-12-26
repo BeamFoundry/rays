@@ -175,22 +175,53 @@ var _ = Describe("MessagingRefs", func() {
 		Expect(resetFake.Published("reset.batch")).To(BeEmpty())
 		Expect(resetFake.Published("reset.topic")).To(BeEmpty())
 
-		// Non-FakePubSub Publisher still commits deferred AfterCommit publishes normally
+		// Types embedding *FakePubSub inherit generation guards and discard stale publishes after Reset
 		wrappedPub := &wrappedRefPublisher{FakePubSub: messaging.NewFakePubSub()}
 		wrappedHost := &rebindHost{}
 		Expect(messaging.BindMessagingRefs(wrappedHost, &messaging.RefBindings{
 			Publisher: wrappedPub,
 			TxManager: txMgr,
 		})).To(Succeed())
+		var postWrappedTopicCalled, postWrappedBatchCalled bool
 		Expect(txMgr.Transactional(func() Error {
 			Expect(wrappedHost.pub.Publish(context.Background(), "wrapped.topic", messaging.NewMessage("w1", nil), messaging.WithAfterCommit())).To(Succeed())
 			Expect(wrappedHost.pub.PublishBatch(context.Background(), "wrapped.batch", []*messaging.Message{
 				messaging.NewMessage("w2", nil),
 			}, messaging.WithAfterCommit())).To(Succeed())
+			wrappedPub.Reset()
+			_, subErr := wrappedPub.Subscribe(context.Background(), "wrapped.topic", func(_ context.Context, _ *messaging.Message) Error {
+				postWrappedTopicCalled = true
+				return nil
+			})
+			Expect(subErr).NotTo(HaveOccurred())
+			_, subErr = wrappedPub.Subscribe(context.Background(), "wrapped.batch", func(_ context.Context, _ *messaging.Message) Error {
+				postWrappedBatchCalled = true
+				return nil
+			})
+			Expect(subErr).NotTo(HaveOccurred())
 			return nil
 		})).To(Succeed())
-		Expect(wrappedPub.Published("wrapped.topic")).To(HaveLen(1))
-		Expect(wrappedPub.Published("wrapped.batch")).To(HaveLen(1))
+		Expect(postWrappedTopicCalled).To(BeFalse())
+		Expect(postWrappedBatchCalled).To(BeFalse())
+		Expect(wrappedPub.Published("wrapped.topic")).To(BeEmpty())
+		Expect(wrappedPub.Published("wrapped.batch")).To(BeEmpty())
+
+		// Non-FakePubSub Publisher still commits deferred AfterCommit publishes normally
+		stubPub := &stubRefPublisher{inner: messaging.NewFakePubSub()}
+		stubHost := &rebindHost{}
+		Expect(messaging.BindMessagingRefs(stubHost, &messaging.RefBindings{
+			Publisher: stubPub,
+			TxManager: txMgr,
+		})).To(Succeed())
+		Expect(txMgr.Transactional(func() Error {
+			Expect(stubHost.pub.Publish(context.Background(), "stub.topic", messaging.NewMessage("s1", nil), messaging.WithAfterCommit())).To(Succeed())
+			Expect(stubHost.pub.PublishBatch(context.Background(), "stub.batch", []*messaging.Message{
+				messaging.NewMessage("s2", nil),
+			}, messaging.WithAfterCommit())).To(Succeed())
+			return nil
+		})).To(Succeed())
+		Expect(stubPub.inner.Published("stub.topic")).To(HaveLen(1))
+		Expect(stubPub.inner.Published("stub.batch")).To(HaveLen(1))
 
 		// TopicRef with afterCommit=true snapshots option metadata before deferral
 		var gotOrder *sampleEvent
@@ -366,4 +397,20 @@ var _ = Describe("MessagingRefs", func() {
 
 type wrappedRefPublisher struct {
 	*messaging.FakePubSub
+}
+
+type stubRefPublisher struct {
+	inner *messaging.FakePubSub
+}
+
+func (s *stubRefPublisher) Publish(ctx context.Context, topic string, msg *messaging.Message, opts ...messaging.PublishOption) Error {
+	return s.inner.Publish(ctx, topic, msg, opts...)
+}
+
+func (s *stubRefPublisher) PublishBatch(ctx context.Context, topic string, msgs []*messaging.Message, opts ...messaging.PublishOption) Error {
+	return s.inner.PublishBatch(ctx, topic, msgs, opts...)
+}
+
+func (s *stubRefPublisher) Close() Error {
+	return s.inner.Close()
 }

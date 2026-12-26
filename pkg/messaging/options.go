@@ -120,6 +120,10 @@ func WithMetadataMap(m Metadata) PublishOption {
 // WithAfterCommit defers publishing via [TransactionManager.AfterCommit] when a
 // Rays transaction is currently active on the calling goroutine. When no transaction
 // is active (or no TransactionManager is wired), publishing proceeds immediately.
+//
+// Post-commit delivery is best-effort: broker errors occurring after the transaction
+// commits are logged by the [TransactionManager] and cannot roll back the committed
+// transaction. Use a transactional outbox when guaranteed delivery is required.
 func WithAfterCommit() PublishOption {
 	return func(o *PublishOptions) {
 		o.AfterCommit = true

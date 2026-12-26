@@ -497,14 +497,19 @@ func publishWithRefTx(
 	return pub.Publish(ctx, topic, msg, opts...)
 }
 
+type generationPublisher interface {
+	currentGeneration() uint64
+	isGeneration(gen uint64) bool
+}
+
 func capturePublisherGuard(pub Publisher) func() bool {
-	fake, ok := pub.(*FakePubSub)
+	genPub, ok := pub.(generationPublisher)
 	if !ok {
 		return nil
 	}
-	gen := fake.currentGeneration()
+	gen := genPub.currentGeneration()
 	return func() bool {
-		return fake.isGeneration(gen)
+		return genPub.isGeneration(gen)
 	}
 }
 

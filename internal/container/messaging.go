@@ -77,11 +77,14 @@ func (this *Container) startMessageListeners(pending []pendingMessageListener) E
 	}
 
 	subCtx, subCancel := context.WithCancel(context.Background())
+	started := false
 	defer func() {
-		this.runLock.Lock()
-		this.subCancel = nil
-		this.runLock.Unlock()
-		subCancel()
+		if !started {
+			this.runLock.Lock()
+			this.subCancel = nil
+			this.runLock.Unlock()
+			subCancel()
+		}
 	}()
 
 	for i := range pending {
@@ -122,6 +125,7 @@ func (this *Container) startMessageListeners(pending []pendingMessageListener) E
 		this.runLock.Unlock()
 	}
 
+	started = true
 	return nil
 }
 
