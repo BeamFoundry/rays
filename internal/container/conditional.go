@@ -36,10 +36,14 @@ func (this *ConditionalOnProfileEvaluator) EvaluateFieldCondition(beam Beam, fie
 		return false, err
 	}
 
-	rawProfiles := strings.TrimSpace(vals.GetOrDefault(NameAttribute, ""))
-	if rawProfiles == "" {
+	if !vals.Has(NameAttribute) {
 		services.Get().Logger.Trace("Empty profile name, assuming true", "type", beam.Type())
 		return true, nil
+	}
+	rawProfiles := strings.TrimSpace(vals.GetOrDefault(NameAttribute, ""))
+	if rawProfiles == "" {
+		services.Get().Logger.Trace("Blank profile expression, returning false", "type", beam.Type())
+		return false, nil
 	}
 	activeProfiles := environment.ActiveProfiles()
 	for profile := range strings.SplitSeq(rawProfiles, ",") {

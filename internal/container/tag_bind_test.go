@@ -152,6 +152,22 @@ func (c *PlaceholderStorageConfig) CommaQualifierStorage(
 	return &PlaceholderStorage{id: "east-blue-storage"}
 }
 
+func (c *PlaceholderStorageConfig) TrailingCommaQualifierStorage(
+	_ struct {
+		Qualifier `Name:"east,"`
+	},
+) *PlaceholderStorage {
+	return &PlaceholderStorage{id: "trailing-comma-storage"}
+}
+
+func (c *PlaceholderStorageConfig) LeadingEqQualifierStorage(
+	_ struct {
+		Qualifier `Name:"=blue"`
+	},
+) *PlaceholderStorage {
+	return &PlaceholderStorage{id: "leading-eq-storage"}
+}
+
 type PlaceholderInjectConsumer struct {
 	Service
 	selected *PlaceholderStorage `@:"Inject,Qualifier{${app.storage.selected}}"`
@@ -159,8 +175,20 @@ type PlaceholderInjectConsumer struct {
 
 type LiteralQualifierConsumer struct {
 	Service
-	keyed *PlaceholderStorage `@:"Inject,Qualifier{tenant=${app.color:blue}}"`
-	comma *PlaceholderStorage `@:"Inject,Qualifier{east,blue}"`
+	keyed         *PlaceholderStorage `@:"Inject,Qualifier{tenant=${app.color:blue}}"`
+	comma         *PlaceholderStorage `@:"Inject,Qualifier{east,blue}"`
+	trailingComma *PlaceholderStorage `@:"Inject,Qualifier{east,}"`
+	leadingEq     *PlaceholderStorage `@:"Inject,Qualifier{=blue}"`
+}
+
+type MalformedInjectOptionsConsumer struct {
+	Service
+	broken map[string]*PlaceholderStorage `@:"Inject{GroupBy=Server,}"` //nolint:unused // Intentionally malformed to verify strict Inject option parsing
+}
+
+type BlankPlaceholderProfileBeam struct {
+	Component
+	ConditionalOnProfile `Name:"${app.feature.profiles}"`
 }
 
 type MalformedInjectConsumer struct {
@@ -322,10 +350,18 @@ var _ = Describe("Container Tag Binding & Placeholder Integration", func() {
 		Expect(consumer.keyed.id).To(Equal("tenant-blue-storage"))
 		Expect(consumer.comma).NotTo(BeNil())
 		Expect(consumer.comma.id).To(Equal("east-blue-storage"))
+		Expect(consumer.trailingComma).NotTo(BeNil())
+		Expect(consumer.trailingComma.id).To(Equal("trailing-comma-storage"))
+		Expect(consumer.leadingEq).NotTo(BeNil())
+		Expect(consumer.leadingEq.id).To(Equal("leading-eq-storage"))
 	})
 
 	It("rejects malformed @ tags during beam validation instead of silently skipping injection", func() {
 		_, err := GetContainer().AddBeamFor(&MalformedInjectConsumer{})
+		Expect(err).To(HaveOccurred())
+		Expect(err.Name()).To(Equal("AnnotationTagError"))
+
+		_, err = GetContainer().AddBeamFor(&MalformedInjectOptionsConsumer{})
 		Expect(err).To(HaveOccurred())
 		Expect(err.Name()).To(Equal("AnnotationTagError"))
 
@@ -375,5 +411,32 @@ var _ = Describe("Container Tag Binding & Placeholder Integration", func() {
 		Expect(afMissing).NotTo(BeNil())
 		Expect(afMissing.Err()).To(HaveOccurred())
 		Expect(afMissing.Err().Name()).To(Equal("AnnotationTagError"))
+	})
+
+	It("treats ConditionalOnProfile expressions resolving to blank/whitespace as false rather than unconditional", func() {
+		Expect(GetContainer().LoadConfig(map[string]any{
+			"app": map[string]any{
+				"feature": map[string]any{
+					"profiles": "   ",
+				},
+			},
+		})).NotTo(HaveOccurred())
+		Expect(GetContainer().SetActiveProfiles([]string{"dev"})).NotTo(HaveOccurred())
+		AddBeamFor(&BlankPlaceholderProfileBeam{})
+		Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+		Expect(GetContainer().FindBeams(reflect.TypeFor[*BlankPlaceholderProfileBeam]())).To(BeEmpty())
+
+		GetContainer().Reset()
+		Expect(GetContainer().LoadConfig(map[string]any{
+			"app": map[string]any{
+				"feature": map[string]any{
+					"profiles": "dev",
+				},
+			},
+		})).NotTo(HaveOccurred())
+		Expect(GetContainer().SetActiveProfiles([]string{"dev"})).NotTo(HaveOccurred())
+		AddBeamFor(&BlankPlaceholderProfileBeam{})
+		Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+		Expect(GetContainer().FindBeams(reflect.TypeFor[*BlankPlaceholderProfileBeam]())).To(HaveLen(1))
 	})
 })

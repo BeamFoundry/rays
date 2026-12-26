@@ -316,9 +316,11 @@ func isWholeConfigObjectPlaceholder(s string) bool {
 	return err == nil && end == len(s)-1 && colonIdx < 0
 }
 
-// ParseAtTag parses a member `@` struct-tag value (e.g. `Cache{TTL=2m,CacheNil},CacheSkip`
-// or `Cache${app.cache.users}{TTL=2m}`) into a slice of [ParsedAtAnnotation] definitions.
-func ParseAtTag(raw string) ([]ParsedAtAnnotation, Error) {
+// ParseAtTagRaw parses a member `@` struct-tag value into [ParsedAtAnnotation] definitions
+// while preserving each annotation's raw `{...}` body verbatim (without running strict
+// key=value entry validation on the body). Call [ParseAtEntries] on `RawBody` for
+// annotations that expect typed key=value entries.
+func ParseAtTagRaw(raw string) ([]ParsedAtAnnotation, Error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return nil, nil
@@ -357,16 +359,14 @@ func ParseAtTag(raw string) ([]ParsedAtAnnotation, Error) {
 			i = end + 1
 		}
 
-		// Optional `{...}` argument block.
+		// Optional `{...}` argument block (scanned opaquely to preserve literal payloads).
 		if i < len(s) && s[i] == '{' {
 			anno.HasBraces = true
-			bodyStart := i + 1
-			entries, nextIdx, err := scanAtEntries(s, bodyStart, '}')
+			body, nextIdx, err := scanBalancedBraceBody(s, i+1)
 			if err != nil {
 				return nil, err
 			}
-			anno.RawBody = s[bodyStart : nextIdx-1]
-			anno.Entries = entries
+			anno.RawBody = body
 			i = nextIdx
 		}
 
@@ -393,6 +393,37 @@ func ParseAtTag(raw string) ([]ParsedAtAnnotation, Error) {
 	return result, nil
 }
 
+// ParseAtEntries parses the comma-separated key=value or bare entries inside an `@`
+// annotation's `{...}` body (e.g. `TTL=2m,CacheNil=true` or `GroupBy=Server`).
+func ParseAtEntries(rawBody string) ([]ParsedAtEntry, Error) {
+	s := strings.TrimSpace(rawBody)
+	if s == "" {
+		return nil, nil
+	}
+	return scanAtEntries(s)
+}
+
+// ParseAtTag parses a member `@` struct-tag value (e.g. `Cache{TTL=2m,CacheNil},CacheSkip`
+// or `Cache${app.cache.users}{TTL=2m}`) into a slice of [ParsedAtAnnotation] definitions,
+// strictly validating all `{...}` entry blocks.
+func ParseAtTag(raw string) ([]ParsedAtAnnotation, Error) {
+	result, err := ParseAtTagRaw(raw)
+	if err != nil {
+		return nil, err
+	}
+	for i := range result {
+		if !result[i].HasBraces {
+			continue
+		}
+		entries, entryErr := ParseAtEntries(result[i].RawBody)
+		if entryErr != nil {
+			return nil, entryErr
+		}
+		result[i].Entries = entries
+	}
+	return result, nil
+}
+
 // ParseStructAtTag parses an `@` struct-tag value placed directly on an embedded struct marker
 // interface (e.g. `Name=users,TTL=5m`, `${config.cache}`, or `${config.cache},TTL=5m`).
 func ParseStructAtTag(raw string) (string, []ParsedAtEntry, Error) {
@@ -401,7 +432,7 @@ func ParseStructAtTag(raw string) (string, []ParsedAtEntry, Error) {
 		return "", nil, nil
 	}
 
-	entries, _, err := scanAtEntries(s, 0, 0)
+	entries, err := scanAtEntries(s)
 	if err != nil {
 		return "", nil, err
 	}
@@ -433,25 +464,86 @@ func isIdentPart(b byte) bool {
 	return isIdentStart(b) || (b >= '0' && b <= '9') || b == '_'
 }
 
-func scanAtEntries(s string, start int, terminator byte) ([]ParsedAtEntry, int, Error) {
+func scanBalancedBraceBody(s string, start int) (body string, nextIdx int, err Error) {
 	i := start
-	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+	placeholderDepth := 0
+	inSingleQuote := false
+	allowQuote := true
+
+	for i < len(s) {
+		c := s[i]
+		if inSingleQuote {
+			if c == '\\' {
+				if i+1 >= len(s) {
+					return "", -1, NewError("AnnotationTagError", "Trailing escape in quoted @ tag value", "tag", s)
+				}
+				i += 2
+				continue
+			}
+			if c == '\'' {
+				inSingleQuote = false
+				allowQuote = false
+			}
+			i++
+			continue
+		}
+
+		if placeholderDepth == 0 {
+			switch c {
+			case '}':
+				return s[start:i], i + 1, nil
+			case '\\':
+				if i+1 >= len(s) {
+					return "", -1, NewError("AnnotationTagError", "Trailing escape in @ tag", "tag", s)
+				}
+				allowQuote = false
+				i += 2
+				continue
+			case '\'':
+				if allowQuote {
+					inSingleQuote = true
+					i++
+					continue
+				}
+			case ',', '=':
+				allowQuote = true
+				i++
+				continue
+			case ' ', '\t':
+				i++
+				continue
+			}
+		}
+
+		if c == '$' && i+1 < len(s) && s[i+1] == '{' {
+			placeholderDepth++
+			allowQuote = false
+			i += 2
+			continue
+		}
+		if c == '}' && placeholderDepth > 0 {
+			placeholderDepth--
+			i++
+			continue
+		}
+
+		allowQuote = false
 		i++
 	}
-	if terminator != 0 {
-		if i >= len(s) {
-			return nil, -1, NewError("AnnotationTagError", "Unclosed '{' in @ tag", "tag", s)
-		}
-		if s[i] == terminator {
-			return nil, i + 1, nil
-		}
-	}
 
+	if inSingleQuote {
+		return "", -1, NewError("AnnotationTagError", "Unclosed single-quoted value in @ tag", "tag", s)
+	}
+	return "", -1, NewError("AnnotationTagError", "Unclosed '{' in @ tag", "tag", s)
+}
+
+func scanAtEntries(s string) ([]ParsedAtEntry, Error) {
+	i := 0
 	var entries []ParsedAtEntry
 	for {
-		entry, nextIdx, err := scanSingleAtEntry(s, i, terminator)
+		entry, nextIdx, err := scanSingleAtEntry(s, i)
 		if err != nil {
-			return nil, -1, err
+			return nil, err
 		}
 		entries = append(entries, entry)
 		i = nextIdx
@@ -459,33 +551,26 @@ func scanAtEntries(s string, start int, terminator byte) ([]ParsedAtEntry, int, 
 		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
 			i++
 		}
-		if terminator != 0 {
-			if i >= len(s) {
-				return nil, -1, NewError("AnnotationTagError", "Unclosed '{' in @ tag", "tag", s)
-			}
-			if s[i] == terminator {
-				return entries, i + 1, nil
-			}
-		} else if i >= len(s) {
-			return entries, i, nil
+		if i >= len(s) {
+			return entries, nil
 		}
 
 		if s[i] != ',' {
-			return nil, -1, NewError("AnnotationTagError", "Expected ',' between entries in @ tag", "tag", s)
+			return nil, NewError("AnnotationTagError", "Expected ',' between entries in @ tag", "tag", s)
 		}
 		i++
 		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
 			i++
 		}
-		if i >= len(s) || (terminator != 0 && s[i] == terminator) {
-			return nil, -1, NewError("AnnotationTagError", "Trailing comma in @ tag", "tag", s)
+		if i >= len(s) {
+			return nil, NewError("AnnotationTagError", "Trailing comma in @ tag", "tag", s)
 		}
 	}
 }
 
-func scanSingleAtEntry(s string, start int, terminator byte) (ParsedAtEntry, int, Error) {
+func scanSingleAtEntry(s string, start int) (ParsedAtEntry, int, Error) {
 	i := start
-	if i >= len(s) || s[i] == ',' || (terminator != 0 && s[i] == terminator) {
+	if s[i] == ',' {
 		return ParsedAtEntry{}, -1, NewError("AnnotationTagError", "Empty entry in @ tag", "tag", s)
 	}
 
@@ -498,7 +583,7 @@ func scanSingleAtEntry(s string, start int, terminator byte) (ParsedAtEntry, int
 		return ParsedAtEntry{Value: val, HasValue: false}, nextIdx, nil
 	}
 
-	// Scan up to top-level '=', ',', or terminator (respecting `${...}` placeholders and backslash escapes).
+	// Scan up to top-level '=' or ',' (respecting `${...}` placeholders and backslash escapes).
 	buf := make([]byte, 0, len(s)-i)
 	placeholderDepth := 0
 	for i < len(s) {
@@ -509,13 +594,13 @@ func scanSingleAtEntry(s string, start int, terminator byte) (ParsedAtEntry, int
 				if key == "" {
 					return ParsedAtEntry{}, -1, NewError("AnnotationTagError", "Empty key in @ tag", "tag", s)
 				}
-				val, nextIdx, err := scanAtEntryValue(s, i+1, terminator)
+				val, nextIdx, err := scanAtEntryValue(s, i+1)
 				if err != nil {
 					return ParsedAtEntry{}, -1, err
 				}
 				return ParsedAtEntry{Key: key, Value: val, HasValue: true}, nextIdx, nil
 			}
-			if c == ',' || (terminator != 0 && c == terminator) {
+			if c == ',' {
 				break
 			}
 			if c == '\\' {
@@ -555,7 +640,7 @@ func scanSingleAtEntry(s string, start int, terminator byte) (ParsedAtEntry, int
 	return ParsedAtEntry{Value: val, HasValue: false}, i, nil
 }
 
-func scanAtEntryValue(s string, start int, terminator byte) (value string, nextIdx int, err Error) {
+func scanAtEntryValue(s string, start int) (value string, nextIdx int, err Error) {
 	i := start
 	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
 		i++
@@ -569,7 +654,7 @@ func scanAtEntryValue(s string, start int, terminator byte) (value string, nextI
 	for i < len(s) {
 		c := s[i]
 		if placeholderDepth == 0 {
-			if c == ',' || (terminator != 0 && c == terminator) {
+			if c == ',' {
 				break
 			}
 			if c == '\\' {

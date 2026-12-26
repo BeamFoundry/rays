@@ -43,7 +43,7 @@ func parseAnnotationField(field *reflect.StructField, resolve func(string) (stri
 		attributes: map[string]string{},
 		options:    map[string]string{},
 	}
-	parsed, err := ParseAtTag(annotation)
+	parsed, err := ParseAtTagRaw(annotation)
 	if err != nil {
 		if isAnonInterface && isStructMarkerAtTag(annotation) {
 			return nil
@@ -68,7 +68,15 @@ func parseAnnotationField(field *reflect.StructField, resolve func(string) (stri
 		switch {
 		case strings.EqualFold(component.Name, "Autowired"),
 			strings.EqualFold(component.Name, "Inject"):
-			for _, entry := range component.Entries {
+			if !component.HasBraces {
+				continue
+			}
+			entries, entryErr := ParseAtEntries(component.RawBody)
+			if entryErr != nil {
+				annotated.err = entryErr
+				return annotated
+			}
+			for _, entry := range entries {
 				if !entry.HasValue {
 					continue
 				}

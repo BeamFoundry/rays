@@ -212,6 +212,7 @@ var _ = Describe("Tag Parsing & Struct Binding", func() {
 				`Cache{TTL=abc\`,
 				`Cache{abc\`,
 				`Cache{\ }`,
+				`Cache{\ ,TTL=1m}`,
 				`Cache{TTL=${unclosed}`,
 				`Cache{TTL=${unclosed`,
 				`Cache{${unclosed`,
@@ -262,6 +263,32 @@ var _ = Describe("Tag Parsing & Struct Binding", func() {
 
 			_, _, err = ParseStructAtTag(`Name='unclosed`)
 			Expect(err).To(HaveOccurred())
+
+			for _, raw := range []string{
+				`'unclosed`,
+				`TTL='esc\`,
+				`abc\`,
+				`TTL=abc\`,
+				`${unclosed`,
+				`TTL=${unclosed`,
+			} {
+				_, _, err = ParseStructAtTag(raw)
+				Expect(err).To(HaveOccurred(), "expected error for %q", raw)
+			}
+		})
+	})
+
+	Describe("ParseAtTagRaw", func() {
+		It("preserves opaque brace payloads verbatim while respecting quotes, escapes, and placeholders", func() {
+			parsed, err := ParseAtTagRaw(`Inject,Qualifier{east,},Qualifier{=blue},Qualifier{o'brien},Note{a\}b},Quoted{Note='}'},Dyn{${app.q:east,}}`)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(parsed).To(HaveLen(7))
+			Expect(parsed[1].RawBody).To(Equal("east,"))
+			Expect(parsed[2].RawBody).To(Equal("=blue"))
+			Expect(parsed[3].RawBody).To(Equal("o'brien"))
+			Expect(parsed[4].RawBody).To(Equal(`a\}b`))
+			Expect(parsed[5].RawBody).To(Equal(`Note='}'`))
+			Expect(parsed[6].RawBody).To(Equal(`${app.q:east,}`))
 		})
 	})
 

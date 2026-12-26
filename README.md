@@ -489,7 +489,7 @@ type NotificationDispatcher struct {
     Service
 
     // Inject all handlers by Server attribute, defaulting to secondary
-    handlers map[string][]CommandHandler `@:"Inject,GroupBy=Server,Default=secondary"`
+    handlers map[string][]CommandHandler `@:"Inject{GroupBy=Server,Default=secondary}"`
 }
 
 func (d *NotificationDispatcher) Dispatch (serverName string) {
