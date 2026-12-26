@@ -1,12 +1,37 @@
 package services_test
 
 import (
+	"errors"
+
 	"github.com/BeamFoundry/rays/internal/boot/logger"
 	"github.com/BeamFoundry/rays/internal/boot/scheduler"
 	"github.com/BeamFoundry/rays/internal/services"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
+
+type stubConfigProvider struct {
+	vals map[string]string
+}
+
+func (s *stubConfigProvider) GetConfigValue(path string) (string, error) {
+	if v, ok := s.vals[path]; ok {
+		return v, nil
+	}
+	return "", services.ErrConfigNotFound
+}
+
+func (s *stubConfigProvider) UnmarshalSubConfig(_ string, _ any) error {
+	return nil
+}
+
+type stubValidator struct {
+	err error
+}
+
+func (s *stubValidator) ValidateStruct(_ any) error {
+	return s.err
+}
 
 type stubLocalizer struct {
 	locale string
@@ -39,8 +64,14 @@ var _ = Describe("Services", func() {
 		Expect(reg.Scheduler).NotTo(BeNil())
 		Expect(reg.Localizer).NotTo(BeNil())
 		Expect(reg.Localizer.Locale()).To(Equal(""))
+		Expect(reg.Config).NotTo(BeNil())
+		Expect(reg.Validator).To(BeNil())
 
-		_, err := reg.Localizer.Translate("welcome")
+		_, err := reg.Config.GetConfigValue("any.key")
+		Expect(err).To(MatchError(services.ErrConfigNotFound))
+		Expect(reg.Config.UnmarshalSubConfig("any.section", &struct{}{})).To(MatchError(services.ErrConfigNotFound))
+
+		_, err = reg.Localizer.Translate("welcome")
 		Expect(err).To(MatchError(services.ErrTranslationNotFound))
 		_, err = reg.Localizer.Cardinal("days", 1)
 		Expect(err).To(MatchError(services.ErrTranslationNotFound))
@@ -61,15 +92,25 @@ var _ = Describe("Services", func() {
 		customLogger.SetLogLevel(logger.LevelWarn)
 		customScheduler := scheduler.NewScheduler(4)
 		customLocalizer := &stubLocalizer{locale: "fr"}
+		customConfig := &stubConfigProvider{vals: map[string]string{"a.b": "42"}}
+		customValidator := &stubValidator{err: errors.New("boom")}
 		services.Register(&services.Registry{
 			Logger:    customLogger,
 			Scheduler: customScheduler,
 			Localizer: customLocalizer,
+			Config:    customConfig,
+			Validator: customValidator,
 		})
 		Expect(services.Get().Logger).To(Equal(customLogger))
 		Expect(services.Get().Scheduler).To(Equal(customScheduler))
 		Expect(services.Get().Localizer).To(Equal(customLocalizer))
 		Expect(services.Get().Localizer.Locale()).To(Equal("fr"))
+		Expect(services.Get().Config).To(Equal(customConfig))
+		Expect(services.Get().Validator).To(Equal(customValidator))
+		val, err := services.Get().Config.GetConfigValue("a.b")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(val).To(Equal("42"))
+		Expect(services.Get().Validator.ValidateStruct(&struct{}{})).To(MatchError("boom"))
 
 		services.Register(&services.Registry{
 			Logger:    customLogger,
@@ -77,6 +118,10 @@ var _ = Describe("Services", func() {
 		})
 		Expect(services.Get().Localizer).NotTo(BeNil())
 		Expect(services.Get().Localizer.Locale()).To(Equal(""))
+		Expect(services.Get().Config).NotTo(BeNil())
+		_, err = services.Get().Config.GetConfigValue("a.b")
+		Expect(err).To(MatchError(services.ErrConfigNotFound))
+		Expect(services.Get().Validator).To(BeNil())
 	})
 
 	It("ignores nil registrations", func() {

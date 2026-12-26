@@ -5,9 +5,9 @@ import (
 	"maps"
 	"reflect"
 	"slices"
-	"strings"
 
 	"github.com/BeamFoundry/rays/internal/services"
+	"github.com/BeamFoundry/rays/internal/utils"
 	. "github.com/BeamFoundry/rays/pkg/core"
 	"github.com/BeamFoundry/rays/pkg/i18n"
 	"github.com/BeamFoundry/rays/pkg/i18n/locales"
@@ -179,17 +179,21 @@ func (this *raysLocalizer) RangeWithPrecision(key string, num1, num2 float64, pr
 }
 
 // configureMessageSourceValidator registers a tag name lookup function on ms's underlying
-// go-playground validator that prioritizes the "private" tag used by proxied ConfigurationProperties
-// and otherwise preserves [i18n.DefaultMessageSource]'s tag-and-lowercase field resolution.
+// go-playground validator that prioritizes `config` and `private` tags, then standard
+// serialization tags (`json`, `form`, `xml`, `field`), falling back to acronym-aware
+// lowerCamelCase so exported config binding and proxied ConfigurationProperties stay consistent.
 func configureMessageSourceValidator(ms i18n.MessageSource) {
 	ms.Validator().RegisterTagNameFunc(func(field reflect.StructField) string {
-		if private, ok := field.Tag.Lookup("private"); ok {
+		if cfg, ok := field.Tag.Lookup("config"); ok && cfg != "" {
+			return cfg
+		}
+		if private, ok := field.Tag.Lookup("private"); ok && private != "" {
 			return private
 		}
 		if tag := GetFieldFirstTag(&field, []string{"json", "form", "xml", "field"}); tag != "" {
 			return tag
 		}
-		return strings.ToLower(field.Name)
+		return utils.LowerCamelCase(field.Name)
 	})
 }
 

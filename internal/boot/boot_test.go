@@ -1383,6 +1383,80 @@ var _ = Describe("BootLoader", func() {
 			Expect(repairedLg.Handler().Enabled(context.Background(), slog.LevelWarn)).To(BeTrue())
 		})
 	})
+
+	Context("Services ConfigProvider and StructValidator", func() {
+		It("provides config lookups, exported sub-config unmarshaling, and required-struct validation via services", func() {
+			Expect(bl.LoadConfig(map[string]any{
+				"app": map[string]any{
+					"cache": map[string]any{
+						"name":    "users",
+						"retries": 3,
+					},
+					"bad": map[string]any{
+						"retries": "not-an-int",
+					},
+				},
+			})).NotTo(HaveOccurred())
+			Expect(bl.Boot()).NotTo(HaveOccurred())
+
+			reg := services.Get()
+			Expect(reg.Config).NotTo(BeNil())
+			Expect(reg.Validator).NotTo(BeNil())
+
+			// GetConfigValue: found, missing (unwraps to ErrConfigNotFound), and invalid path.
+			val, err := reg.Config.GetConfigValue("app.cache.name")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(val).To(Equal("users"))
+
+			_, err = reg.Config.GetConfigValue("app.cache.missing")
+			Expect(err).To(HaveOccurred())
+			Expect(errors.Is(err, services.ErrConfigNotFound)).To(BeTrue())
+
+			_, err = reg.Config.GetConfigValue("app..invalid")
+			Expect(err).To(HaveOccurred())
+			Expect(errors.Is(err, services.ErrConfigNotFound)).To(BeFalse())
+
+			// UnmarshalSubConfig: found, missing, invalid path, and conversion error.
+			type nestedReq struct {
+				Host string
+			}
+			type cacheCfg struct {
+				Name    string    `config:"cacheName" private:"legacyName" validate:"required"`
+				Nested  nestedReq `validate:"required"`
+				Retries int       `validate:"gte=1"`
+			}
+			var decoded struct {
+				Name    string
+				Retries int
+			}
+			Expect(reg.Config.UnmarshalSubConfig("app.cache", &decoded)).NotTo(HaveOccurred())
+			Expect(decoded.Name).To(Equal("users"))
+			Expect(decoded.Retries).To(Equal(3))
+
+			err = reg.Config.UnmarshalSubConfig("app.missing", &decoded)
+			Expect(err).To(HaveOccurred())
+			Expect(errors.Is(err, services.ErrConfigNotFound)).To(BeTrue())
+
+			err = reg.Config.UnmarshalSubConfig("app..invalid", &decoded)
+			Expect(err).To(HaveOccurred())
+			Expect(errors.Is(err, services.ErrConfigNotFound)).To(BeFalse())
+
+			err = reg.Config.UnmarshalSubConfig("app.bad", &decoded)
+			Expect(err).To(HaveOccurred())
+
+			// ValidateStruct: config tag precedence + required nested struct enabled.
+			err = reg.Validator.ValidateStruct(&cacheCfg{})
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("cacheName"))
+			Expect(err.Error()).To(ContainSubstring("nested"))
+
+			Expect(reg.Validator.ValidateStruct(&cacheCfg{
+				Name:    "users",
+				Nested:  nestedReq{Host: "redis"},
+				Retries: 1,
+			})).NotTo(HaveOccurred())
+		})
+	})
 })
 
 type reentrantColorHandler struct {

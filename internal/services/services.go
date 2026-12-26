@@ -14,6 +14,40 @@ import (
 // translation entry matches the requested key.
 var ErrTranslationNotFound = errors.New("translation not found")
 
+// ErrConfigNotFound is returned by [ConfigProvider] implementations when a
+// requested configuration key or section does not exist.
+var ErrConfigNotFound = errors.New("config key not found")
+
+// ConfigProvider provides read-only configuration lookup and exported-struct
+// subtree unmarshaling without introducing package import cycles.
+type ConfigProvider interface {
+	// GetConfigValue resolves a scalar configuration value at path as a string.
+	// Returns an error wrapping [ErrConfigNotFound] if the path does not exist.
+	GetConfigValue(path string) (string, error)
+
+	// UnmarshalSubConfig unmarshals the map configuration section at path into dst
+	// (a non-nil pointer to a struct with exported fields) without running struct validation.
+	// Returns an error wrapping [ErrConfigNotFound] if the section does not exist.
+	UnmarshalSubConfig(path string, dst any) error
+}
+
+// StructValidator validates structs with exported fields and returns a localized error on failure.
+type StructValidator interface {
+	ValidateStruct(dst any) error
+}
+
+type noopConfigProvider struct{}
+
+var _ ConfigProvider = noopConfigProvider{}
+
+func (noopConfigProvider) GetConfigValue(string) (string, error) {
+	return "", ErrConfigNotFound
+}
+
+func (noopConfigProvider) UnmarshalSubConfig(string, any) error {
+	return ErrConfigNotFound
+}
+
 // Localizer provides localized message translation, pluralization, and range
 // formatting using the active Rays locale without introducing package import cycles.
 type Localizer interface {
@@ -94,6 +128,8 @@ func (noopLocalizer) RangeWithPrecision(_ string, _, _ float64, _ uint64) (strin
 // Registry holds references to cross-cutting services initialized during boot.
 type Registry struct {
 	Localizer Localizer
+	Config    ConfigProvider
+	Validator StructValidator
 	Logger    *logger.Logger
 	Scheduler *scheduler.Scheduler
 }
@@ -115,15 +151,19 @@ func Register(r *Registry) {
 		if r.Localizer == nil {
 			r.Localizer = noopLocalizer{}
 		}
+		if r.Config == nil {
+			r.Config = noopConfigProvider{}
+		}
 		current.Store(r)
 	}
 }
 
-// Reset restores the default registry with a fallback Logger, Scheduler, and Localizer.
+// Reset restores the default registry with a fallback Logger, Scheduler, Localizer, and Config.
 func Reset() {
 	current.Store(&Registry{
 		Logger:    logger.NewLogger(),
 		Scheduler: scheduler.NewScheduler(scheduler.DefaultPoolSize),
 		Localizer: noopLocalizer{},
+		Config:    noopConfigProvider{},
 	})
 }

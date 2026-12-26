@@ -137,6 +137,12 @@ You can use anonymous struct parameters in your `Configuration` factories to con
 
 `ConditionalOnProfile` accepts a comma-separated list of profile expressions via the `Name`, `Profile`, or `Profiles` struct tag. Prefix a profile name with `!` to negate it (matches when that profile is **not** active). Multiple entries are combined with **OR** semantics: for example, ``ConditionalOnProfile `Name:"p1,!p2"` `` activates the Beam if `p1` is active **or** if `p2` is not active.
 
+Both `ConditionalOnProfile` and `ConditionalOnProperty` support `${path}` and `${path:default}` configuration placeholder interpolation in their tag values (for example, ``ConditionalOnProfile `Name:"${app.feature.profiles:dev}"` `` or ``ConditionalOnProperty `Name:"app.cache.driver" HavingValue:"${app.cache.expected:redis}"` ``):
+- An explicitly declared `ConditionalOnProfile` expression that resolves to blank/whitespace evaluates to `false` (bare `ConditionalOnProfile` with no profile tag remains `true`).
+- An explicitly declared `ConditionalOnProperty` `Name` that resolves to blank/whitespace falls back to `MatchIfMissing` (`false` by default), and an explicitly declared `HavingValue` resolving to `""` checks equality against `""` rather than falling through to boolean parsing.
+
+See [Declarative Annotations & Tag Binding](../6-declarative-annotations/) for full details on `${...}` placeholder interpolation, direct config object binding, and binding custom annotations into structs.
+
 ```go
 // myrepo/myapp/services/cache.go
 package services
