@@ -17,6 +17,12 @@ type fakeSubEntry struct {
 	closed  bool
 }
 
+type fakeDeliveryTarget struct {
+	entry    *fakeSubEntry
+	group    []*fakeSubEntry
+	startIdx int
+}
+
 type fakeSubscription struct {
 	ps    *FakePubSub
 	topic string
@@ -46,6 +52,7 @@ type FakePubSub struct {
 	groupCursors map[string]int
 	brokers      map[string]PubSub
 	nextSubID    uint64
+	generation   uint64
 	ackCount     int
 	nackCount    int
 	mu           sync.RWMutex
@@ -111,6 +118,7 @@ func (f *FakePubSub) PublishBatch(ctx context.Context, topic string, msgs []*Mes
 	resolved := ApplyPublishOptions(opts...)
 	f.mu.RLock()
 	txManager := f.txManager
+	gen := f.generation
 	f.mu.RUnlock()
 
 	copies := make([]*Message, len(msgs))
@@ -124,14 +132,14 @@ func (f *FakePubSub) PublishBatch(ctx context.Context, topic string, msgs []*Mes
 	}
 
 	return PublishWithTx(ctx, txManager, resolved, func(publishCtx context.Context) Error {
-		return f.deliverBatch(publishCtx, topic, copies)
+		return f.deliverBatch(publishCtx, topic, copies, gen)
 	})
 }
 
-func (f *FakePubSub) deliverBatch(ctx context.Context, topic string, msgs []*Message) Error {
+func (f *FakePubSub) deliverBatch(ctx context.Context, topic string, msgs []*Message, gen uint64) Error {
 	for _, msg := range msgs {
 		f.mu.Lock()
-		if f.closed {
+		if f.closed || f.generation != gen {
 			f.mu.Unlock()
 			return NewMessagingError(MessagingClosedErrorName, "FakePubSub is closed")
 		}
@@ -146,11 +154,11 @@ func (f *FakePubSub) deliverBatch(ctx context.Context, topic string, msgs []*Mes
 		targets := f.selectSubscribersLocked(topic)
 		f.mu.Unlock()
 
-		for _, sub := range targets {
+		for i := range targets {
 			f.mu.RLock()
-			skip := f.closed || sub.closed
+			sub := f.resolveTargetLocked(&targets[i], gen)
 			f.mu.RUnlock()
-			if skip {
+			if sub == nil {
 				continue
 			}
 			delivered := recorded.Copy()
@@ -168,18 +176,34 @@ func (f *FakePubSub) deliverBatch(ctx context.Context, topic string, msgs []*Mes
 	return nil
 }
 
-func (f *FakePubSub) selectSubscribersLocked(topic string) []*fakeSubEntry {
+func (f *FakePubSub) resolveTargetLocked(target *fakeDeliveryTarget, gen uint64) *fakeSubEntry {
+	if f.closed || f.generation != gen {
+		return nil
+	}
+	if !target.entry.closed {
+		return target.entry
+	}
+	for offset := 1; offset < len(target.group); offset++ {
+		cand := target.group[(target.startIdx+offset)%len(target.group)]
+		if !cand.closed {
+			return cand
+		}
+	}
+	return nil
+}
+
+func (f *FakePubSub) selectSubscribersLocked(topic string) []fakeDeliveryTarget {
 	entries := f.subs[topic]
 	if len(entries) == 0 {
 		return nil
 	}
-	var targets []*fakeSubEntry
+	var targets []fakeDeliveryTarget
 	groups := make(map[string][]*fakeSubEntry)
 	var groupOrder []string
 
 	for _, entry := range entries {
 		if entry.opts.DeliveryMode == DeliveryModeValues.BROADCAST {
-			targets = append(targets, entry)
+			targets = append(targets, fakeDeliveryTarget{entry: entry})
 			continue
 		}
 		g := entry.opts.ConsumerGroup
@@ -194,7 +218,11 @@ func (f *FakePubSub) selectSubscribersLocked(topic string) []*fakeSubEntry {
 		cursorKey := topic + "\x00" + g
 		idx := f.groupCursors[cursorKey] % len(members)
 		f.groupCursors[cursorKey] = idx + 1
-		targets = append(targets, members[idx])
+		targets = append(targets, fakeDeliveryTarget{
+			entry:    members[idx],
+			group:    members,
+			startIdx: idx,
+		})
 	}
 	return targets
 }
@@ -325,6 +353,7 @@ func (f *FakePubSub) Reset() {
 			e.closed = true
 		}
 	}
+	f.generation++
 	f.closed = false
 	f.publishErr = nil
 	f.subscribeErr = nil

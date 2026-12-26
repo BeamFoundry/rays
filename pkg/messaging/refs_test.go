@@ -114,6 +114,32 @@ var _ = Describe("MessagingRefs", func() {
 		Expect(batchMsgs[len(batchMsgs)-1].Metadata.Get("snap")).To(Equal("before"))
 		Expect(batchMsgs[len(batchMsgs)-1].Metadata.Get("existing")).To(Equal("from-msg"))
 
+		// Upfront validation before AfterCommit queueing and publisher capture across rebind
+		Expect(txMgr.Transactional(func() Error {
+			Expect(svc.pub.Publish(context.Background(), "", messaging.NewMessage("e1", nil), messaging.WithAfterCommit())).To(HaveOccurred())
+			Expect(svc.pub.Publish(context.Background(), "batch.topic", nil, messaging.WithAfterCommit())).To(HaveOccurred())
+			Expect(svc.pub.PublishBatch(context.Background(), "", []*messaging.Message{messaging.NewMessage("e2", nil)}, messaging.WithAfterCommit())).To(HaveOccurred())
+			Expect(svc.pub.PublishBatch(context.Background(), "batch.topic", []*messaging.Message{nil}, messaging.WithAfterCommit())).To(HaveOccurred())
+			return nil
+		})).To(Succeed())
+
+		type rebindHost struct {
+			pub messaging.PublisherRef `@:"Broker{default}"`
+		}
+		origPub := messaging.NewFakePubSub()
+		replacementPub := messaging.NewFakePubSub()
+		rh := &rebindHost{}
+		Expect(messaging.BindMessagingRefs(rh, &messaging.RefBindings{Publisher: origPub, TxManager: txMgr})).To(Succeed())
+		Expect(txMgr.Transactional(func() Error {
+			Expect(rh.pub.PublishBatch(context.Background(), "rebind.topic", []*messaging.Message{
+				messaging.NewMessage("rb1", []byte("orig")),
+			}, messaging.WithAfterCommit())).To(Succeed())
+			Expect(messaging.BindMessagingRefs(rh, &messaging.RefBindings{Publisher: replacementPub, TxManager: txMgr})).To(Succeed())
+			return nil
+		})).To(Succeed())
+		Expect(origPub.Published("rebind.topic")).To(HaveLen(1))
+		Expect(replacementPub.Published("rebind.topic")).To(BeEmpty())
+
 		// TopicRef with afterCommit=true snapshots option metadata before deferral
 		var gotOrder *sampleEvent
 		_, err = svc.orders.Subscribe(context.Background(), func(_ context.Context, e *sampleEvent) Error {

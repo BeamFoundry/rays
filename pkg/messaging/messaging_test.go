@@ -544,6 +544,66 @@ var _ = Describe("Messaging Core", func() {
 			Expect(fake.Publish(context.Background(), "reentrant.reset", messaging.NewMessage("re4", nil))).To(Succeed())
 			Expect(postResetCalled).To(BeTrue())
 
+			// Closing the selected competing worker from an earlier broadcast handler falls back to another open member
+			var worker1Sub messaging.Subscription
+			var worker1Called, worker2Called bool
+			_, err = fake.Subscribe(context.Background(), "reentrant.competing", func(_ context.Context, _ *messaging.Message) Error {
+				return worker1Sub.Close()
+			}, messaging.WithBroadcast())
+			Expect(err).NotTo(HaveOccurred())
+			worker1Sub, err = fake.Subscribe(context.Background(), "reentrant.competing", func(_ context.Context, _ *messaging.Message) Error {
+				worker1Called = true
+				return nil
+			}, messaging.WithConsumerGroup("workers"))
+			Expect(err).NotTo(HaveOccurred())
+			_, err = fake.Subscribe(context.Background(), "reentrant.competing", func(_ context.Context, _ *messaging.Message) Error {
+				worker2Called = true
+				return nil
+			}, messaging.WithConsumerGroup("workers"))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(fake.Publish(context.Background(), "reentrant.competing", messaging.NewMessage("rc1", nil))).To(Succeed())
+			Expect(worker1Called).To(BeFalse())
+			Expect(worker2Called).To(BeTrue())
+
+			// Closing all competing workers in a group skips the group cleanly
+			var allW1, allW2 messaging.Subscription
+			var allW1Called, allW2Called bool
+			_, err = fake.Subscribe(context.Background(), "reentrant.competing.all", func(_ context.Context, _ *messaging.Message) Error {
+				Expect(allW1.Close()).To(Succeed())
+				return allW2.Close()
+			}, messaging.WithBroadcast())
+			Expect(err).NotTo(HaveOccurred())
+			allW1, err = fake.Subscribe(context.Background(), "reentrant.competing.all", func(_ context.Context, _ *messaging.Message) Error {
+				allW1Called = true
+				return nil
+			}, messaging.WithConsumerGroup("workers-all"))
+			Expect(err).NotTo(HaveOccurred())
+			allW2, err = fake.Subscribe(context.Background(), "reentrant.competing.all", func(_ context.Context, _ *messaging.Message) Error {
+				allW2Called = true
+				return nil
+			}, messaging.WithConsumerGroup("workers-all"))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(fake.Publish(context.Background(), "reentrant.competing.all", messaging.NewMessage("rc2", nil))).To(Succeed())
+			Expect(allW1Called).To(BeFalse())
+			Expect(allW2Called).To(BeFalse())
+
+			// Queued AfterCommit publish from before Reset does not deliver to post-Reset subscribers
+			txMgr := tx.DefaultTransactionManager{}.New()
+			fake.SetTransactionManager(txMgr)
+			var postResetTxCalled bool
+			Expect(txMgr.Transactional(func() Error {
+				Expect(fake.Publish(context.Background(), "tx.reset", messaging.NewMessage("stale", nil), messaging.WithAfterCommit())).To(Succeed())
+				fake.Reset()
+				_, subErr := fake.Subscribe(context.Background(), "tx.reset", func(_ context.Context, _ *messaging.Message) Error {
+					postResetTxCalled = true
+					return nil
+				})
+				Expect(subErr).NotTo(HaveOccurred())
+				return nil
+			})).To(Succeed())
+			Expect(postResetTxCalled).To(BeFalse())
+			Expect(fake.Published("tx.reset")).To(BeEmpty())
+
 			// Closing the broker from an earlier broadcast handler skips remaining targets
 			var brokerSub2Called bool
 			_, err = fake.Subscribe(context.Background(), "reentrant.close", func(_ context.Context, _ *messaging.Message) Error {

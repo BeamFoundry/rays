@@ -47,6 +47,7 @@ type Container struct {
 	runLock         sync.Mutex
 	initialized     atomic.Int32
 	listenersClosed atomic.Bool
+	listenersReady  bool
 	scanning        bool
 	// filterScan  func(pkgName string) bool
 }
@@ -580,6 +581,7 @@ func (this *Container) Reset() {
 	this.boot = nil
 	this.shutdownErr = nil
 	this.listenerGen++
+	this.listenersReady = false
 	this.listenersClosed.Store(false)
 	this.runLock.Unlock()
 	this.initialized.Store(0)

@@ -104,6 +104,15 @@ func (r *PublisherRef) PublishBatch(ctx context.Context, topic string, msgs []*M
 	if r.publisher == nil {
 		return NewMessagingError(MessagingConfigErrorName, "PublisherRef is not bound")
 	}
+	if topic == "" {
+		return NewMessagingError(MessagingPublishErrorName, "topic cannot be empty")
+	}
+	for _, m := range msgs {
+		if m == nil {
+			return NewMessagingError(MessagingPublishErrorName, "cannot publish nil message in batch", "topic", topic)
+		}
+	}
+	pub := r.publisher
 	resolved := ApplyPublishOptions(opts...)
 	if resolved.AfterCommit && r.txManager != nil && r.txManager.IsActive() {
 		snapshots := make([]*Message, len(msgs))
@@ -114,10 +123,10 @@ func (r *PublisherRef) PublishBatch(ctx context.Context, topic string, msgs []*M
 		}
 		deferredOpts := resolvedDeferredOptions(resolved)
 		return PublishWithTx(ctx, r.txManager, resolved, func(txCtx context.Context) Error {
-			return r.publisher.PublishBatch(txCtx, topic, snapshots, deferredOpts...)
+			return pub.PublishBatch(txCtx, topic, snapshots, deferredOpts...)
 		})
 	}
-	return r.publisher.PublishBatch(ctx, topic, msgs, opts...)
+	return pub.PublishBatch(ctx, topic, msgs, opts...)
 }
 
 func (r *PublisherRef) bindMessagingRef(bindings *RefBindings, spec *messagingRefSpec) Error {
@@ -462,6 +471,12 @@ func publishWithRefTx(
 	msg *Message,
 	opts ...PublishOption,
 ) Error {
+	if topic == "" {
+		return NewMessagingError(MessagingPublishErrorName, "topic cannot be empty")
+	}
+	if msg == nil {
+		return NewMessagingError(MessagingPublishErrorName, "cannot publish nil message", "topic", topic)
+	}
 	resolved := ApplyPublishOptions(opts...)
 	if resolved.AfterCommit && txManager != nil && txManager.IsActive() {
 		snapshot := msg.Copy()

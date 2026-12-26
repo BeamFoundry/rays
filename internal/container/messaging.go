@@ -107,6 +107,9 @@ func (this *Container) startMessageListeners(pending []pendingMessageListener) E
 			return NewError("InitializationError", "Container is shut down")
 		}
 		this.subscriptions = append(this.subscriptions, subscription)
+		if i == len(pending)-1 {
+			this.listenersReady = true
+		}
 		this.runLock.Unlock()
 	}
 
@@ -303,13 +306,18 @@ func buildMessageListenerHandler(binding *listenerBinding) messaging.HandlerFunc
 	//nolint:contextcheck // Fallback to background context when caller passes nil
 	return func(ctx context.Context, msg *messaging.Message) Error {
 		binding.container.runLock.Lock()
-		if binding.container.listenersClosed.Load() || binding.container.listenerGen != binding.generation {
+		if !binding.container.listenersReady || binding.container.listenersClosed.Load() || binding.container.listenerGen != binding.generation {
 			binding.container.runLock.Unlock()
-			return messaging.NewMessagingError(messaging.MessagingClosedErrorName, "container message listeners are closed")
+			return messaging.NewMessagingError(messaging.MessagingClosedErrorName, "container message listeners are not ready or closed")
 		}
 		binding.container.activeListeners.Add(1)
 		binding.container.runLock.Unlock()
 		defer binding.container.activeListeners.Done()
+
+		if !binding.container.listenerLocal.Get() {
+			binding.container.listenerLocal.Set(true)
+			defer binding.container.listenerLocal.Remove()
+		}
 
 		if ctx == nil {
 			ctx = context.Background()
@@ -334,11 +342,6 @@ func buildMessageListenerHandler(binding *listenerBinding) messaging.HandlerFunc
 			args = []reflect.Value{binding.aValue, reflect.ValueOf(ctx), payloadVal}
 		} else {
 			args = []reflect.Value{binding.aValue, payloadVal}
-		}
-
-		if !binding.container.listenerLocal.Get() {
-			binding.container.listenerLocal.Set(true)
-			defer binding.container.listenerLocal.Remove()
 		}
 
 		return extractListenerError(binding.methodVal.Call(args))
@@ -421,6 +424,7 @@ func resolveListenerSubscriber(provider, fallbackSub any, broker string) (messag
 
 func (this *Container) closeMessageListeners() Error {
 	this.runLock.Lock()
+	this.listenersReady = false
 	this.listenersClosed.Store(true)
 	subs := this.subscriptions
 	this.subscriptions = nil

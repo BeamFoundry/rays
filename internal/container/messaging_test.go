@@ -286,6 +286,61 @@ func (c *ambiguousMarshalerConfig) M2(_ struct {
 	return messaging.DefaultMarshaler()
 }
 
+type shutdownMarshaler struct {
+	called atomic.Bool
+}
+
+func (m *shutdownMarshaler) ContentType() string { return "application/json" }
+func (m *shutdownMarshaler) Marshal(v any) ([]byte, Error) {
+	return messaging.DefaultMarshaler().Marshal(v)
+}
+
+func (m *shutdownMarshaler) Unmarshal(data []byte, dest any) Error {
+	m.called.Store(true)
+	if err := GetContainer().Shutdown(); err != nil {
+		return err
+	}
+	return messaging.DefaultMarshaler().Unmarshal(data, dest)
+}
+
+type typedListenerForDecodeShutdown struct {
+	Service
+	received atomic.Bool
+}
+
+func (s *typedListenerForDecodeShutdown) OnEvent(_ struct {
+	messaging.MessageListener `Topic:"decode.shutdown"`
+}, _ *listenerPayload,
+) {
+	s.received.Store(true)
+}
+
+type shutdownMarshalerConfig struct {
+	Configuration
+}
+
+func (c *shutdownMarshalerConfig) Subscriber() messaging.Subscriber { return testListenerCustomSub }
+func (c *shutdownMarshalerConfig) Marshaler() messaging.Marshaler   { return testListenerMarshaler }
+
+type countingTwoListeners struct {
+	Service
+	calls atomic.Int32
+}
+
+func (s *countingTwoListeners) A(_ struct {
+	messaging.MessageListener `Topic:"t1"`
+}, _ *messaging.Message,
+) {
+	s.calls.Add(1)
+}
+
+func (s *countingTwoListeners) B(_ struct {
+	messaging.MessageListener `Topic:"t2"`
+}, _ *messaging.Message,
+) {
+	s.calls.Add(1)
+}
+
 type listenerCallingReset struct {
 	Service
 	called atomic.Bool
@@ -724,6 +779,67 @@ var _ = Describe("Container MessageListener", func() {
 		Expect(nestedSvc.outerCalled.Load()).To(BeTrue())
 		Expect(nestedSvc.innerCalled.Load()).To(BeTrue())
 		Expect(GetContainer().Shutdown()).To(Succeed())
+	})
+
+	It("marks listenerLocal before payload decoding so Shutdown inside a Marshaler cannot deadlock", func() {
+		var handlerExited atomic.Bool
+		handlerDone := make(chan struct{})
+		subClosed := make(chan struct{})
+		sub := &customSubscriber{
+			closedCh: subClosed,
+			onClose: func() {
+				<-handlerDone
+				Expect(handlerExited.Load()).To(BeTrue())
+			},
+		}
+		marshaler := &shutdownMarshaler{}
+		svc := &typedListenerForDecodeShutdown{}
+		testListenerCustomSub = sub
+		testListenerMarshaler = marshaler
+		AddBeamFor(&shutdownMarshalerConfig{})
+		AddBeamFor(svc)
+		Expect(GetContainer().Initialize()).To(Succeed())
+
+		go func() {
+			defer GinkgoRecover()
+			defer func() {
+				handlerExited.Store(true)
+				close(handlerDone)
+			}()
+			Expect(sub.lastFn(context.Background(), messaging.NewMessage("d1", []byte(`{"name":"ok"}`)))).To(Succeed())
+		}()
+		Eventually(subClosed, 2*time.Second).Should(BeClosed())
+		Expect(marshaler.called.Load()).To(BeTrue())
+		Expect(svc.received.Load()).To(BeTrue())
+		Expect(GetContainer().Shutdown()).To(Succeed())
+	})
+
+	It("rejects premature deliveries on earlier listeners until all MessageListener subscriptions succeed", func() {
+		var earlyErr Error
+		var firstHandler messaging.HandlerFunc
+		var subCount int
+		sub := &customSubscriber{
+			failAt: 2,
+			subErr: messaging.NewMessagingError(messaging.MessagingSubscribeErrorName, "second subscribe failed"),
+		}
+		sub.onSubscribe = func() {
+			subCount++
+			if subCount == 1 {
+				firstHandler = sub.lastFn
+				return
+			}
+			// Simulate broker delivering to the first listener while the second Subscribe is still failing
+			earlyErr = firstHandler(context.Background(), messaging.NewMessage("early", nil))
+		}
+		svc := &countingTwoListeners{}
+		testListenerCustomSub = sub
+		AddBeamFor(&customSubscriberConfig{})
+		AddBeamFor(svc)
+
+		Expect(GetContainer().Initialize()).To(HaveOccurred())
+		Expect(earlyErr).To(HaveOccurred())
+		Expect(earlyErr.Name()).To(Equal(messaging.MessagingClosedErrorName))
+		Expect(svc.calls.Load()).To(Equal(int32(0)))
 	})
 
 	It("starts MessageListener subscriptions strictly after InitializingTask boot tasks complete", func() {
