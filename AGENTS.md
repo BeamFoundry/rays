@@ -551,7 +551,9 @@ validation via `DefaultTypeCache`:
     use a 1-field target struct) to allow bare positional values such as `@:"CacheEvict{findByEmail}"`.
   - **Inline Conversion**: Supports all `utils.ConvertFromString` scalar types (`string`, numeric, `bool`, `[]byte`,
     `time.Duration`, `encoding.TextUnmarshaler` / `lang.Enum[T]`), pointers to those types, and comma-separated slices
-    (use single quotes `'a,b'` or backslash escapes `\,` inside `@` tags; cycle detection rejects non-progressing
+    (prefer single quotes like `` `@:"Cache{Tags='a,b'}"` `` in Go struct tags, or double the backslash in Go source—
+    e.g. `` `@:"Cache{Note=hello\\,world}"` ``—because `reflect.StructTag` unquotes `"..."` before the `@` parser
+    processes single-backslash escapes such as `\,`, `\}`, `\=`, `\\`, `\'`; cycle detection rejects non-progressing
     recursive pointer/slice conversions while keeping omitted fields and empty recursive slices valid).
   - **Direct Config Object Binding (`${config.path}`)**: Loads the map subtree at `config.path` via
     `Config.GetMapSubConfig` + `UnmarshalExported` (skipping unexported fields and preserving existing non-nil nested

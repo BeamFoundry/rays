@@ -127,8 +127,8 @@ Use `DefaultTypeCache.BindMember(field, name, dst) (present bool, err Error)` to
 
 ### Quoting & Escaping Inside `@` Tags
 
-- Wrap values containing commas, spaces, or braces in single quotes: `` `@:"Cache{Tags='a,b,c'}"` ``.
-- Use backslash escapes for special characters (`\,`, `\}`, `\=`, `\\`, `\'`).
+- **Prefer single quotes in Go struct tags**: Wrap values containing commas, spaces, or braces in single quotes—for example, `` `@:"Cache{Tags='a,b,c',Note='hello,world'}"` ``.
+- **Backslash escapes vs. Go struct-tag literals**: The decoded `@` tag parser (`ParseAtTag`, `ParseAtEntries`, `ParseStructAtTag`) recognizes single-backslash escapes (`\,`, `\}`, `\=`, `\\`, `\'`). However, Go's `reflect.StructTag.Lookup("@")` decodes the double-quoted `"..."` tag value with `strconv.Unquote` first, so writing a single `\,` inside a Go raw struct tag makes the tag invalid. When writing backslash escapes directly in Go source, double the backslash (e.g. `` `@:"Cache{Note=hello\\,world}"` ``) or use single quotes instead.
 
 ---
 
@@ -167,7 +167,20 @@ After binding, `dst` is automatically validated using the active `BootLoader` `M
 
 ## 5. Complete Extension Module Example (`InnerBeamPostConstruct`)
 
+Using `Cacheable` and `CacheableSpec` from Section 2 alongside the member target structs below:
+
 ```go
+type CacheMethodSpec struct {
+    TTL      time.Duration `validate:"gte=0"`
+    CacheNil bool
+    L1Only   bool
+}
+
+type CacheEvictSpec struct {
+    Key string `alias:"_"`
+    All bool
+}
+
 type CacheRepositoryBase struct {
     classSpec   CacheableSpec
     methodSpecs map[string]CacheMethodSpec
