@@ -136,7 +136,7 @@ func (this *Registry) FindBeamsByAttributes(beanType reflect.Type, attributes ma
 func (this *Registry) FindBeamsForStructField(field *reflect.StructField) ([]Beam, Error) {
 	var attributes map[string]string
 	var options map[string]string
-	if af := NewAnnotationField(field); af != nil {
+	if af := NewAnnotationField(field); af != nil && af.Inject() {
 		attributes = af.Attributes()
 		options = af.Options()
 	} else {
