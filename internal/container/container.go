@@ -19,6 +19,7 @@ import (
 
 	. "github.com/BeamFoundry/rays/pkg/core"
 	. "github.com/BeamFoundry/rays/pkg/lang"
+	"github.com/BeamFoundry/rays/pkg/messaging"
 )
 
 const defaultShutdownTimeout = 30 * time.Second
@@ -32,16 +33,18 @@ type bootState struct {
 type Container struct {
 	*boot.BootLoader
 	*Registry
-	scanfor     reflect.Type
-	shutdownErr Error
-	runLocal    routine.ThreadLocal[bool]
-	shutdownCh  chan struct{}
-	cleanupDone chan struct{}
-	boot        *bootState
-	lock        sync.Mutex
-	runLock     sync.Mutex
-	initialized atomic.Int32
-	scanning    bool
+	scanfor       reflect.Type
+	shutdownErr   Error
+	runLocal      routine.ThreadLocal[bool]
+	listenerLocal routine.ThreadLocal[bool]
+	shutdownCh    chan struct{}
+	cleanupDone   chan struct{}
+	boot          *bootState
+	subscriptions []messaging.Subscription
+	lock          sync.Mutex
+	runLock       sync.Mutex
+	initialized   atomic.Int32
+	scanning      bool
 	// filterScan  func(pkgName string) bool
 }
 
@@ -52,10 +55,11 @@ var (
 )
 
 var _container = &Container{
-	BootLoader: boot.NewBootLoader(),
-	Registry:   NewRegistry(),
-	scanfor:    reflect.TypeFor[Stereotype](),
-	runLocal:   routine.NewThreadLocal[bool](),
+	BootLoader:    boot.NewBootLoader(),
+	Registry:      NewRegistry(),
+	scanfor:       reflect.TypeFor[Stereotype](),
+	runLocal:      routine.NewThreadLocal[bool](),
+	listenerLocal: routine.NewThreadLocal[bool](),
 }
 
 func GetContainer() *Container {
@@ -385,6 +389,13 @@ func (this *Container) Initialize() Error {
 		return err
 	}
 
+	// Discover and subscribe declarative MessageListener methods.
+	if err := this.registerMessageListeners(); err != nil {
+		//nolint:errcheck // Teardown errors are already logged inside cleanup
+		_ = this.Shutdown()
+		return err
+	}
+
 	if this.launchTasksEnabled() {
 		this.runLock.Lock()
 		if this.cleanupDone != nil {
@@ -545,6 +556,8 @@ func (this *Container) Reset() {
 	// Stop any tasks queued or launched outside Run before acquiring Container.lock or resetting Registry
 	// so active tasks cannot deadlock against Reset or observe half-reset state.
 	this.Scheduler().Stop()
+	//nolint:errcheck // Best-effort cleanup of active message listeners on container reset
+	_ = this.closeMessageListeners()
 
 	this.lock.Lock()
 	defer this.lock.Unlock()
@@ -696,7 +709,7 @@ func (this *Container) Shutdown() Error {
 			state.cancelCh = nil
 		}
 		this.runLock.Unlock()
-		if this.Scheduler().InWorker() || this.runLocal.Get() {
+		if this.Scheduler().InWorker() || this.runLocal.Get() || this.listenerLocal.Get() {
 			return nil
 		}
 		<-state.done
@@ -710,7 +723,7 @@ func (this *Container) Shutdown() Error {
 			this.shutdownCh = nil
 		}
 		this.runLock.Unlock()
-		if this.Scheduler().InWorker() || this.runLocal.Get() {
+		if this.Scheduler().InWorker() || this.runLocal.Get() || this.listenerLocal.Get() {
 			return nil
 		}
 		<-done
@@ -724,6 +737,13 @@ func (this *Container) Shutdown() Error {
 	this.cleanupDone = cleanupDone
 	this.runLock.Unlock()
 
+	if this.listenerLocal.Get() {
+		go func() {
+			//nolint:errcheck // Teardown error is recorded on Container.shutdownErr
+			_ = this.runDirectTeardown(cleanupDone)
+		}()
+		return nil
+	}
 	return this.runDirectTeardown(cleanupDone)
 }
 
@@ -745,7 +765,7 @@ func (this *Container) runDirectTeardown(cleanupDone chan struct{}) Error {
 func (this *Container) cleanup() Error {
 	this.Scheduler().Stop()
 
-	var firstErr Error
+	firstErr := this.closeMessageListeners()
 	singleton := BeamScope{}.New().SINGLETON
 	initialized := InstanceStatus{}.New().INITIALIZED
 
