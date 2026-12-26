@@ -279,16 +279,28 @@ var _ = Describe("Tag Parsing & Struct Binding", func() {
 	})
 
 	Describe("ParseAtTagRaw", func() {
-		It("preserves opaque brace payloads verbatim while respecting quotes, escapes, and placeholders", func() {
-			parsed, err := ParseAtTagRaw(`Inject,Qualifier{east,},Qualifier{=blue},Qualifier{o'brien},Note{a\}b},Quoted{Note='}'},Dyn{${app.q:east,}}`)
+		It("preserves opaque brace payloads verbatim while respecting quotes, escapes, nested braces, and placeholders", func() {
+			parsed, err := ParseAtTagRaw(`Inject,Qualifier{east,},Qualifier{=blue},Qualifier{o'brien},Qualifier{tenant{blue}},Note{a\}b},Quoted{Note='}'},Dyn{${app.q:east,}}`)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(parsed).To(HaveLen(7))
+			Expect(parsed).To(HaveLen(8))
 			Expect(parsed[1].RawBody).To(Equal("east,"))
 			Expect(parsed[2].RawBody).To(Equal("=blue"))
 			Expect(parsed[3].RawBody).To(Equal("o'brien"))
-			Expect(parsed[4].RawBody).To(Equal(`a\}b`))
-			Expect(parsed[5].RawBody).To(Equal(`Note='}'`))
-			Expect(parsed[6].RawBody).To(Equal(`${app.q:east,}`))
+			Expect(parsed[4].RawBody).To(Equal("tenant{blue}"))
+			Expect(parsed[5].RawBody).To(Equal(`a\}b`))
+			Expect(parsed[6].RawBody).To(Equal(`Note='}'`))
+			Expect(parsed[7].RawBody).To(Equal(`${app.q:east,}`))
+
+			// Escaped trailing whitespace and second '=' followed by apostrophe inside unquoted values.
+			parsedEntries, err := ParseAtTag(`Cache{Key=abc\ },Filter{Key=status='open}`)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(parsedEntries).To(HaveLen(2))
+			Expect(parsedEntries[0].Entries).To(Equal([]ParsedAtEntry{
+				{Key: "Key", Value: "abc", HasValue: true},
+			}))
+			Expect(parsedEntries[1].Entries).To(Equal([]ParsedAtEntry{
+				{Key: "Key", Value: "status='open", HasValue: true},
+			}))
 		})
 	})
 
@@ -977,6 +989,38 @@ var _ = Describe("Tag Parsing & Struct Binding", func() {
 			present, err = DefaultTypeCache.BindMember(&fBadMulti, "Cache", &multiSpecs)
 			Expect(present).To(BeTrue())
 			Expect(err).To(HaveOccurred())
+
+			// BindMember ignores opaque bodies on unrelated annotations and validates entries only on matches.
+			type mixedOpaqueHost struct {
+				WithOpaque     func() `@:"Inject,Qualifier{east,},Cache{TTL=2m},CacheSkip"`
+				BadMatchSingle func() `@:"Inject,Qualifier{=blue},Cache{TTL=2m,}"`
+				BadMatchSlice  func() `@:"Cache{TTL=1m},Cache{TTL=2m,}"`
+			}
+			mort := reflect.TypeFor[mixedOpaqueHost]()
+
+			fOpaque, _ := mort.FieldByName("WithOpaque")
+			present, err = DefaultTypeCache.BindMember(&fOpaque, "CacheSkip", nil)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(present).To(BeTrue())
+
+			var opaqueCacheSpec CacheMethodSpec
+			present, err = DefaultTypeCache.BindMember(&fOpaque, "Cache", &opaqueCacheSpec)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(present).To(BeTrue())
+			Expect(opaqueCacheSpec.TTL).To(Equal(2 * time.Minute))
+
+			fBadSingle, _ := mort.FieldByName("BadMatchSingle")
+			present, err = DefaultTypeCache.BindMember(&fBadSingle, "Cache", &CacheMethodSpec{})
+			Expect(present).To(BeTrue())
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal("AnnotationTagError"))
+
+			fBadSliceEntry, _ := mort.FieldByName("BadMatchSlice")
+			var badSliceSpecs []CacheMethodSpec
+			present, err = DefaultTypeCache.BindMember(&fBadSliceEntry, "Cache", &badSliceSpecs)
+			Expect(present).To(BeTrue())
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal("AnnotationTagError"))
 
 			// Placeholder interpolation edge cases: trailing text, unclosed, empty, empty path, unclosed bracket, provider error.
 			provider := &mapTagConfigProvider{

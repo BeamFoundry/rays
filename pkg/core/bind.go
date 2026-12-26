@@ -396,7 +396,7 @@ func ParseAtTagRaw(raw string) ([]ParsedAtAnnotation, Error) {
 // ParseAtEntries parses the comma-separated key=value or bare entries inside an `@`
 // annotation's `{...}` body (e.g. `TTL=2m,CacheNil=true` or `GroupBy=Server`).
 func ParseAtEntries(rawBody string) ([]ParsedAtEntry, Error) {
-	s := strings.TrimSpace(rawBody)
+	s := strings.TrimLeft(rawBody, " \t\r\n")
 	if s == "" {
 		return nil, nil
 	}
@@ -427,7 +427,7 @@ func ParseAtTag(raw string) ([]ParsedAtAnnotation, Error) {
 // ParseStructAtTag parses an `@` struct-tag value placed directly on an embedded struct marker
 // interface (e.g. `Name=users,TTL=5m`, `${config.cache}`, or `${config.cache},TTL=5m`).
 func ParseStructAtTag(raw string) (string, []ParsedAtEntry, Error) {
-	s := strings.TrimSpace(raw)
+	s := strings.TrimLeft(raw, " \t\r\n")
 	if s == "" {
 		return "", nil, nil
 	}
@@ -466,9 +466,11 @@ func isIdentPart(b byte) bool {
 
 func scanBalancedBraceBody(s string, start int) (body string, nextIdx int, err Error) {
 	i := start
+	braceDepth := 0
 	placeholderDepth := 0
 	inSingleQuote := false
 	allowQuote := true
+	seenEq := false
 
 	for i < len(s) {
 		c := s[i]
@@ -490,8 +492,19 @@ func scanBalancedBraceBody(s string, start int) (body string, nextIdx int, err E
 
 		if placeholderDepth == 0 {
 			switch c {
+			case '{':
+				braceDepth++
+				allowQuote = false
+				i++
+				continue
 			case '}':
-				return s[start:i], i + 1, nil
+				if braceDepth == 0 {
+					return s[start:i], i + 1, nil
+				}
+				braceDepth--
+				allowQuote = false
+				i++
+				continue
 			case '\\':
 				if i+1 >= len(s) {
 					return "", -1, NewError("AnnotationTagError", "Trailing escape in @ tag", "tag", s)
@@ -505,8 +518,18 @@ func scanBalancedBraceBody(s string, start int) (body string, nextIdx int, err E
 					i++
 					continue
 				}
-			case ',', '=':
+			case ',':
 				allowQuote = true
+				seenEq = false
+				i++
+				continue
+			case '=':
+				if !seenEq {
+					seenEq = true
+					allowQuote = true
+				} else {
+					allowQuote = false
+				}
 				i++
 				continue
 			case ' ', '\t':
@@ -1201,7 +1224,7 @@ func (this *TypeCache) BindMember(field *reflect.StructField, name string, dst a
 		return false, nil
 	}
 
-	parsed, err := ParseAtTag(atTag)
+	parsed, err := ParseAtTagRaw(atTag)
 	if err != nil {
 		return false, err
 	}
@@ -1230,7 +1253,11 @@ func (this *TypeCache) BindMember(field *reflect.StructField, name string, dst a
 		if len(matches) > 1 {
 			return true, NewError("AnnotationTagError", "Duplicate annotation on field", "annotation", name, "field", field.Name)
 		}
-		if err := this.bindToStruct(name, schema, dst, matches[0].ConfigPath, matches[0].Entries); err != nil {
+		entries, entryErr := ParseAtEntries(matches[0].RawBody)
+		if entryErr != nil {
+			return true, entryErr
+		}
+		if err := this.bindToStruct(name, schema, dst, matches[0].ConfigPath, entries); err != nil {
 			return true, err
 		}
 		return true, nil
@@ -1239,8 +1266,12 @@ func (this *TypeCache) BindMember(field *reflect.StructField, name string, dst a
 		sliceDst := reflect.ValueOf(dst).Elem()
 		out := reflect.MakeSlice(sliceDst.Type(), 0, len(matches))
 		for _, match := range matches {
+			entries, entryErr := ParseAtEntries(match.RawBody)
+			if entryErr != nil {
+				return true, entryErr
+			}
 			elemPtr := reflect.New(schema.structType)
-			if err := this.bindToStruct(name, schema, elemPtr.Interface(), match.ConfigPath, match.Entries); err != nil {
+			if err := this.bindToStruct(name, schema, elemPtr.Interface(), match.ConfigPath, entries); err != nil {
 				return true, err
 			}
 			if kind == memberTargetSliceOfStructPtrs {

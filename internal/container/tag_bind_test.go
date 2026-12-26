@@ -168,6 +168,14 @@ func (c *PlaceholderStorageConfig) LeadingEqQualifierStorage(
 	return &PlaceholderStorage{id: "leading-eq-storage"}
 }
 
+func (c *PlaceholderStorageConfig) NestedBraceQualifierStorage(
+	_ struct {
+		Qualifier `Name:"tenant{blue}"`
+	},
+) *PlaceholderStorage {
+	return &PlaceholderStorage{id: "nested-brace-storage"}
+}
+
 type PlaceholderInjectConsumer struct {
 	Service
 	selected *PlaceholderStorage `@:"Inject,Qualifier{${app.storage.selected}}"`
@@ -179,6 +187,7 @@ type LiteralQualifierConsumer struct {
 	comma         *PlaceholderStorage `@:"Inject,Qualifier{east,blue}"`
 	trailingComma *PlaceholderStorage `@:"Inject,Qualifier{east,}"`
 	leadingEq     *PlaceholderStorage `@:"Inject,Qualifier{=blue}"`
+	nestedBrace   *PlaceholderStorage `@:"Inject,Qualifier{tenant{blue}}"`
 }
 
 type MalformedInjectOptionsConsumer struct {
@@ -189,6 +198,21 @@ type MalformedInjectOptionsConsumer struct {
 type BlankPlaceholderProfileBeam struct {
 	Component
 	ConditionalOnProfile `Name:"${app.feature.profiles}"`
+}
+
+type BlankPlaceholderPropNameBeam struct {
+	Component
+	ConditionalOnProperty `Name:"${app.feature.propName}"`
+}
+
+type BlankPlaceholderPropNameMatchMissingBeam struct {
+	Component
+	ConditionalOnProperty `Name:"${app.feature.propName}" MatchIfMissing:"true"`
+}
+
+type BlankPlaceholderHavingValueBeam struct {
+	Component
+	ConditionalOnProperty `Name:"app.feature.flag" HavingValue:"${app.feature.expected}"`
 }
 
 type MalformedInjectConsumer struct {
@@ -354,6 +378,8 @@ var _ = Describe("Container Tag Binding & Placeholder Integration", func() {
 		Expect(consumer.trailingComma.id).To(Equal("trailing-comma-storage"))
 		Expect(consumer.leadingEq).NotTo(BeNil())
 		Expect(consumer.leadingEq.id).To(Equal("leading-eq-storage"))
+		Expect(consumer.nestedBrace).NotTo(BeNil())
+		Expect(consumer.nestedBrace.id).To(Equal("nested-brace-storage"))
 	})
 
 	It("rejects malformed @ tags during beam validation instead of silently skipping injection", func() {
@@ -438,5 +464,40 @@ var _ = Describe("Container Tag Binding & Placeholder Integration", func() {
 		AddBeamFor(&BlankPlaceholderProfileBeam{})
 		Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
 		Expect(GetContainer().FindBeams(reflect.TypeFor[*BlankPlaceholderProfileBeam]())).To(HaveLen(1))
+	})
+
+	It("handles ConditionalOnProperty Name and HavingValue placeholders resolving to blank strings", func() {
+		// Blank resolved Name falls back to MatchIfMissing (false by default, true if set).
+		// Blank resolved HavingValue compares against "" rather than falling through to ParseBool.
+		Expect(GetContainer().LoadConfig(map[string]any{
+			"app": map[string]any{
+				"feature": map[string]any{
+					"propName": "   ",
+					"flag":     "true",
+					"expected": "",
+				},
+			},
+		})).NotTo(HaveOccurred())
+		AddBeamFor(&BlankPlaceholderPropNameBeam{})
+		AddBeamFor(&BlankPlaceholderPropNameMatchMissingBeam{})
+		AddBeamFor(&BlankPlaceholderHavingValueBeam{})
+		Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+		Expect(GetContainer().FindBeams(reflect.TypeFor[*BlankPlaceholderPropNameBeam]())).To(BeEmpty())
+		Expect(GetContainer().FindBeams(reflect.TypeFor[*BlankPlaceholderPropNameMatchMissingBeam]())).To(HaveLen(1))
+		Expect(GetContainer().FindBeams(reflect.TypeFor[*BlankPlaceholderHavingValueBeam]())).To(BeEmpty())
+
+		// When flag is also "", explicit blank HavingValue matches.
+		GetContainer().Reset()
+		Expect(GetContainer().LoadConfig(map[string]any{
+			"app": map[string]any{
+				"feature": map[string]any{
+					"flag":     "",
+					"expected": "",
+				},
+			},
+		})).NotTo(HaveOccurred())
+		AddBeamFor(&BlankPlaceholderHavingValueBeam{})
+		Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+		Expect(GetContainer().FindBeams(reflect.TypeFor[*BlankPlaceholderHavingValueBeam]())).To(HaveLen(1))
 	})
 })

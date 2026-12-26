@@ -96,19 +96,25 @@ func (this *ConditionalOnPropertyEvaluator) EvaluateFieldCondition(beam Beam, fi
 		return false, err
 	}
 
-	name := vals.GetOrDefault(NameAttribute, "")
+	if !vals.Has(NameAttribute) {
+		services.Get().Logger.Trace("Name not found", "beam", beam.Type())
+		return true, nil
+	}
+
+	name := strings.TrimSpace(vals.GetOrDefault(NameAttribute, ""))
+	hasHaving := vals.Has("HavingValue")
 	having := vals.GetOrDefault("HavingValue", "")
 	matchIfMissing := vals.GetOrDefault("MatchIfMissing", false)
 
 	log := services.Get().Logger.With("beam", beam.Type(), "name", name)
 	if name == "" {
-		log.Trace("Name not found")
-		return true, nil
+		log.Trace("Blank property name, returning MatchIfMissing", "matchIfMissing", matchIfMissing)
+		return matchIfMissing, nil
 	}
 
 	if value, ok := container.ConfigValue(name); ok {
 		log.Trace("Config value found", "beam", beam.Type())
-		if having != "" {
+		if hasHaving {
 			log.Trace("Evaluating having value", "having", having, "value", value)
 			return having == value, nil
 		}
