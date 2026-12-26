@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/BeamFoundry/rays/internal/utils"
 	. "github.com/BeamFoundry/rays/pkg/core"
 	"github.com/BeamFoundry/rays/pkg/i18n"
 	. "github.com/BeamFoundry/rays/pkg/lang"
@@ -53,13 +54,16 @@ func (this *Config) initValidator() {
 	holder := i18n.DefaultLocaleContextHolder{}.New(defaultLocale)
 	messageSource := i18n.DefaultMessageSource{}.New(defaultLocale)
 	messageSource.Validator().RegisterTagNameFunc(func(field reflect.StructField) string {
-		if private, ok := field.Tag.Lookup("private"); ok {
+		if cfg, ok := field.Tag.Lookup("config"); ok && cfg != "" {
+			return cfg
+		}
+		if private, ok := field.Tag.Lookup("private"); ok && private != "" {
 			return private
 		}
 		if tag := GetFieldFirstTag(&field, []string{"json", "form", "xml", "field"}); tag != "" {
 			return tag
 		}
-		return strings.ToLower(field.Name)
+		return utils.LowerCamelCase(field.Name)
 	})
 	//nolint:errcheck // Built-in English validator translations cannot fail on a valid translator
 	_ = messageSource.DefaultMessageBundle().LoadValidationTranslation(entranslations.RegisterDefaultTranslations)
@@ -103,6 +107,19 @@ func translateValidationErrors(v i18n.MessageSourceValidator, valErrs validator.
 		}
 	}
 	return translations
+}
+
+// ValidateExported validates an exported struct (or pointer to an exported struct) directly
+// using the configured MessageSourceValidator and returns a localized ValidationError on failure.
+func (this *Config) ValidateExported(obj any) Error {
+	v := this.getValidator()
+	if err := v.Validate(obj); err != nil {
+		if valErrs, ok := errors.AsType[validator.ValidationErrors](err); ok {
+			return NewValidationError(err, translateValidationErrors(v, valErrs))
+		}
+		return NewErrorFrom(err)
+	}
+	return nil
 }
 
 // validate validates struct fields on obj using the configured MessageSourceValidator,

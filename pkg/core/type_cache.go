@@ -155,11 +155,15 @@ func (this *AnnotationValues) GetOptional[T any](name string) Optional[T] {
 // TypeCache provides cached runtime type discovery, struct annotation field lookup,
 // and centralized annotation schema analysis and struct-tag parsing.
 type TypeCache struct {
-	resolver TagValueResolver
-	schemas  sync.Map // map[reflect.Type]*AnnotationSchema
+	resolver       TagValueResolver
+	config         TagConfigProvider
+	validator      TagStructValidator
+	schemas        sync.Map // map[reflect.Type]*AnnotationSchema
+	bindingSchemas sync.Map // map[reflect.Type]*bindingStructSchema
 }
 
-// DefaultTypeCache is the default package-level [TypeCache] without a custom [TagValueResolver].
+// DefaultTypeCache is the default package-level [TypeCache] backed by the active
+// runtime configuration and validation services.
 var DefaultTypeCache = NewTypeCache()
 
 // NewTypeCache creates a new [TypeCache] configured with opts.
@@ -175,7 +179,11 @@ func NewTypeCache(opts ...TypeCacheOption) *TypeCache {
 
 // WithResolver returns a shallow [TypeCache] using resolver while starting with its own schema cache.
 func (this *TypeCache) WithResolver(resolver TagValueResolver) *TypeCache {
-	return NewTypeCache(WithTagValueResolver(resolver))
+	return NewTypeCache(
+		WithTagValueResolver(resolver),
+		WithTagConfigProvider(this.config),
+		WithTagStructValidator(this.validator),
+	)
 }
 
 type emptyInterface struct {
@@ -640,12 +648,9 @@ func (this *TypeCache) ParseField(field *reflect.StructField) (*AnnotationValues
 		}
 		seen[canonical] = entry.key
 
-		resolved := entry.value
-		if this.resolver != nil {
-			resolved, err = this.resolver(resolved)
-			if err != nil {
-				return nil, err
-			}
+		resolved, err := this.ResolveTagValue(entry.value)
+		if err != nil {
+			return nil, err
 		}
 
 		spec := schema.Properties[canonical]

@@ -495,6 +495,19 @@ func (this *Config) ActiveProfiles() []string {
 // GetConfigValue retrieves a string configuration value by dot-notated key path,
 // applying registered overrides and converting the value to string.
 func (this *Config) GetConfigValue(key string) (string, Error) {
+	val, err := this.LookupConfigValue(key)
+	if err != nil {
+		if err.Name() == "KeyNotFoundError" || err.Name() == "InvalidTypeKeyError" {
+			err.LogError()
+		}
+		return "", err
+	}
+	return val, nil
+}
+
+// LookupConfigValue retrieves a string configuration value by dot-notated key path,
+// applying registered overrides and converting the value to string without logging errors.
+func (this *Config) LookupConfigValue(key string) (string, Error) {
 	segments, err := this.parsePath(key)
 	if err != nil {
 		return "", err
@@ -502,7 +515,6 @@ func (this *Config) GetConfigValue(key string) (string, Error) {
 
 	v, sliceIndices, err := this.resolveValueBySegments(segments, key)
 	if err != nil {
-		err.LogError()
 		return "", err
 	}
 
