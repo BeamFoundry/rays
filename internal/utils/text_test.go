@@ -40,4 +40,32 @@ var _ = Describe("Text", func() {
 			Expect(Uncapitalize(invalid)).To(Equal(invalid))
 		})
 	})
+
+	Describe("LowerCamelCase", func() {
+		It("converts standard PascalCase identifiers", func() {
+			Expect(LowerCamelCase("")).To(Equal(""))
+			Expect(LowerCamelCase("name")).To(Equal("name"))
+			Expect(LowerCamelCase("Name")).To(Equal("name"))
+			Expect(LowerCamelCase("TxAware")).To(Equal("txAware"))
+			Expect(LowerCamelCase("CloneMode")).To(Equal("cloneMode"))
+			Expect(LowerCamelCase("CacheNil")).To(Equal("cacheNil"))
+			Expect(LowerCamelCase("UserID")).To(Equal("userID"))
+		})
+
+		It("handles leading acronyms and alphanumeric prefixes", func() {
+			Expect(LowerCamelCase("TTL")).To(Equal("ttl"))
+			Expect(LowerCamelCase("ID")).To(Equal("id"))
+			Expect(LowerCamelCase("L2")).To(Equal("l2"))
+			Expect(LowerCamelCase("L1Only")).To(Equal("l1Only"))
+			Expect(LowerCamelCase("HTTPServer")).To(Equal("httpServer"))
+			Expect(LowerCamelCase("DBHost")).To(Equal("dbHost"))
+			Expect(LowerCamelCase("URL2")).To(Equal("url2"))
+		})
+
+		It("handles non-letter prefixes and unicode characters", func() {
+			Expect(LowerCamelCase("123ABC")).To(Equal("123ABC"))
+			Expect(LowerCamelCase("_private")).To(Equal("_private"))
+			Expect(LowerCamelCase("Éléphant")).To(Equal("éléphant"))
+		})
+	})
 })

@@ -271,9 +271,17 @@ Mark private (or public) fields with `` `@:"Inject"` `` (alias: `` `@:"Autowired
     - `` `@:"Inject{GroupBy=Server}"` `` — keys by the `Server` attribute (Beams without that attribute are skipped).
     - `` `@:"Inject{GroupBy=Server,Default=secondary}"` `` — Beams lacking `Server` fall back to `"secondary"`.
   - If multiple Beams resolve to the same map key, use `map[string][]T` (a `map[string]T` with key collisions fails initialization).
-- **Attribute Filtering**: Restrict single or multi-injection by `BeamAttribute` values:
+- **Attribute Filtering & Placeholder Interpolation**: Restrict single or multi-injection by `BeamAttribute` values,
+  with `${path}` / `${path:default}` configuration placeholder resolution in both `Inject{...}` options and attribute
+  payloads:
   - `` `@:"Inject,Qualifier{gcp}"` ``
+  - `` `@:"Inject,Qualifier{${app.storage.selected:aws}}"` ``
   - `` `@:"Inject,Server{primary}"` ``
+  - Non-`Inject` attribute payloads are scanned opaquely (`ParseAtTagRaw`) so literal qualifiers containing `=`, `,`,
+    or balanced `{...}` (e.g. `Qualifier{tenant=blue}`, `Qualifier{east,}`, `Qualifier{tenant{blue}}`) are preserved
+    verbatim alongside placeholder interpolation, while `Inject{...}` / `Autowired{...}` options are strictly validated.
+  - Embedded dependency interfaces explicitly tagged `@:"Inject"` / `@:"Autowired"` are injected; embedded marker
+    interfaces carrying struct-level `@` tags (such as ``Cacheable `@:"${app.cache.users}"` ``) are skipped by DI.
 
 ```go
 type NotificationDispatcher struct {
@@ -397,13 +405,18 @@ anonymous first-parameter struct of a `Configuration` factory method.
 
 - **Inheritance**: If a `Configuration` struct's own condition fails, none of its factory methods are registered. If a
   factory method has no anonymous struct parameter, it inherits conditionals from its parent `Configuration` struct.
-- **Built-in Conditionals**:
+- **Built-in Conditionals** (all support `${path}` and `${path:default}` configuration placeholder interpolation):
   - `ConditionalOnProfile` — matches if any comma-separated profile expression in `Name`, `Profile`, or `Profiles` tag
     evaluates to true (OR semantics). Prefix a profile with `!` to negate it (matches when that profile is not active):
-    e.g., ``ConditionalOnProfile `Name:"dev,!prod"` `` matches if `dev` is active OR `prod` is not active.
+    e.g., ``ConditionalOnProfile `Name:"dev,!prod"` `` matches if `dev` is active OR `prod` is not active. Bare
+    `ConditionalOnProfile` with no profile tag returns `true`; an explicitly declared profile expression that resolves
+    to blank/whitespace returns `false`.
   - `ConditionalOnProperty` — checks `Name:"path.to.prop"`:
+    - Bare `ConditionalOnProperty` with no `Name` tag returns `true`; an explicitly declared `Name` that resolves to
+      blank/whitespace falls back to `MatchIfMissing` (`false` by default).
     - Without `HavingValue`: matches if present and not `"false"` (using `strconv.ParseBool`; non-bool values evaluate to `true`).
-    - With `HavingValue:"val"`: matches if property equals `"val"`.
+    - With `HavingValue:"val"`: matches if property equals `"val"` (an explicit `HavingValue` resolving to `""` checks
+      equality against `""` rather than falling through to `ParseBool`).
     - With `MatchIfMissing:"true"`: matches when the property is absent (defaults to `false`).
   - `ConditionalOnMissingBeam` — implements `PostEventFilter` so it runs *after* all other conditionals; registers the
     Beam only if no other Beam of the same type is registered (ideal for defaults/fallbacks).
@@ -492,6 +505,115 @@ Anonymous embedded structs inside a `Stereotype` Beam (or inside a `Configuratio
   inspect or enforce interfaces on their host Beam.
 - Export the embedded struct type if its `InnerBeamPostConstruct` hook must run on interface-backed Beams (reflection
   requires `CanInterface()`).
+
+### Declarative Annotation Tag Binding & Placeholders (`pkg/core.TypeCache`)
+
+Extension modules (such as `rays-cache` or `rays-messaging`) and application code can bind custom struct-level marker
+interfaces (which do **not** need to embed `BeamAttribute`) and member-level `@` tags directly into exported Go structs
+with `${...}` configuration placeholder interpolation, direct YAML config object binding, and automatic localized
+validation via `DefaultTypeCache`:
+
+- **Struct-Level Binding** (embedded marker interfaces on a Beam struct):
+  - `DefaultTypeCache.BindAnnotation[A](reflectType, dst) (present bool, err Error)` — exact embedded marker interface `A`.
+  - `DefaultTypeCache.BindAnnotationForInterface[I](reflectType, dst) (present bool, err Error)` — first embedded marker
+    interface implementing `I`.
+  - `DefaultTypeCache.BindField(field, dst) (present bool, err Error)` — binds tags directly from a `*reflect.StructField`.
+  - Passing `dst == nil` performs a marker-only presence check and rejects any struct tags on the embedded field.
+  - Supports three equivalent / combinable tag syntaxes on the embedded marker:
+    1. Direct Go tags: ``Cacheable `Name:"users" TTL:"5m" L2:"redis:primary" TxAware:"true" CloneMode:"AUTO"` `` (empty
+       direct bool tag `TxAware:""` sets `true`).
+    2. `@` shorthand: ``Cacheable `@:"Name=users,TTL=5m,TxAware,CloneMode=AUTO"` ``.
+    3. Direct config object binding (combinable with inline `,Key=val` or direct tags):
+       ``Cacheable `@:"${app.cache.users}" L2:"${app.cache.l2:redis:primary}"` `` or
+       ``Cacheable `@:"${app.cache.users},TTL=2m"` ``.
+    - Duplicate explicit keys across `@` and direct struct tags (or duplicate `@` tags) return `AnnotationTagError`.
+- **Member-Level `@` Binding**:
+  - `DefaultTypeCache.BindMember(field, name, dst) (present bool, err Error)` — scans `@` with `ParseAtTagRaw` first and
+    validates entries (`ParseAtEntries`) only on annotations matching `name`, so unrelated opaque DI qualifiers on the
+    same field (e.g. `@:"Inject,Qualifier{east,},CacheSkip"`) do not interfere.
+  - Supported `dst` forms:
+    - `nil` — marker-only presence check (e.g. `@:"CacheSkip"`); errors if `{...}` arguments, `${path}`, or duplicates
+      are present.
+    - `*S` — binds a single occurrence into struct pointer `*S` (errors if `name` appears more than once).
+    - `*[]S` or `*[]*S` — binds repeated occurrences (e.g. `@:"CacheEvict{Key=a},CacheEvict{Key=b}"`).
+  - Supports direct config object binding with optional `{...}` overrides:
+    `` `@:"Cache${app.cache.methods.findByEmail}{CacheNil}"` ``.
+  - Low-level tag helpers: `ParseAtTag(raw)`, `ParseAtTagRaw(raw)`, `ParseAtEntries(rawBody)`, `ParseStructAtTag(raw)`,
+    and `DefaultTypeCache.ResolveTagValue(raw)`.
+- **Target Struct Rules, Conversion & Validation**:
+  - **Exported fields only** at root and recursively (nested leaf `encoding.TextUnmarshaler` fields such as `time.Time`
+    and `lang.Enum[T]` are exempt; root targets implementing `encoding.TextUnmarshaler` still enforce exported fields).
+  - **Defaults & Unknown Keys**: Unknown tag keys return `AnnotationTagError`; absent keys preserve pre-populated field
+    values on `dst`.
+  - **Booleans**: For `bool` / `*bool` fields, bare presence (`CacheNil`) or empty direct tag (`TxAware:""`) sets `true`;
+    explicit `=false` sets `false`.
+  - **Aliases & Single-Value Shorthand**: Add `` `alias:"Key,Name"` `` for alternate tag keys; add `` `alias:"_"` `` (or
+    use a 1-field target struct) to allow bare positional values such as `@:"CacheEvict{findByEmail}"`.
+  - **Inline Conversion**: Supports all `utils.ConvertFromString` scalar types (`string`, numeric, `bool`, `[]byte`,
+    `time.Duration`, `encoding.TextUnmarshaler` / `lang.Enum[T]`), pointers to those types, and comma-separated slices
+    (prefer single quotes like `` `@:"Cache{Tags='a,b'}"` `` in Go struct tags, or double the backslash in Go source—
+    e.g. `` `@:"Cache{Note=hello\\,world}"` ``—because `reflect.StructTag` unquotes `"..."` before the `@` parser
+    processes single-backslash escapes such as `\,`, `\}`, `\=`, `\\`, `\'`; cycle detection rejects non-progressing
+    recursive pointer/slice conversions while keeping omitted fields and empty recursive slices valid).
+  - **Direct Config Object Binding (`${config.path}`)**: Loads the map subtree at `config.path` via
+    `Config.GetMapSubConfig` + `UnmarshalExported` (skipping unexported fields and preserving existing non-nil nested
+    pointer state), mapping exported struct fields via `config:"..."` → `private:"..."` → acronym-aware `lowerCamelCase`
+    (`Name`→`name`, `TxAware`→`txAware`, `TTL`→`ttl`, `L1Only`→`l1Only`, `HTTPServer`→`httpServer`). Explicit tag
+    overrides are applied on top, and struct validation runs **once** at the end. Missing config sections error.
+  - **Automatic Localized Validation**: Bound structs are validated automatically via the active `BootLoader`
+    `MessageSourceValidator` (`rays.locale` / `rays.localization`, configured with `validator.WithRequiredStructEnabled()`
+    and `config` > `private` > `json`/`form`/`xml`/`field` > `lowerCamelCase` field names), falling back to an English
+    validator when running outside a booted container.
+- **Configuration Placeholders (`${path}` / `${path:default}`)**:
+  - Works automatically across `BindAnnotation*`, `BindField`, `BindMember`, `TypeCache.Parse*`, `BeamAttribute`s,
+    `ConditionalOnProfile` / `ConditionalOnProperty`, and `@:"Inject,Qualifier{${...}}"`.
+  - Supports inline interpolation (`"prefix-${app.env}"`), colons inside defaults (`${app.l2:redis:primary}`), and
+    bracketed path segments (`${[a:b].c:fallback}`). Missing keys without a default return `AnnotationTagError`.
+  - Resolved values and value-bearing conversion causes are omitted from `AnnotationTagError` diagnostics when values
+    come from `${...}` placeholders or a custom `TagValueResolver` (logging only the unexpanded `tag` expression and
+    target `type`).
+- **Isolated Testing**: Construct an isolated cache with `NewTypeCache(WithTagConfigProvider(...), WithTagStructValidator(...), WithTagValueResolver(...))` when unit-testing annotation binding without booting a container.
+
+```go
+type Cacheable interface{ _Cacheable() }
+
+type CacheableSpec struct {
+    Name      string        `validate:"required"`
+    L2        string        `config:"l2"`
+    TTL       time.Duration `validate:"gt=0"`
+    TxAware   bool
+}
+
+type CacheMethodSpec struct {
+    TTL      time.Duration `validate:"gte=0"`
+    CacheNil bool
+    L1Only   bool
+}
+
+type CacheRepositoryBase struct {
+    classSpec   CacheableSpec
+    methodSpecs map[string]CacheMethodSpec
+}
+
+func (b *CacheRepositoryBase) PostConstruct(parent any) Error {
+    rt := reflect.TypeOf(parent)
+    spec := CacheableSpec{TTL: time.Minute} // pre-populated defaults preserved if omitted
+    if _, err := DefaultTypeCache.BindAnnotation[Cacheable](rt, &spec); err != nil {
+        return err
+    }
+    b.classSpec = spec
+    b.methodSpecs = map[string]CacheMethodSpec{}
+    for f := range rt.Elem().Fields() {
+        var mSpec CacheMethodSpec
+        if ok, err := DefaultTypeCache.BindMember(&f, "Cache", &mSpec); err != nil {
+            return err
+        } else if ok {
+            b.methodSpecs[f.Name] = mSpec
+        }
+    }
+    return nil
+}
+```
 
 ### Extensibility via `BeamProvider`
 

@@ -489,7 +489,7 @@ type NotificationDispatcher struct {
     Service
 
     // Inject all handlers by Server attribute, defaulting to secondary
-    handlers map[string][]CommandHandler `@:"Inject,GroupBy=Server,Default=secondary"`
+    handlers map[string][]CommandHandler `@:"Inject{GroupBy=Server,Default=secondary}"`
 }
 
 func (d *NotificationDispatcher) Dispatch (serverName string) {
@@ -762,7 +762,51 @@ func (c *CacheConfig) FallbackCache(
 }
 ```
 
-### 4. The Application Entrypoint
+### 4. Declarative Annotations, Tag Placeholders & Config Object Binding
+
+All struct tags parsed via `core.DefaultTypeCache`—including `Qualifier`, `ConditionalOnProfile`, `ConditionalOnProperty`, `@:"Inject,Qualifier{...}"`, and custom extension annotations—support `${path}` and `${path:default}` configuration placeholder interpolation.
+
+Extension modules (such as `rays-cache`) can also bind custom struct-level marker interfaces and member-level `@` tags directly into exported Go structs with direct YAML config object binding (`${config.path}`) and automatic localized validation via `MessageSourceValidator`:
+
+```go
+type Cacheable interface{ _Cacheable() }
+
+type CacheableSpec struct {
+    Name      string        `validate:"required"`
+    L2        string        `config:"l2"`
+    TTL       time.Duration `validate:"gt=0"`
+    TxAware   bool
+}
+
+type CacheMethodSpec struct {
+    TTL      time.Duration `validate:"gte=0"`
+    CacheNil bool
+    L1Only   bool
+}
+
+type UserRepository struct {
+    Repository
+    // Direct config object binding with placeholder override (also supports direct tags or `@:"Name=users,TTL=5m"`)
+    Cacheable `@:"${app.cache.users}" L2:"${app.cache.l2:redis:primary}"`
+
+    findByEmail func(string) Optional[*User] `@:"Cache${app.cache.methods.findByEmail}{CacheNil}"`
+    liveCount   func() int64                 `@:"CacheSkip"`
+}
+
+// Bind inside an InnerBeamPostConstruct hook or BeamProvider:
+spec := CacheableSpec{TTL: time.Minute}
+present, err := DefaultTypeCache.BindAnnotation[Cacheable](reflect.TypeOf(parent), &spec)
+
+// Bind member annotations (nil = marker-only, *S = single, *[]S / *[]*S = repeated):
+var methodSpec CacheMethodSpec
+ok, err := DefaultTypeCache.BindMember(&field, "Cache", &methodSpec)
+skip, err := DefaultTypeCache.BindMember(&field, "CacheSkip", nil)
+```
+
+- Exported target struct fields map to YAML keys via `config` tag → `private` tag → acronym-aware `lowerCamelCase` (`TTL` → `ttl`, `L1Only` → `l1Only`, `TxAware` → `txAware`).
+- Bare boolean flags (`CacheNil`) or empty direct tags (`TxAware:""`) evaluate to `true`; omitted keys preserve pre-populated defaults; explicit overrides are applied before a single validation pass.
+
+### 5. The Application Entrypoint
 
 In your `main.go`, you bring it all together: set the active profiles, load the configuration using a filesystem object (`fs.FS`),
 and use an underscore import to ensure your isolated packages are compiled into the binary.

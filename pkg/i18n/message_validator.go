@@ -74,31 +74,37 @@ func (this DefaultMessageSourceValidator) New(contextHolder LocaleContextHolder,
 
 // Validate() implements [MessageSourceValidator.Validate].
 func (this *DefaultMessageSourceValidator) Validate(data any) error {
-	t := reflect.TypeOf(data)
-	if t.Kind() != reflect.Pointer || t.Elem().Kind() != reflect.Struct {
+	val := reflect.ValueOf(data)
+	if !val.IsValid() || val.Kind() != reflect.Pointer || val.IsNil() || val.Elem().Kind() != reflect.Struct {
 		return errors.New("data must be a struct pointer")
 	}
-	t = t.Elem()
+	t := val.Elem().Type()
 	if t.Name() == "" && t.PkgPath() == "" {
 		if err := this.messageSource.Validator().Struct(data); err != nil {
 			return fmt.Errorf("%w", err)
 		}
 		return nil
 	}
-	origVal := reflect.ValueOf(data).Elem()
-	var fields []reflect.StructField
-	for field := range t.Fields() {
+	origVal := val.Elem()
+	fields := make([]reflect.StructField, 0, t.NumField())
+	indices := make([]int, 0, t.NumField())
+	for i := range t.NumField() {
+		field := t.Field(i)
+		if !field.IsExported() {
+			continue
+		}
 		fields = append(fields, reflect.StructField{
 			Name: field.Name,
 			Type: field.Type,
 			Tag:  field.Tag,
 		})
+		indices = append(indices, i)
 	}
 	anonType := reflect.StructOf(fields)
 	anonPtr := reflect.New(anonType)
 	anonVal := anonPtr.Elem()
-	for i := 0; i < origVal.NumField(); i++ {
-		anonVal.Field(i).Set(origVal.Field(i))
+	for dstIdx, srcIdx := range indices {
+		anonVal.Field(dstIdx).Set(origVal.Field(srcIdx))
 	}
 	if err := this.messageSource.Validator().Struct(anonPtr.Interface()); err != nil {
 		return fmt.Errorf("%w", err)

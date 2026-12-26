@@ -334,4 +334,35 @@ var _ = Describe("Locales", func() {
 			Expect(GetContainer().Initialize()).To(HaveOccurred())
 		}
 	})
+	It("ignores unexported fields on named structs, rejects nil targets, and enforces required nested structs", func() {
+		ms := DefaultMessageSource{}.New(Locales.EN)
+		holder := DefaultLocaleContextHolder{}.New(Locales.EN)
+		v := DefaultMessageSourceValidator{}.New(holder, ms)
+
+		type innerRequired struct {
+			Host string
+		}
+		type mixedStruct struct {
+			Name   string `validate:"required"`
+			secret string
+			Inner  innerRequired `validate:"required"`
+		}
+
+		Expect(v.Validate(nil)).To(HaveOccurred())
+		var nilPtr *mixedStruct
+		Expect(v.Validate(nilPtr)).To(HaveOccurred())
+
+		// Missing Name and zero-valued required nested struct both fail without panicking on secret.
+		err := v.Validate(&mixedStruct{secret: "keep"})
+		Expect(err).To(HaveOccurred())
+		valErrs, ok := errors.AsType[validator.ValidationErrors](err)
+		Expect(ok).To(BeTrue())
+		Expect(valErrs).To(HaveLen(2))
+
+		Expect(v.Validate(&mixedStruct{
+			Name:   "ok",
+			secret: "keep",
+			Inner:  innerRequired{Host: "localhost"},
+		})).NotTo(HaveOccurred())
+	})
 })

@@ -134,14 +134,18 @@ func (this *Registry) FindBeamsByAttributes(beanType reflect.Type, attributes ma
 }
 
 func (this *Registry) FindBeamsForStructField(field *reflect.StructField) ([]Beam, Error) {
-	var attributes map[string]string
-	var options map[string]string
-	if af := NewAnnotationField(field); af != nil && af.Inject() {
-		attributes = af.Attributes()
-		options = af.Options()
-	} else {
+	af := NewAnnotationField(field)
+	if af == nil {
 		return nil, NewError("InvalidParameter", "Field is not injectable")
 	}
+	if err := af.Err(); err != nil {
+		return nil, err
+	}
+	if !af.Inject() {
+		return nil, NewError("InvalidParameter", "Field is not injectable")
+	}
+	attributes := af.Attributes()
+	options := af.Options()
 
 	var multi bool
 	var optional bool
@@ -643,7 +647,14 @@ func (this *Registry) validateBeam(beam Beam) Error {
 		return nil
 	}
 	for field := range beam.Type().Elem().Fields() {
-		if af := NewAnnotationField(&field); af == nil || !af.Inject() {
+		af := ParseAnnotationFieldSyntax(&field)
+		if af == nil {
+			continue
+		}
+		if err := af.Err(); err != nil {
+			return err
+		}
+		if !af.Inject() {
 			continue
 		}
 		switch field.Type.Kind() {

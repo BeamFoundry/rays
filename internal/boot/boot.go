@@ -25,6 +25,61 @@ import (
 
 const keyNotFoundErrorName = "KeyNotFoundError"
 
+type configErrorBase = Error
+
+type configNotFoundError struct {
+	configErrorBase
+}
+
+func (e configNotFoundError) Unwrap() error {
+	return services.ErrConfigNotFound
+}
+
+type raysConfigProvider struct {
+	cfg *config.Config
+}
+
+var _ services.ConfigProvider = &raysConfigProvider{}
+
+func (this *raysConfigProvider) GetConfigValue(path string) (string, error) {
+	val, err := this.cfg.LookupConfigValue(path)
+	if err != nil {
+		if err.Name() == keyNotFoundErrorName {
+			return "", configNotFoundError{configErrorBase: err}
+		}
+		return "", err
+	}
+	return val, nil
+}
+
+func asStdError(err Error) error {
+	if err == nil {
+		return nil
+	}
+	return err
+}
+
+func (this *raysConfigProvider) UnmarshalSubConfig(path string, dst any) error {
+	sub, err := this.cfg.GetMapSubConfig(path)
+	if err != nil {
+		if err.Name() == keyNotFoundErrorName {
+			return configNotFoundError{configErrorBase: err}
+		}
+		return err
+	}
+	return asStdError(sub.UnmarshalExported(dst))
+}
+
+type raysStructValidator struct {
+	cfg *config.Config
+}
+
+var _ services.StructValidator = &raysStructValidator{}
+
+func (this *raysStructValidator) ValidateStruct(dst any) error {
+	return asStdError(this.cfg.ValidateExported(dst))
+}
+
 type logRoutingSnapshot struct {
 	props   *LoggingProperties
 	loggers []string
@@ -92,6 +147,8 @@ func NewBootLoader() *BootLoader {
 		Logger:    quietLogger,
 		Scheduler: defaultScheduler,
 		Localizer: defaultLocalization.localizer,
+		Config:    &raysConfigProvider{cfg: cfg},
+		Validator: &raysStructValidator{cfg: cfg},
 	})
 
 	bl := &BootLoader{
@@ -295,11 +352,13 @@ func (this *BootLoader) Boot() Error {
 		return err
 	}
 
-	// 5. Register configured logger, scheduler, and localizer into services
+	// 5. Register configured logger, scheduler, localizer, config, and validator into services
 	services.Register(&services.Registry{
 		Logger:    this.logger,
 		Scheduler: this.scheduler,
 		Localizer: this.localizer,
+		Config:    &raysConfigProvider{cfg: this.Config},
+		Validator: &raysStructValidator{cfg: this.Config},
 	})
 
 	// 6. Reinitialize Config with the correct parameters (Phase 4)
@@ -621,5 +680,7 @@ func (this *BootLoader) Reset() {
 		Logger:    this.logger,
 		Scheduler: this.scheduler,
 		Localizer: this.localizer,
+		Config:    &raysConfigProvider{cfg: this.Config},
+		Validator: &raysStructValidator{cfg: this.Config},
 	})
 }

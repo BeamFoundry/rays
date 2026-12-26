@@ -14,3 +14,4 @@ Explore the core container concepts below:
 * [Lifecycle Management](3-lifecycle/)
 * [Configuration & Profiles](4-configuration-and-profiles/)
 * [Prototypes & Foundries](5-prototypes/)
+* [Declarative Annotations & Tag Binding](6-declarative-annotations/)
