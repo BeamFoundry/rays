@@ -8,7 +8,6 @@ import (
 
 	"github.com/BeamFoundry/rays/internal/services"
 	"github.com/BeamFoundry/rays/internal/utils"
-	"github.com/timandy/routine"
 
 	. "github.com/BeamFoundry/rays/pkg/core"
 	. "github.com/BeamFoundry/rays/pkg/lang"
@@ -26,6 +25,7 @@ type messageListenerSpec struct {
 
 type pendingMessageListener struct {
 	beamType   reflect.Type
+	subscriber messaging.Subscriber
 	handler    messaging.HandlerFunc
 	methodName string
 	subOpts    []messaging.SubscribeOption
@@ -33,35 +33,58 @@ type pendingMessageListener struct {
 }
 
 type listenerBinding struct {
-	payloadType   reflect.Type
-	msgPtrType    reflect.Type
-	marshaler     messaging.Marshaler
-	listenerLocal routine.ThreadLocal[bool]
-	methodVal     reflect.Value
-	aValue        reflect.Value
-	hasCtx        bool
+	container   *Container
+	payloadType reflect.Type
+	msgPtrType  reflect.Type
+	marshaler   messaging.Marshaler
+	methodVal   reflect.Value
+	aValue      reflect.Value
+	generation  uint64
+	hasCtx      bool
 }
 
-func (this *Container) registerMessageListeners() Error {
+func (this *Container) prepareMessageListeners() ([]pendingMessageListener, Error) {
 	pending, err := this.discoverMessageListeners()
-	if err != nil {
-		return err
+	if err != nil || len(pending) == 0 || this.exitAfterLaunchTasks() {
+		return nil, err
 	}
-	if len(pending) == 0 || this.exitAfterLaunchTasks() {
+
+	provider, err := this.findSingletonBeamInstance(reflect.TypeFor[messaging.MessagingProvider]())
+	if err != nil {
+		return nil, err
+	}
+	var fallbackSub any
+	if provider == nil {
+		fallbackSub, err = this.findSingletonBeamInstance(reflect.TypeFor[messaging.Subscriber]())
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	for i := range pending {
+		sub, resolveErr := resolveListenerSubscriber(provider, fallbackSub, pending[i].spec.broker)
+		if resolveErr != nil {
+			return nil, resolveErr
+		}
+		pending[i].subscriber = sub
+	}
+	return pending, nil
+}
+
+func (this *Container) startMessageListeners(pending []pendingMessageListener) Error {
+	if len(pending) == 0 {
 		return nil
 	}
 
-	provider := this.findSingletonBeamInstance(reflect.TypeFor[messaging.MessagingProvider]())
-	fallbackSub := this.findSingletonBeamInstance(reflect.TypeFor[messaging.Subscriber]())
-
-	var subs []messaging.Subscription
-	for _, entry := range pending {
-		sub, resolveErr := resolveListenerSubscriber(provider, fallbackSub, entry.spec.broker)
-		if resolveErr != nil {
-			//nolint:errcheck // Best-effort rollback of opened subscriptions on init failure
-			_ = closeSubscriptions(subs)
-			return resolveErr
+	for i := range pending {
+		entry := &pending[i]
+		this.runLock.Lock()
+		if this.cleanupDone != nil || this.listenersClosed.Load() {
+			this.runLock.Unlock()
+			return NewError("InitializationError", "Container is shut down")
 		}
+		this.runLock.Unlock()
+
 		services.Get().Logger.Debug(
 			"Registering MessageListener",
 			"beam", entry.beamType,
@@ -69,24 +92,24 @@ func (this *Container) registerMessageListeners() Error {
 			"topic", entry.spec.topic,
 			"broker", entry.spec.broker,
 		)
-		subscription, subErr := sub.Subscribe(context.Background(), entry.spec.topic, entry.handler, entry.subOpts...)
+		subscription, subErr := entry.subscriber.Subscribe(context.Background(), entry.spec.topic, entry.handler, entry.subOpts...)
 		if subErr != nil {
 			//nolint:errcheck // Best-effort rollback of opened subscriptions on init failure
-			_ = closeSubscriptions(subs)
+			_ = this.closeMessageListeners()
 			return subErr
 		}
-		subs = append(subs, subscription)
+
+		this.runLock.Lock()
+		if this.cleanupDone != nil || this.listenersClosed.Load() {
+			this.runLock.Unlock()
+			//nolint:errcheck // Best-effort cleanup of subscription opened after teardown began
+			_ = closeSubscriptions([]messaging.Subscription{subscription})
+			return NewError("InitializationError", "Container is shut down")
+		}
+		this.subscriptions = append(this.subscriptions, subscription)
+		this.runLock.Unlock()
 	}
 
-	this.runLock.Lock()
-	if this.cleanupDone != nil {
-		this.runLock.Unlock()
-		//nolint:errcheck // Best-effort cleanup of subscriptions opened after teardown began
-		_ = closeSubscriptions(subs)
-		return NewError("InitializationError", "Container is shut down")
-	}
-	this.subscriptions = append(this.subscriptions, subs...)
-	this.runLock.Unlock()
 	return nil
 }
 
@@ -97,9 +120,11 @@ func (this *Container) discoverMessageListeners() ([]pendingMessageListener, Err
 	errType := reflect.TypeFor[error]()
 
 	marshaler := messaging.DefaultMarshaler()
-	if m, ok := this.findSingletonBeamInstance(reflect.TypeFor[messaging.Marshaler]()).(messaging.Marshaler); ok {
-		marshaler = m
-	}
+	var marshalerChecked bool
+
+	this.runLock.Lock()
+	listenerGen := this.listenerGen
+	this.runLock.Unlock()
 
 	var pending []pendingMessageListener
 
@@ -124,6 +149,17 @@ func (this *Container) discoverMessageListeners() ([]pendingMessageListener, Err
 				continue
 			}
 
+			if !marshalerChecked {
+				marshalerChecked = true
+				mInst, mErr := this.findSingletonBeamInstance(reflect.TypeFor[messaging.Marshaler]())
+				if mErr != nil {
+					return nil, mErr
+				}
+				if m, ok := mInst.(messaging.Marshaler); ok {
+					marshaler = m
+				}
+			}
+
 			spec, subOpts, err := parseMessageListenerField(listenerField)
 			if err != nil {
 				return nil, err
@@ -141,13 +177,14 @@ func (this *Container) discoverMessageListeners() ([]pendingMessageListener, Err
 
 			methodVal := reflect.ValueOf(instance).Method(mt.Index)
 			handler := buildMessageListenerHandler(&listenerBinding{
-				methodVal:     methodVal,
-				aValue:        aValue,
-				hasCtx:        hasCtx,
-				payloadType:   payloadType,
-				msgPtrType:    msgPtrType,
-				marshaler:     marshaler,
-				listenerLocal: this.listenerLocal,
+				container:   this,
+				methodVal:   methodVal,
+				aValue:      aValue,
+				hasCtx:      hasCtx,
+				payloadType: payloadType,
+				msgPtrType:  msgPtrType,
+				marshaler:   marshaler,
+				generation:  listenerGen,
 			})
 			pending = append(pending, pendingMessageListener{
 				beamType:   beam.Type(),
@@ -265,6 +302,15 @@ func validateMessageListenerSignature(
 func buildMessageListenerHandler(binding *listenerBinding) messaging.HandlerFunc {
 	//nolint:contextcheck // Fallback to background context when caller passes nil
 	return func(ctx context.Context, msg *messaging.Message) Error {
+		binding.container.runLock.Lock()
+		if binding.container.listenersClosed.Load() || binding.container.listenerGen != binding.generation {
+			binding.container.runLock.Unlock()
+			return messaging.NewMessagingError(messaging.MessagingClosedErrorName, "container message listeners are closed")
+		}
+		binding.container.activeListeners.Add(1)
+		binding.container.runLock.Unlock()
+		defer binding.container.activeListeners.Done()
+
 		if ctx == nil {
 			ctx = context.Background()
 		}
@@ -290,8 +336,10 @@ func buildMessageListenerHandler(binding *listenerBinding) messaging.HandlerFunc
 			args = []reflect.Value{binding.aValue, payloadVal}
 		}
 
-		binding.listenerLocal.Set(true)
-		defer binding.listenerLocal.Remove()
+		if !binding.container.listenerLocal.Get() {
+			binding.container.listenerLocal.Set(true)
+			defer binding.container.listenerLocal.Remove()
+		}
 
 		return extractListenerError(binding.methodVal.Call(args))
 	}
@@ -323,21 +371,36 @@ func extractListenerError(ret []reflect.Value) Error {
 	return NewErrorFrom(raw.(error))
 }
 
-func (this *Container) findSingletonBeamInstance(targetType reflect.Type) any {
+func (this *Container) findSingletonBeamInstance(targetType reflect.Type) (any, Error) {
 	beams := this.FindBeams(targetType)
 	if len(beams) == 0 {
-		return nil
+		//nolint:nilnil // Absent optional singleton Beam is represented by (nil, nil)
+		return nil, nil
 	}
-	selected := beams[0]
-	if len(beams) > 1 {
-		for _, b := range beams {
-			if _, ok := b.Attributes()["Primary"]; ok {
-				selected = b
-				break
+	if len(beams) == 1 {
+		return this.GetBeamDefaultInstance(beams[0]).Get(), nil
+	}
+	var primary Beam
+	for _, b := range beams {
+		if _, ok := b.Attributes()["Primary"]; ok {
+			if primary != nil {
+				return nil, messaging.NewMessagingError(
+					messaging.MessagingConfigErrorName,
+					"only one beam of the same type may be marked as Primary",
+					"type", targetType,
+				)
 			}
+			primary = b
 		}
 	}
-	return this.GetBeamDefaultInstance(selected).Get()
+	if primary == nil {
+		return nil, messaging.NewMessagingError(
+			messaging.MessagingConfigErrorName,
+			"multiple beams qualify; mark one as Primary",
+			"type", targetType,
+		)
+	}
+	return this.GetBeamDefaultInstance(primary).Get(), nil
 }
 
 func resolveListenerSubscriber(provider, fallbackSub any, broker string) (messaging.Subscriber, Error) {
@@ -358,10 +421,16 @@ func resolveListenerSubscriber(provider, fallbackSub any, broker string) (messag
 
 func (this *Container) closeMessageListeners() Error {
 	this.runLock.Lock()
+	this.listenersClosed.Store(true)
 	subs := this.subscriptions
 	this.subscriptions = nil
 	this.runLock.Unlock()
-	return closeSubscriptions(subs)
+
+	err := closeSubscriptions(subs)
+	if !this.listenerLocal.Get() {
+		this.activeListeners.Wait()
+	}
+	return err
 }
 
 func closeSubscriptions(subs []messaging.Subscription) Error {

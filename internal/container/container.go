@@ -33,18 +33,21 @@ type bootState struct {
 type Container struct {
 	*boot.BootLoader
 	*Registry
-	scanfor       reflect.Type
-	shutdownErr   Error
-	runLocal      routine.ThreadLocal[bool]
-	listenerLocal routine.ThreadLocal[bool]
-	shutdownCh    chan struct{}
-	cleanupDone   chan struct{}
-	boot          *bootState
-	subscriptions []messaging.Subscription
-	lock          sync.Mutex
-	runLock       sync.Mutex
-	initialized   atomic.Int32
-	scanning      bool
+	scanfor         reflect.Type
+	shutdownErr     Error
+	runLocal        routine.ThreadLocal[bool]
+	listenerLocal   routine.ThreadLocal[bool]
+	shutdownCh      chan struct{}
+	cleanupDone     chan struct{}
+	boot            *bootState
+	subscriptions   []messaging.Subscription
+	listenerGen     uint64
+	activeListeners sync.WaitGroup
+	lock            sync.Mutex
+	runLock         sync.Mutex
+	initialized     atomic.Int32
+	listenersClosed atomic.Bool
+	scanning        bool
 	// filterScan  func(pkgName string) bool
 }
 
@@ -389,8 +392,10 @@ func (this *Container) Initialize() Error {
 		return err
 	}
 
-	// Discover and subscribe declarative MessageListener methods.
-	if err := this.registerMessageListeners(); err != nil {
+	// Discover, validate, and resolve declarative MessageListener methods before boot tasks
+	// so misconfigurations fail fast without starting broker delivery prematurely.
+	pendingListeners, err := this.prepareMessageListeners()
+	if err != nil {
 		//nolint:errcheck // Teardown errors are already logged inside cleanup
 		_ = this.Shutdown()
 		return err
@@ -416,10 +421,6 @@ func (this *Container) Initialize() Error {
 		bootErr := this.Scheduler().RunBootTasks(ctx.Done(), bootCancelCh)
 		stopSignals()
 
-		if bootErr == nil {
-			this.initialized.Store(1)
-		}
-
 		this.runLock.Lock()
 		shutdownRequested := state.cancelCh == nil
 		this.boot = nil
@@ -434,7 +435,13 @@ func (this *Container) Initialize() Error {
 			return bootErr
 		}
 		close(state.done)
-		return nil
+	}
+
+	// Start broker delivery only after all Beams and InitializingTasks have succeeded.
+	if err := this.startMessageListeners(pendingListeners); err != nil {
+		//nolint:errcheck // Teardown errors are already logged inside cleanup
+		_ = this.Shutdown()
+		return err
 	}
 
 	// Set Initialized
@@ -540,8 +547,8 @@ func (this *Container) WrapLoggingHandler(wrapper func(slog.Handler) slog.Handle
 // state. Reset is intended for test teardown and must not be called from inside a scheduler
 // worker or concurrently with a new [Container.Initialize] or [Container.Run] call.
 func (this *Container) Reset() {
-	if this.Scheduler().InWorker() {
-		services.Get().Logger.Error("Container.Reset() cannot be called from inside a scheduler worker, ignoring")
+	if this.Scheduler().InWorker() || this.listenerLocal.Get() {
+		services.Get().Logger.Error("Container.Reset() cannot be called from inside a scheduler worker or message listener, ignoring")
 		return
 	}
 
@@ -561,6 +568,10 @@ func (this *Container) Reset() {
 
 	this.lock.Lock()
 	defer this.lock.Unlock()
+	// Re-close listeners under Container.lock to drain any registration that was in-flight
+	// during an overlapping Initialize call before clearing the registry.
+	//nolint:errcheck // Best-effort cleanup of listeners before resetting registry
+	_ = this.closeMessageListeners()
 	this.Registry.Reset()
 	this.BootLoader.Reset()
 	this.runLock.Lock()
@@ -568,6 +579,8 @@ func (this *Container) Reset() {
 	this.cleanupDone = nil
 	this.boot = nil
 	this.shutdownErr = nil
+	this.listenerGen++
+	this.listenersClosed.Store(false)
 	this.runLock.Unlock()
 	this.initialized.Store(0)
 	this.scanning = false

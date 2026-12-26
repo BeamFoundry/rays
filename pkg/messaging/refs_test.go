@@ -96,15 +96,25 @@ var _ = Describe("MessagingRefs", func() {
 		Expect(subReceived).To(Equal([]string{"p1", "p2"}))
 
 		Expect(txMgr.Transactional(func() Error {
-			Expect(svc.pub.PublishBatch(context.Background(), "batch.topic", []*messaging.Message{
-				messaging.NewMessage("p3", []byte("c")),
-			}, messaging.WithAfterCommit())).To(Succeed())
+			callerMeta := messaging.Metadata{"snap": "before", "existing": "from-opt"}
+			msg3 := messaging.NewMessage("p3", []byte("c"))
+			msg3.Metadata.Set("existing", "from-msg")
+			Expect(svc.pub.PublishBatch(context.Background(), "batch.topic", []*messaging.Message{msg3},
+				messaging.WithAfterCommit(),
+				messaging.WithMetadataMap(callerMeta),
+				messaging.WithMarshaler(messaging.DefaultMarshaler()),
+			)).To(Succeed())
+			// Mutate caller-owned metadata map after PublishBatch returns and before commit
+			callerMeta["snap"] = "mutated-after"
 			Expect(subReceived).To(Equal([]string{"p1", "p2"}))
 			return nil
 		})).To(Succeed())
 		Expect(subReceived).To(Equal([]string{"p1", "p2", "p3"}))
+		batchMsgs := primary.Published("batch.topic")
+		Expect(batchMsgs[len(batchMsgs)-1].Metadata.Get("snap")).To(Equal("before"))
+		Expect(batchMsgs[len(batchMsgs)-1].Metadata.Get("existing")).To(Equal("from-msg"))
 
-		// TopicRef with afterCommit=true
+		// TopicRef with afterCommit=true snapshots option metadata before deferral
 		var gotOrder *sampleEvent
 		_, err = svc.orders.Subscribe(context.Background(), func(_ context.Context, e *sampleEvent) Error {
 			gotOrder = e
@@ -113,13 +123,26 @@ var _ = Describe("MessagingRefs", func() {
 		Expect(err).NotTo(HaveOccurred())
 
 		Expect(txMgr.Transactional(func() Error {
-			Expect(svc.orders.Publish(context.Background(), &sampleEvent{OrderID: "o-99", Amount: 7})).To(Succeed())
+			topicMeta := messaging.Metadata{"trace": "v1"}
+			Expect(svc.orders.Publish(context.Background(), &sampleEvent{OrderID: "o-99", Amount: 7},
+				messaging.WithMetadataMap(topicMeta),
+			)).To(Succeed())
+			topicMeta["trace"] = "mutated"
 			Expect(gotOrder).To(BeNil())
 			return nil
 		})).To(Succeed())
 		Expect(gotOrder).To(Equal(&sampleEvent{OrderID: "o-99", Amount: 7}))
+		orderMsgs := primary.Published("orders.created")
+		Expect(orderMsgs[len(orderMsgs)-1].Metadata.Get("trace")).To(Equal("v1"))
 
-		// TopicRef custom marshaler override and marshal error
+		// TopicRef custom marshaler override, nil handler rejection, and marshal error
+		nacksBefore := primary.NackCount()
+		_, err = svc.orders.Subscribe(context.Background(), nil)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Name()).To(Equal(messaging.MessagingConfigErrorName))
+		Expect(svc.shorthand.Publish(context.Background(), sampleEvent{OrderID: "no-nack"})).To(Succeed())
+		Expect(primary.NackCount()).To(Equal(nacksBefore))
+
 		custom := &failingMarshaler{contentType: ""}
 		Expect(svc.shorthand.Publish(context.Background(), sampleEvent{OrderID: "n1"}, messaging.WithMarshaler(custom))).To(Succeed())
 		badM := &failingMarshaler{marshalErr: messaging.NewMessagingError(messaging.MessagingMarshalErrorName, "fail")}

@@ -14,6 +14,7 @@ type fakeSubEntry struct {
 	topic   string
 	opts    SubscribeOptions
 	id      uint64
+	closed  bool
 }
 
 type fakeSubscription struct {
@@ -146,6 +147,12 @@ func (f *FakePubSub) deliverBatch(ctx context.Context, topic string, msgs []*Mes
 		f.mu.Unlock()
 
 		for _, sub := range targets {
+			f.mu.RLock()
+			skip := f.closed || sub.closed
+			f.mu.RUnlock()
+			if skip {
+				continue
+			}
 			delivered := recorded.Copy()
 			delivered.SetContext(ctx)
 			handlerErr := sub.handler(ctx, delivered)
@@ -235,6 +242,7 @@ func (f *FakePubSub) unsubscribe(topic string, id uint64) {
 	entries := f.subs[topic]
 	for i, e := range entries {
 		if e.id == id {
+			e.closed = true
 			f.subs[topic] = append(entries[:i], entries[i+1:]...)
 			return
 		}
@@ -312,6 +320,11 @@ func (f *FakePubSub) NackCount() int {
 func (f *FakePubSub) Reset() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	for _, entries := range f.subs {
+		for _, e := range entries {
+			e.closed = true
+		}
+	}
 	f.closed = false
 	f.publishErr = nil
 	f.subscribeErr = nil

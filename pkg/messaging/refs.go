@@ -108,11 +108,13 @@ func (r *PublisherRef) PublishBatch(ctx context.Context, topic string, msgs []*M
 	if resolved.AfterCommit && r.txManager != nil && r.txManager.IsActive() {
 		snapshots := make([]*Message, len(msgs))
 		for i, m := range msgs {
-			snapshots[i] = m.Copy()
+			cp := m.Copy()
+			ApplyMessageMetadata(cp, resolved.Metadata)
+			snapshots[i] = cp
 		}
-		immediateOpts := stripAfterCommit(opts)
+		deferredOpts := resolvedDeferredOptions(resolved)
 		return PublishWithTx(ctx, r.txManager, resolved, func(txCtx context.Context) Error {
-			return r.publisher.PublishBatch(txCtx, topic, snapshots, immediateOpts...)
+			return r.publisher.PublishBatch(txCtx, topic, snapshots, deferredOpts...)
 		})
 	}
 	return r.publisher.PublishBatch(ctx, topic, msgs, opts...)
@@ -216,6 +218,9 @@ func (r *TopicRef[T]) Subscribe(
 ) (Subscription, Error) {
 	if r.subscriber == nil {
 		return nil, NewMessagingError(MessagingConfigErrorName, "TopicRef is not bound to a subscriber", "topic", r.topic)
+	}
+	if handler == nil {
+		return nil, NewMessagingError(MessagingConfigErrorName, "handler cannot be nil", "topic", r.topic)
 	}
 	return r.subscriber.Subscribe(ctx, r.topic, TypedHandler(r.marshaler, handler), opts...)
 }
@@ -460,19 +465,18 @@ func publishWithRefTx(
 	resolved := ApplyPublishOptions(opts...)
 	if resolved.AfterCommit && txManager != nil && txManager.IsActive() {
 		snapshot := msg.Copy()
-		immediateOpts := stripAfterCommit(opts)
+		ApplyMessageMetadata(snapshot, resolved.Metadata)
+		deferredOpts := resolvedDeferredOptions(resolved)
 		return PublishWithTx(ctx, txManager, resolved, func(txCtx context.Context) Error {
-			return pub.Publish(txCtx, topic, snapshot, immediateOpts...)
+			return pub.Publish(txCtx, topic, snapshot, deferredOpts...)
 		})
 	}
 	return pub.Publish(ctx, topic, msg, opts...)
 }
 
-func stripAfterCommit(opts []PublishOption) []PublishOption {
-	out := make([]PublishOption, 0, len(opts)+1)
-	out = append(out, opts...)
-	out = append(out, func(o *PublishOptions) {
-		o.AfterCommit = false
-	})
-	return out
+func resolvedDeferredOptions(resolved PublishOptions) []PublishOption {
+	if resolved.Marshaler != nil {
+		return []PublishOption{WithMarshaler(resolved.Marshaler)}
+	}
+	return nil
 }

@@ -212,6 +212,151 @@ func (s *listenerBadMethodInject) Bad(_ struct {
 }, _ *messaging.Message) {
 }
 
+type ambiguousProviderConfig struct {
+	Configuration
+}
+
+func (c *ambiguousProviderConfig) P1(_ struct {
+	Qualifier `Name:"p1"`
+},
+) messaging.MessagingProvider {
+	return testListenerFake
+}
+
+func (c *ambiguousProviderConfig) P2(_ struct {
+	Qualifier `Name:"p2"`
+},
+) messaging.MessagingProvider {
+	return testListenerFake
+}
+
+type duplicatePrimaryProviderConfig struct {
+	Configuration
+}
+
+func (c *duplicatePrimaryProviderConfig) P1(_ struct {
+	Primary
+	Qualifier `Name:"p1"`
+},
+) messaging.MessagingProvider {
+	return testListenerFake
+}
+
+func (c *duplicatePrimaryProviderConfig) P2(_ struct {
+	Primary
+	Qualifier `Name:"p2"`
+},
+) messaging.MessagingProvider {
+	return testListenerFake
+}
+
+type ambiguousSubscriberConfig struct {
+	Configuration
+}
+
+func (c *ambiguousSubscriberConfig) S1(_ struct {
+	Qualifier `Name:"s1"`
+},
+) messaging.Subscriber {
+	return testListenerSub1
+}
+
+func (c *ambiguousSubscriberConfig) S2(_ struct {
+	Qualifier `Name:"s2"`
+},
+) messaging.Subscriber {
+	return testListenerSub2
+}
+
+type ambiguousMarshalerConfig struct {
+	Configuration
+}
+
+func (c *ambiguousMarshalerConfig) M1(_ struct {
+	Qualifier `Name:"m1"`
+},
+) messaging.Marshaler {
+	return messaging.DefaultMarshaler()
+}
+
+func (c *ambiguousMarshalerConfig) M2(_ struct {
+	Qualifier `Name:"m2"`
+},
+) messaging.Marshaler {
+	return messaging.DefaultMarshaler()
+}
+
+type listenerCallingReset struct {
+	Service
+	called atomic.Bool
+}
+
+func (s *listenerCallingReset) OnResetMsg(_ struct {
+	messaging.MessageListener `Topic:"reset.now"`
+}, _ *messaging.Message,
+) {
+	s.called.Store(true)
+	GetContainer().Reset()
+}
+
+type nestedListenerShutdownService struct {
+	Service
+	pub         messaging.Publisher
+	innerCalled atomic.Bool
+	outerCalled atomic.Bool
+}
+
+func (s *nestedListenerShutdownService) OnOuter(_ struct {
+	messaging.MessageListener `Topic:"nested.outer"`
+}, msg *messaging.Message,
+) Error {
+	s.outerCalled.Store(true)
+	if err := s.pub.Publish(context.Background(), "nested.inner", messaging.NewMessage(msg.ID+"-inner", nil)); err != nil {
+		return err
+	}
+	return GetContainer().Shutdown()
+}
+
+func (s *nestedListenerShutdownService) OnInner(_ struct {
+	messaging.MessageListener `Topic:"nested.inner"`
+}, _ *messaging.Message,
+) {
+	s.innerCalled.Store(true)
+}
+
+type providerWithAmbiguousSubsConfig struct {
+	Configuration
+}
+
+func (c *providerWithAmbiguousSubsConfig) Provider() messaging.MessagingProvider {
+	return testListenerFake
+}
+
+func (c *providerWithAmbiguousSubsConfig) S1(_ struct {
+	Qualifier `Name:"s1"`
+},
+) messaging.Subscriber {
+	return testListenerSub1
+}
+
+func (c *providerWithAmbiguousSubsConfig) S2(_ struct {
+	Qualifier `Name:"s2"`
+},
+) messaging.Subscriber {
+	return testListenerSub2
+}
+
+type bootOrderTaskService struct {
+	Service
+	sub       *customSubscriber
+	subAtBoot atomic.Int64
+}
+
+func (s *bootOrderTaskService) Init(_ struct{ InitializingTask }) Error {
+	s.subAtBoot.Store(int64(s.sub.subCalls))
+	return nil
+}
+
 type listenerMultiTopics struct{ Service }
 
 func (s *listenerMultiTopics) A(_ struct {
@@ -413,42 +558,60 @@ var _ = Describe("Container MessageListener", func() {
 	})
 
 	It("validates MessageListener tags, signatures, injection, provider resolution, and subscription failures", func() {
-		cases := []any{
-			&listenerEmptyTopic{},
-			&listenerBadTag{},
-			&listenerBadBroadcast{},
-			&listenerBroadcastWithGroup{},
-			&listenerBadReturn{},
-			&listenerCtxOnly{},
-			&listenerBadFirstArg{},
-			&listenerTooFewArgs{},
-			&listenerVariadic{},
-			&listenerBadMethodInject{},
+		cases := []struct {
+			beam   any
+			substr string
+		}{
+			{&listenerEmptyTopic{}, "MessageListener requires a non-empty Topic tag"},
+			{&listenerBadTag{}, "Unsupported struct tag on annotation"},
+			{&listenerBadBroadcast{}, "invalid syntax"},
+			{&listenerBroadcastWithGroup{}, "cannot combine BROADCAST delivery mode"},
+			{&listenerBadReturn{}, "MessageListener method must return nothing, error, or Error"},
+			{&listenerCtxOnly{}, "MessageListener method must accept a message or payload parameter"},
+			{&listenerBadFirstArg{}, "MessageListener method with 3 parameters must have context.Context"},
+			{&listenerTooFewArgs{}, "MessageListener method must accept (annotation, [ctx], message/payload)"},
+			{&listenerVariadic{}, "MessageListener method cannot be variadic"},
+			{&listenerBadMethodInject{}, "Not enough candidates"},
 		}
 		for _, tc := range cases {
 			GetContainer().Reset()
-			AddBeamFor(tc)
-			Expect(GetContainer().Initialize()).To(HaveOccurred())
+			testListenerCustomSub = &customSubscriber{}
+			AddBeamFor(&customSubscriberConfig{})
+			AddBeamFor(tc.beam)
+			err := GetContainer().Initialize()
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring(tc.substr))
 		}
 
-		// Missing provider/subscriber fails and rolls back already-opened subscriptions
+		// Missing broker fails during preparation before any subscription is opened
 		GetContainer().Reset()
-		testListenerCustomSub = &customSubscriber{}
+		var missingCloseCount atomic.Int32
+		missingSub := &customSubscriber{
+			onClose: func() { missingCloseCount.Add(1) },
+		}
+		testListenerCustomSub = missingSub
 		AddBeamFor(&customSubscriberConfig{})
 		AddBeamFor(&listenerMultiTopics{})
 		Expect(GetContainer().Initialize()).To(HaveOccurred())
+		Expect(missingSub.subCalls).To(Equal(0))
+		Expect(missingCloseCount.Load()).To(Equal(int32(0)))
 
-		// Subscribe failure on second listener closes first subscription
+		// Subscribe failure on second listener closes the first opened subscription before Reset
 		GetContainer().Reset()
-		testListenerCustomSub = &customSubscriber{
-			failAt: 2,
-			subErr: messaging.NewMessagingError(messaging.MessagingSubscribeErrorName, "subscribe boom"),
+		var rollbackCloseCount atomic.Int32
+		failSub := &customSubscriber{
+			failAt:  2,
+			subErr:  messaging.NewMessagingError(messaging.MessagingSubscribeErrorName, "subscribe boom"),
+			onClose: func() { rollbackCloseCount.Add(1) },
 		}
+		testListenerCustomSub = failSub
 		AddBeamFor(&customSubscriberConfig{})
 		AddBeamFor(&listenerTwoDefaultTopics{})
 		Expect(GetContainer().Initialize()).To(HaveOccurred())
+		Expect(failSub.subCalls).To(Equal(2))
+		Expect(rollbackCloseCount.Load()).To(Equal(int32(1)))
 
-		// Close error on Shutdown is propagated; also exercise nil ctx & nil msg in handler
+		// Close error on Shutdown is propagated; post-shutdown callbacks are rejected with MessagingClosedError
 		GetContainer().Reset()
 		closeErr := messaging.NewMessagingError(messaging.MessagingClosedErrorName, "close boom")
 		subCloseErr := &customSubscriber{closeErr: closeErr}
@@ -458,6 +621,9 @@ var _ = Describe("Container MessageListener", func() {
 		Expect(GetContainer().Initialize()).To(Succeed())
 		Expect(subCloseErr.lastFn(nil, nil)).To(HaveOccurred())
 		Expect(GetContainer().Shutdown()).To(Equal(closeErr))
+		lateErr := subCloseErr.lastFn(context.Background(), messaging.NewMessage("late", nil))
+		Expect(lateErr).To(HaveOccurred())
+		Expect(lateErr.Name()).To(Equal(messaging.MessagingClosedErrorName))
 
 		// Nil subscription returned by custom subscriber is skipped safely on close
 		GetContainer().Reset()
@@ -468,23 +634,180 @@ var _ = Describe("Container MessageListener", func() {
 		Expect(GetContainer().Shutdown()).To(Succeed())
 	})
 
-	It("rejects late subscription commits after Shutdown starts during Subscribe", func() {
-		closedCh := make(chan struct{})
-		sub := &customSubscriber{
-			closedCh: closedCh,
+	It("rejects ambiguous MessagingProvider, Subscriber, and Marshaler beans", func() {
+		testListenerFake = messaging.NewFakePubSub()
+		testListenerSub1 = messaging.NewFakePubSub()
+		testListenerSub2 = messaging.NewFakePubSub()
+
+		// Multiple MessagingProviders without Primary
+		AddBeamFor(&ambiguousProviderConfig{})
+		AddBeamFor(&listenerTwoDefaultTopics{})
+		err := GetContainer().Initialize()
+		Expect(err).To(HaveOccurred())
+		Expect(err.Name()).To(Equal(messaging.MessagingConfigErrorName))
+
+		// Multiple Primary MessagingProviders
+		GetContainer().Reset()
+		AddBeamFor(&duplicatePrimaryProviderConfig{})
+		AddBeamFor(&listenerTwoDefaultTopics{})
+		err = GetContainer().Initialize()
+		Expect(err).To(HaveOccurred())
+		Expect(err.Name()).To(Equal(messaging.MessagingConfigErrorName))
+
+		// Multiple Subscribers without Primary
+		GetContainer().Reset()
+		AddBeamFor(&ambiguousSubscriberConfig{})
+		AddBeamFor(&listenerTwoDefaultTopics{})
+		err = GetContainer().Initialize()
+		Expect(err).To(HaveOccurred())
+		Expect(err.Name()).To(Equal(messaging.MessagingConfigErrorName))
+
+		// Multiple Marshalers without Primary
+		GetContainer().Reset()
+		testListenerCustomSub = &customSubscriber{}
+		AddBeamFor(&customSubscriberConfig{})
+		AddBeamFor(&ambiguousMarshalerConfig{})
+		AddBeamFor(&listenerTwoDefaultTopics{})
+		err = GetContainer().Initialize()
+		Expect(err).To(HaveOccurred())
+		Expect(err.Name()).To(Equal(messaging.MessagingConfigErrorName))
+
+		// Single MessagingProvider succeeds even when multiple non-primary Subscriber beams exist
+		GetContainer().Reset()
+		AddBeamFor(&providerWithAmbiguousSubsConfig{})
+		AddBeamFor(&listenerTwoDefaultTopics{})
+		Expect(GetContainer().Initialize()).To(Succeed())
+		Expect(GetContainer().Shutdown()).To(Succeed())
+	})
+
+	It("keeps handlers from a prior container lifecycle permanently invalid after Reset and re-Initialize", func() {
+		closeErr := messaging.NewMessagingError(messaging.MessagingClosedErrorName, "close failed")
+		sub1 := &customSubscriber{closeErr: closeErr}
+		testListenerCustomSub = sub1
+		oldSvc := &listenerCallingReset{}
+		AddBeamFor(&customSubscriberConfig{})
+		AddBeamFor(oldSvc)
+		Expect(GetContainer().Initialize()).To(Succeed())
+		retainedHandler := sub1.lastFn
+		Expect(GetContainer().Shutdown()).To(Equal(closeErr))
+
+		// Reset clears listenersClosed and starts a new lifecycle generation
+		GetContainer().Reset()
+		sub2 := &customSubscriber{}
+		testListenerCustomSub = sub2
+		AddBeamFor(&customSubscriberConfig{})
+		AddBeamFor(&listenerTwoDefaultTopics{})
+		Expect(GetContainer().Initialize()).To(Succeed())
+
+		// Retained handler from the previous lifecycle must stay rejected and never touch oldSvc
+		staleErr := retainedHandler(context.Background(), messaging.NewMessage("stale", nil))
+		Expect(staleErr).To(HaveOccurred())
+		Expect(staleErr.Name()).To(Equal(messaging.MessagingClosedErrorName))
+		Expect(oldSvc.called.Load()).To(BeFalse())
+		Expect(GetContainer().Shutdown()).To(Succeed())
+	})
+
+	It("preserves listenerLocal across nested synchronous listener callbacks without deadlocking Shutdown", func() {
+		fake := messaging.NewFakePubSub()
+		testListenerFake = fake
+		testListenerMarshaler = messaging.DefaultMarshaler()
+		nestedSvc := &nestedListenerShutdownService{pub: fake}
+		AddBeamFor(&messagingProviderBeam{})
+		AddBeamFor(nestedSvc)
+		Expect(GetContainer().Initialize()).To(Succeed())
+
+		done := make(chan Error, 1)
+		go func() {
+			done <- fake.Publish(context.Background(), "nested.outer", messaging.NewMessage("n1", nil))
+		}()
+		Eventually(done, 2*time.Second).Should(Receive(BeNil()))
+		Expect(nestedSvc.outerCalled.Load()).To(BeTrue())
+		Expect(nestedSvc.innerCalled.Load()).To(BeTrue())
+		Expect(GetContainer().Shutdown()).To(Succeed())
+	})
+
+	It("starts MessageListener subscriptions strictly after InitializingTask boot tasks complete", func() {
+		sub := &customSubscriber{}
+		testListenerCustomSub = sub
+		bootSvc := &bootOrderTaskService{sub: sub}
+		AddBeamFor(&customSubscriberConfig{})
+		AddBeamFor(&listenerTwoDefaultTopics{})
+		AddBeamFor(bootSvc)
+
+		Expect(GetContainer().Initialize()).To(Succeed())
+		Expect(bootSvc.subAtBoot.Load()).To(Equal(int64(0)))
+		Expect(sub.subCalls).To(Equal(2))
+		Expect(GetContainer().Shutdown()).To(Succeed())
+	})
+
+	It("rejects late subscription commits after Shutdown starts during Subscribe and closes every opened subscription", func() {
+		// Case 1: Shutdown starts during 1st Subscribe -> 1st closed, 2nd never subscribed
+		var closeCount1 atomic.Int32
+		sub1 := &customSubscriber{
 			onSubscribe: func() {
-				// Simulate concurrent Shutdown starting while Subscribe is executing
 				Expect(GetContainer().Shutdown()).To(Succeed())
 			},
+			onClose: func() { closeCount1.Add(1) },
 		}
-		testListenerCustomSub = sub
+		testListenerCustomSub = sub1
 		AddBeamFor(&customSubscriberConfig{})
 		AddBeamFor(&listenerTwoDefaultTopics{})
 
 		err := GetContainer().Initialize()
 		Expect(err).To(HaveOccurred())
 		Expect(err.Name()).To(Equal("InitializationError"))
-		Eventually(closedCh, time.Second).Should(BeClosed())
+		Expect(sub1.subCalls).To(Equal(1))
+		Expect(closeCount1.Load()).To(Equal(int32(1)))
+
+		// Case 2: Shutdown starts during 2nd Subscribe -> 1st (already owned by container) AND 2nd both close
+		GetContainer().Reset()
+		var closeCount2 atomic.Int32
+		var calls int
+		sub2 := &customSubscriber{
+			onSubscribe: func() {
+				calls++
+				if calls == 2 {
+					Expect(GetContainer().Shutdown()).To(Succeed())
+				}
+			},
+			onClose: func() { closeCount2.Add(1) },
+		}
+		testListenerCustomSub = sub2
+		AddBeamFor(&customSubscriberConfig{})
+		AddBeamFor(&listenerTwoDefaultTopics{})
+
+		err = GetContainer().Initialize()
+		Expect(err).To(HaveOccurred())
+		Expect(err.Name()).To(Equal("InitializationError"))
+		Expect(sub2.subCalls).To(Equal(2))
+		Expect(closeCount2.Load()).To(Equal(int32(2)))
+
+		// Case 3: Shutdown starts before 1st Subscribe (via cleanupDone already set) -> 0 subscriptions opened
+		GetContainer().Reset()
+		sub3 := &customSubscriber{}
+		testListenerCustomSub = sub3
+		AddBeamFor(&customSubscriberConfig{})
+		AddBeamFor(&listenerTwoDefaultTopics{})
+		Expect(GetContainer().Shutdown()).To(Succeed())
+		// Shutdown before Initialize sets cleanupDone; startMessageListeners sees cleanupDone != nil before Subscribe
+		Expect(GetContainer().LoadConfigAt(map[string]any{"enabled": false}, "rays.scheduler.init")).To(Succeed())
+		err = GetContainer().Initialize()
+		Expect(err).To(HaveOccurred())
+		Expect(err.Name()).To(Equal("InitializationError"))
+		Expect(sub3.subCalls).To(Equal(0))
+	})
+
+	It("ignores Container.Reset() called from inside a MessageListener callback without deadlocking", func() {
+		sub := &customSubscriber{}
+		testListenerCustomSub = sub
+		resetSvc := &listenerCallingReset{}
+		AddBeamFor(&customSubscriberConfig{})
+		AddBeamFor(resetSvc)
+		Expect(GetContainer().Initialize()).To(Succeed())
+
+		Expect(sub.lastFn(context.Background(), messaging.NewMessage("r1", nil))).To(Succeed())
+		Expect(resetSvc.called.Load()).To(BeTrue())
+		Expect(GetContainer().Shutdown()).To(Succeed())
 	})
 
 	It("does not deadlock when a MessageListener calls Container.Shutdown and Close waits for active handlers", func() {

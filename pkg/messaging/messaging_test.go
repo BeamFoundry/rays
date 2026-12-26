@@ -503,6 +503,60 @@ var _ = Describe("Messaging Core", func() {
 			fake.Reset()
 			Expect(fake.Publish(context.Background(), "after.reset", messaging.NewMessage("r1", []byte("ok")))).To(Succeed())
 			Expect(fake.Published("after.reset")).To(HaveLen(1))
+
+			// Closing a sibling subscription from an earlier broadcast handler skips the closed target
+			var sub2 messaging.Subscription
+			var sub2Called bool
+			_, err = fake.Subscribe(context.Background(), "reentrant.sub", func(_ context.Context, _ *messaging.Message) Error {
+				return sub2.Close()
+			}, messaging.WithBroadcast())
+			Expect(err).NotTo(HaveOccurred())
+			sub2, err = fake.Subscribe(context.Background(), "reentrant.sub", func(_ context.Context, _ *messaging.Message) Error {
+				sub2Called = true
+				return nil
+			}, messaging.WithBroadcast())
+			Expect(err).NotTo(HaveOccurred())
+			Expect(fake.Publish(context.Background(), "reentrant.sub", messaging.NewMessage("re1", nil))).To(Succeed())
+			Expect(sub2Called).To(BeFalse())
+
+			// Resetting the broker from an earlier broadcast handler skips remaining targets,
+			// while subscriptions registered after Reset still receive new publishes.
+			var resetSub2Called bool
+			_, err = fake.Subscribe(context.Background(), "reentrant.reset", func(_ context.Context, _ *messaging.Message) Error {
+				fake.Reset()
+				return nil
+			}, messaging.WithBroadcast())
+			Expect(err).NotTo(HaveOccurred())
+			_, err = fake.Subscribe(context.Background(), "reentrant.reset", func(_ context.Context, _ *messaging.Message) Error {
+				resetSub2Called = true
+				return nil
+			}, messaging.WithBroadcast())
+			Expect(err).NotTo(HaveOccurred())
+			Expect(fake.Publish(context.Background(), "reentrant.reset", messaging.NewMessage("re3", nil))).To(Succeed())
+			Expect(resetSub2Called).To(BeFalse())
+
+			var postResetCalled bool
+			_, err = fake.Subscribe(context.Background(), "reentrant.reset", func(_ context.Context, _ *messaging.Message) Error {
+				postResetCalled = true
+				return nil
+			}, messaging.WithBroadcast())
+			Expect(err).NotTo(HaveOccurred())
+			Expect(fake.Publish(context.Background(), "reentrant.reset", messaging.NewMessage("re4", nil))).To(Succeed())
+			Expect(postResetCalled).To(BeTrue())
+
+			// Closing the broker from an earlier broadcast handler skips remaining targets
+			var brokerSub2Called bool
+			_, err = fake.Subscribe(context.Background(), "reentrant.close", func(_ context.Context, _ *messaging.Message) Error {
+				return fake.Close()
+			}, messaging.WithBroadcast())
+			Expect(err).NotTo(HaveOccurred())
+			_, err = fake.Subscribe(context.Background(), "reentrant.close", func(_ context.Context, _ *messaging.Message) Error {
+				brokerSub2Called = true
+				return nil
+			}, messaging.WithBroadcast())
+			Expect(err).NotTo(HaveOccurred())
+			Expect(fake.Publish(context.Background(), "reentrant.close", messaging.NewMessage("re2", nil))).To(Succeed())
+			Expect(brokerSub2Called).To(BeFalse())
 			_ = reflect.TypeFor[*sampleEvent]()
 		})
 	})
