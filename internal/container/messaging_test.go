@@ -462,6 +462,7 @@ type customSubscriber struct {
 	subErr      Error
 	closeErr    Error
 	lastFn      messaging.HandlerFunc
+	lastCtxErr  func() error
 	onSubscribe func()
 	onClose     func()
 	closedCh    chan struct{}
@@ -469,8 +470,9 @@ type customSubscriber struct {
 	failAt      int
 }
 
-func (c *customSubscriber) Subscribe(_ context.Context, topic string, fn messaging.HandlerFunc, _ ...messaging.SubscribeOption) (messaging.Subscription, Error) {
+func (c *customSubscriber) Subscribe(ctx context.Context, topic string, fn messaging.HandlerFunc, _ ...messaging.SubscribeOption) (messaging.Subscription, Error) {
 	c.subCalls++
+	c.lastCtxErr = ctx.Err
 	c.lastFn = fn
 	if c.onSubscribe != nil {
 		c.onSubscribe()
@@ -857,11 +859,13 @@ var _ = Describe("Container MessageListener", func() {
 	})
 
 	It("rejects late subscription commits after Shutdown starts during Subscribe and closes every opened subscription", func() {
-		// Case 1: Shutdown starts during 1st Subscribe -> 1st closed, 2nd never subscribed
+		// Case 1: Shutdown starts during 1st Subscribe -> subCtx is canceled, 1st closed, 2nd never subscribed
 		var closeCount1 atomic.Int32
-		sub1 := &customSubscriber{
+		var sub1 *customSubscriber
+		sub1 = &customSubscriber{
 			onSubscribe: func() {
 				Expect(GetContainer().Shutdown()).To(Succeed())
+				Expect(sub1.lastCtxErr()).To(Equal(context.Canceled))
 			},
 			onClose: func() { closeCount1.Add(1) },
 		}

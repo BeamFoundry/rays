@@ -40,6 +40,7 @@ type Container struct {
 	shutdownCh      chan struct{}
 	cleanupDone     chan struct{}
 	boot            *bootState
+	subCancel       context.CancelFunc
 	subscriptions   []messaging.Subscription
 	listenerGen     uint64
 	activeListeners sync.WaitGroup

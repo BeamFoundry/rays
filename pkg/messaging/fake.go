@@ -165,10 +165,12 @@ func (f *FakePubSub) deliverBatch(ctx context.Context, topic string, msgs []*Mes
 			delivered.SetContext(ctx)
 			handlerErr := sub.handler(ctx, delivered)
 			f.mu.Lock()
-			if handlerErr != nil {
-				f.nackCount++
-			} else {
-				f.ackCount++
+			if f.generation == gen {
+				if handlerErr != nil {
+					f.nackCount++
+				} else {
+					f.ackCount++
+				}
 			}
 			f.mu.Unlock()
 		}
@@ -342,6 +344,18 @@ func (f *FakePubSub) NackCount() int {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
 	return f.nackCount
+}
+
+func (f *FakePubSub) currentGeneration() uint64 {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.generation
+}
+
+func (f *FakePubSub) isGeneration(gen uint64) bool {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.generation == gen
 }
 
 // Reset clears recorded messages, counts, errors, subscriptions, and re-opens the fake.

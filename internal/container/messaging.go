@@ -76,6 +76,14 @@ func (this *Container) startMessageListeners(pending []pendingMessageListener) E
 		return nil
 	}
 
+	subCtx, subCancel := context.WithCancel(context.Background())
+	defer func() {
+		this.runLock.Lock()
+		this.subCancel = nil
+		this.runLock.Unlock()
+		subCancel()
+	}()
+
 	for i := range pending {
 		entry := &pending[i]
 		this.runLock.Lock()
@@ -83,6 +91,7 @@ func (this *Container) startMessageListeners(pending []pendingMessageListener) E
 			this.runLock.Unlock()
 			return NewError("InitializationError", "Container is shut down")
 		}
+		this.subCancel = subCancel
 		this.runLock.Unlock()
 
 		services.Get().Logger.Debug(
@@ -92,7 +101,7 @@ func (this *Container) startMessageListeners(pending []pendingMessageListener) E
 			"topic", entry.spec.topic,
 			"broker", entry.spec.broker,
 		)
-		subscription, subErr := entry.subscriber.Subscribe(context.Background(), entry.spec.topic, entry.handler, entry.subOpts...)
+		subscription, subErr := entry.subscriber.Subscribe(subCtx, entry.spec.topic, entry.handler, entry.subOpts...)
 		if subErr != nil {
 			//nolint:errcheck // Best-effort rollback of opened subscriptions on init failure
 			_ = this.closeMessageListeners()
@@ -426,10 +435,15 @@ func (this *Container) closeMessageListeners() Error {
 	this.runLock.Lock()
 	this.listenersReady = false
 	this.listenersClosed.Store(true)
+	cancel := this.subCancel
+	this.subCancel = nil
 	subs := this.subscriptions
 	this.subscriptions = nil
 	this.runLock.Unlock()
 
+	if cancel != nil {
+		cancel()
+	}
 	err := closeSubscriptions(subs)
 	if !this.listenerLocal.Get() {
 		this.activeListeners.Wait()

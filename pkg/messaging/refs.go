@@ -122,7 +122,11 @@ func (r *PublisherRef) PublishBatch(ctx context.Context, topic string, msgs []*M
 			snapshots[i] = cp
 		}
 		deferredOpts := resolvedDeferredOptions(resolved)
+		guard := capturePublisherGuard(pub)
 		return PublishWithTx(ctx, r.txManager, resolved, func(txCtx context.Context) Error {
+			if guard != nil && !guard() {
+				return NewMessagingError(MessagingClosedErrorName, "publisher was reset before commit")
+			}
 			return pub.PublishBatch(txCtx, topic, snapshots, deferredOpts...)
 		})
 	}
@@ -482,11 +486,26 @@ func publishWithRefTx(
 		snapshot := msg.Copy()
 		ApplyMessageMetadata(snapshot, resolved.Metadata)
 		deferredOpts := resolvedDeferredOptions(resolved)
+		guard := capturePublisherGuard(pub)
 		return PublishWithTx(ctx, txManager, resolved, func(txCtx context.Context) Error {
+			if guard != nil && !guard() {
+				return NewMessagingError(MessagingClosedErrorName, "publisher was reset before commit")
+			}
 			return pub.Publish(txCtx, topic, snapshot, deferredOpts...)
 		})
 	}
 	return pub.Publish(ctx, topic, msg, opts...)
+}
+
+func capturePublisherGuard(pub Publisher) func() bool {
+	fake, ok := pub.(*FakePubSub)
+	if !ok {
+		return nil
+	}
+	gen := fake.currentGeneration()
+	return func() bool {
+		return fake.isGeneration(gen)
+	}
 }
 
 func resolvedDeferredOptions(resolved PublishOptions) []PublishOption {

@@ -534,6 +534,8 @@ var _ = Describe("Messaging Core", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(fake.Publish(context.Background(), "reentrant.reset", messaging.NewMessage("re3", nil))).To(Succeed())
 			Expect(resetSub2Called).To(BeFalse())
+			Expect(fake.AckCount()).To(Equal(0))
+			Expect(fake.NackCount()).To(Equal(0))
 
 			var postResetCalled bool
 			_, err = fake.Subscribe(context.Background(), "reentrant.reset", func(_ context.Context, _ *messaging.Message) Error {
