@@ -656,7 +656,7 @@ func (this *TypeCache) ParseField(field *reflect.StructField) (*AnnotationValues
 		spec := schema.Properties[canonical]
 		converted, convErr := utils.ConvertFromString(resolved, spec.Type)
 		if convErr != nil {
-			return nil, NewError("AnnotationTagError", "Failed to convert struct tag value", "annotation", field.Type.Name(), "property", canonical, "value", resolved, "type", spec.Type.String(), "cause", convErr.Error())
+			return nil, this.tagConversionError("Failed to convert struct tag value", field.Type.Name(), canonical, entry.value, resolved, spec.Type, convErr)
 		}
 
 		values[canonical] = converted.Interface()

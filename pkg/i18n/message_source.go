@@ -64,7 +64,7 @@ var _ MessageSource = &DefaultMessageSource{}
 func (this DefaultMessageSource) New(defaultLocale Locale) *DefaultMessageSource {
 	this.universalTranslator = ut.New(defaultLocale, defaultLocale)
 	this.defaultLocale = defaultLocale
-	this.validation = validator.New()
+	this.validation = validator.New(validator.WithRequiredStructEnabled())
 	this.validation.RegisterTagNameFunc(func(field reflect.StructField) string {
 		if tag := GetFieldFirstTag(&field, []string{"json", "form", "xml", "field"}); tag != "" {
 			return tag

@@ -94,10 +94,10 @@ var _ = Describe("Exported Unmarshal, LookupConfigValue, and ValidateExported", 
 
 		// Name is intentionally absent from YAML even though it has validate:"required"
 		// because UnmarshalExported leaves validation for after inline tag overrides.
-		spec := &exportedCacheSpec{Name: "default-users"}
+		spec := &exportedCacheSpec{}
 		Expect(sub.UnmarshalExported(spec)).NotTo(HaveOccurred())
 
-		Expect(spec.Name).To(Equal("default-users"))
+		Expect(spec.Name).To(BeEmpty())
 		Expect(spec.TTL).To(Equal(2 * time.Minute))
 		Expect(spec.L2).To(Equal("redis:primary"))
 		Expect(spec.L1Only).To(BeTrue())
@@ -112,15 +112,18 @@ var _ = Describe("Exported Unmarshal, LookupConfigValue, and ValidateExported", 
 		Expect(spec.NestedPtr.GraceTTL).To(Equal(15 * time.Second))
 	})
 
-	It("skips unexported fields at every recursion depth in UnmarshalExported", func() {
+	It("skips unexported fields at every recursion depth in UnmarshalExported and preserves non-nil nested pointer state", func() {
 		type nestedWithPrivate struct {
 			Visible string
+			Default string
 			secret  string
+			Count   int
 		}
 		type rootWithPrivate struct {
-			Visible string
-			secret  string
-			Nested  nestedWithPrivate
+			NestedPtr *nestedWithPrivate
+			Visible   string
+			secret    string
+			Nested    nestedWithPrivate
 		}
 
 		c := config.NewConfigFor(map[string]any{
@@ -130,18 +133,42 @@ var _ = Describe("Exported Unmarshal, LookupConfigValue, and ValidateExported", 
 				"visible": "nested-ok",
 				"secret":  "should-not-bind-nested",
 			},
+			"nestedPtr": map[string]any{
+				"visible": "ptr-ok",
+				"secret":  "should-not-bind-ptr",
+			},
 		})
 		Expect(c.InitConfig()).NotTo(HaveOccurred())
 
+		origPtr := &nestedWithPrivate{Default: "keep-default", secret: "keep-ptr-secret"}
 		target := &rootWithPrivate{
-			secret: "keep-root",
-			Nested: nestedWithPrivate{secret: "keep-nested"},
+			secret:    "keep-root",
+			Nested:    nestedWithPrivate{secret: "keep-nested"},
+			NestedPtr: origPtr,
 		}
 		Expect(c.UnmarshalExported(target)).NotTo(HaveOccurred())
 		Expect(target.Visible).To(Equal("root-ok"))
 		Expect(target.secret).To(Equal("keep-root"))
 		Expect(target.Nested.Visible).To(Equal("nested-ok"))
 		Expect(target.Nested.secret).To(Equal("keep-nested"))
+		Expect(target.NestedPtr).NotTo(BeNil())
+		Expect(target.NestedPtr.Visible).To(Equal("ptr-ok"))
+		Expect(target.NestedPtr.Default).To(Equal("keep-default"))
+		Expect(target.NestedPtr.secret).To(Equal("keep-ptr-secret"))
+
+		// Decode error inside nested pointer leaves caller's pointer untouched.
+		cBad := config.NewConfigFor(map[string]any{
+			"nestedPtr": map[string]any{
+				"count": "not-an-int",
+			},
+		})
+		Expect(cBad.InitConfig()).NotTo(HaveOccurred())
+		existing := &nestedWithPrivate{Visible: "before", secret: "keep"}
+		badTarget := &rootWithPrivate{NestedPtr: existing}
+		Expect(cBad.UnmarshalExported(badTarget)).To(HaveOccurred())
+		Expect(badTarget.NestedPtr).To(BeIdenticalTo(existing))
+		Expect(badTarget.NestedPtr.Visible).To(Equal("before"))
+		Expect(badTarget.NestedPtr.secret).To(Equal("keep"))
 	})
 
 	It("rejects invalid targets for UnmarshalExported", func() {
@@ -154,18 +181,23 @@ var _ = Describe("Exported Unmarshal, LookupConfigValue, and ValidateExported", 
 		Expect(c.UnmarshalExported(nilPtr)).To(HaveOccurred())
 	})
 
-	It("validates exported structs directly via ValidateExported using config > private > lowerCamelCase", func() {
+	It("validates exported structs (pointer and value, including mixed fields and required nested structs) via ValidateExported", func() {
 		c := config.NewConfig()
 		Expect(c.InitConfig()).NotTo(HaveOccurred())
 
+		type requiredNested struct {
+			Host string
+		}
 		type validatedSpec struct {
-			Name       string        `config:"cacheName" private:"legacyName" validate:"required"`
-			LegacyOnly string        `private:"legacyOnly" validate:"required"`
-			GraceTTL   time.Duration `config:"grace_ttl" validate:"gt=0"`
-			MaxEntries int           `validate:"gte=1"`
+			Name       string `config:"cacheName" private:"legacyName" validate:"required"`
+			LegacyOnly string `private:"legacyOnly" validate:"required"`
+			secret     string
+			Nested     requiredNested `validate:"required"`
+			GraceTTL   time.Duration  `config:"grace_ttl" validate:"gt=0"`
+			MaxEntries int            `validate:"gte=1"`
 		}
 
-		err := c.ValidateExported(&validatedSpec{})
+		err := c.ValidateExported(&validatedSpec{secret: "ignored"})
 		Expect(err).To(HaveOccurred())
 		Expect(err.Name()).To(Equal("ValidationError"))
 		valErr, ok := err.(*config.ValidationError)
@@ -175,12 +207,28 @@ var _ = Describe("Exported Unmarshal, LookupConfigValue, and ValidateExported", 
 		Expect(valErr.Translations()).To(HaveKey("legacyOnly"))
 		Expect(valErr.Translations()).To(HaveKey("grace_ttl"))
 		Expect(valErr.Translations()).To(HaveKey("maxEntries"))
+		Expect(valErr.Translations()).To(HaveKey("nested"))
 
-		Expect(c.ValidateExported(&validatedSpec{
+		// Struct value input is automatically wrapped in a pointer copy.
+		err = c.ValidateExported(validatedSpec{secret: "ignored"})
+		Expect(err).To(HaveOccurred())
+		Expect(err.Name()).To(Equal("ValidationError"))
+
+		valid := validatedSpec{
 			Name:       "users",
 			LegacyOnly: "ok",
+			secret:     "ignored",
+			Nested:     requiredNested{Host: "redis"},
 			GraceTTL:   time.Second,
 			MaxEntries: 10,
-		})).NotTo(HaveOccurred())
+		}
+		Expect(c.ValidateExported(&valid)).NotTo(HaveOccurred())
+		Expect(c.ValidateExported(valid)).NotTo(HaveOccurred())
+
+		// Non-struct / nil inputs return a wrapped non-ValidationErrors Error.
+		nonStructErr := c.ValidateExported(nil)
+		Expect(nonStructErr).To(HaveOccurred())
+		Expect(nonStructErr.Name()).To(Equal("WrappedError"))
+		Expect(c.ValidateExported(123)).To(HaveOccurred())
 	})
 })

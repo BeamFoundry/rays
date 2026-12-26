@@ -30,13 +30,14 @@ func NewAnnotationField(field *reflect.StructField) *AnnotationField {
 }
 
 func parseAnnotationField(field *reflect.StructField, resolve func(string) (string, Error)) *AnnotationField {
-	if field == nil || (field.Anonymous && field.Type != nil && field.Type.Kind() == reflect.Interface) {
+	if field == nil {
 		return nil
 	}
 	annotation, ok := field.Tag.Lookup("@")
 	if !ok {
 		return nil
 	}
+	isAnonInterface := field.Anonymous && field.Type != nil && field.Type.Kind() == reflect.Interface
 	annotated := &AnnotationField{
 		field:      field,
 		attributes: map[string]string{},
@@ -44,6 +45,9 @@ func parseAnnotationField(field *reflect.StructField, resolve func(string) (stri
 	}
 	parsed, err := ParseAtTag(annotation)
 	if err != nil {
+		if isAnonInterface && isStructMarkerAtTag(annotation) {
+			return nil
+		}
 		annotated.err = err
 		return annotated
 	}
@@ -97,6 +101,23 @@ func parseAnnotationField(field *reflect.StructField, resolve func(string) (stri
 		}
 	}
 	return annotated
+}
+
+func isStructMarkerAtTag(annotation string) bool {
+	_, entries, err := ParseStructAtTag(annotation)
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		if entry.HasValue {
+			if strings.ContainsAny(entry.Key, "{}") {
+				return false
+			}
+		} else if strings.EqualFold(entry.Value, "Inject") || strings.EqualFold(entry.Value, "Autowired") || strings.ContainsAny(entry.Value, "{}") {
+			return false
+		}
+	}
+	return true
 }
 
 func (this *AnnotationField) Attributes() map[string]string {

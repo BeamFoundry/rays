@@ -112,6 +112,13 @@ func translateValidationErrors(v i18n.MessageSourceValidator, valErrs validator.
 // ValidateExported validates an exported struct (or pointer to an exported struct) directly
 // using the configured MessageSourceValidator and returns a localized ValidationError on failure.
 func (this *Config) ValidateExported(obj any) Error {
+	if obj != nil {
+		if val := reflect.ValueOf(obj); val.Kind() == reflect.Struct {
+			ptr := reflect.New(val.Type())
+			ptr.Elem().Set(val)
+			obj = ptr.Interface()
+		}
+	}
 	v := this.getValidator()
 	if err := v.Validate(obj); err != nil {
 		if valErrs, ok := errors.AsType[validator.ValidationErrors](err); ok {

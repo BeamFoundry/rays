@@ -21,8 +21,6 @@ import (
 var (
 	textUnmarshalerType = reflect.TypeFor[encoding.TextUnmarshaler]()
 	byteSliceType       = reflect.TypeFor[[]byte]()
-	boolType            = reflect.TypeFor[bool]()
-	boolPtrType         = reflect.TypeFor[*bool]()
 )
 
 // TagConfigProvider resolves configuration keys and configuration subtrees for
@@ -79,9 +77,6 @@ type serviceConfigProviderAdapter struct {
 }
 
 func (a serviceConfigProviderAdapter) GetConfigValue(path string) (value string, found bool, err Error) {
-	if a.provider == nil {
-		return "", false, nil
-	}
 	val, lookupErr := a.provider.GetConfigValue(path)
 	if lookupErr != nil {
 		if errors.Is(lookupErr, services.ErrConfigNotFound) {
@@ -96,9 +91,6 @@ func (a serviceConfigProviderAdapter) GetConfigValue(path string) (value string,
 }
 
 func (a serviceConfigProviderAdapter) UnmarshalSubConfig(path string, dst any) Error {
-	if a.provider == nil {
-		return NewError("AnnotationTagError", "Configuration section not found", "path", path)
-	}
 	err := a.provider.UnmarshalSubConfig(path, dst)
 	if err != nil {
 		if langErr, ok := errors.AsType[Error](err); ok {
@@ -203,10 +195,7 @@ func (this *TypeCache) activeConfigProvider() TagConfigProvider {
 	if this.config != nil {
 		return this.config
 	}
-	if reg := services.Get(); reg != nil && reg.Config != nil {
-		return serviceConfigProviderAdapter{provider: reg.Config}
-	}
-	return serviceConfigProviderAdapter{}
+	return serviceConfigProviderAdapter{provider: services.Get().Config}
 }
 
 func (this *TypeCache) activeStructValidator() TagStructValidator {
@@ -338,13 +327,6 @@ func ParseAtTag(raw string) ([]ParsedAtAnnotation, Error) {
 	var result []ParsedAtAnnotation
 	i := 0
 	for i < len(s) {
-		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
-			i++
-		}
-		if i >= len(s) {
-			break
-		}
-
 		// Parse annotation name: leading letter followed by letters, digits, or '_'.
 		nameStart := i
 		if !isIdentStart(s[i]) {
@@ -466,7 +448,7 @@ func scanAtEntries(s string, start int, terminator byte) ([]ParsedAtEntry, int, 
 	}
 
 	var entries []ParsedAtEntry
-	for i < len(s) {
+	for {
 		entry, nextIdx, err := scanSingleAtEntry(s, i, terminator)
 		if err != nil {
 			return nil, -1, err
@@ -499,18 +481,10 @@ func scanAtEntries(s string, start int, terminator byte) ([]ParsedAtEntry, int, 
 			return nil, -1, NewError("AnnotationTagError", "Trailing comma in @ tag", "tag", s)
 		}
 	}
-
-	if terminator != 0 {
-		return nil, -1, NewError("AnnotationTagError", "Unclosed '{' in @ tag", "tag", s)
-	}
-	return entries, i, nil
 }
 
 func scanSingleAtEntry(s string, start int, terminator byte) (ParsedAtEntry, int, Error) {
 	i := start
-	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
-		i++
-	}
 	if i >= len(s) || s[i] == ',' || (terminator != 0 && s[i] == terminator) {
 		return ParsedAtEntry{}, -1, NewError("AnnotationTagError", "Empty entry in @ tag", "tag", s)
 	}
@@ -664,7 +638,7 @@ func (this *TypeCache) bindingSchemaFor(structType reflect.Type) (*bindingStruct
 		return cached.(*bindingStructSchema), nil
 	}
 
-	if err := ensureExportedStructType(structType, map[reflect.Type]bool{}); err != nil {
+	if err := ensureExportedRootStruct(structType); err != nil {
 		return nil, err
 	}
 
@@ -713,9 +687,6 @@ func (this *TypeCache) bindingSchemaFor(structType reflect.Type) (*bindingStruct
 }
 
 func isLeafTextUnmarshaler(t reflect.Type) bool {
-	if t == nil {
-		return false
-	}
 	if t.Implements(textUnmarshalerType) {
 		return true
 	}
@@ -723,6 +694,19 @@ func isLeafTextUnmarshaler(t reflect.Type) bool {
 		return true
 	}
 	return false
+}
+
+func ensureExportedRootStruct(t reflect.Type) Error {
+	visited := map[reflect.Type]bool{t: true}
+	for f := range t.Fields() {
+		if !f.IsExported() {
+			return NewError("AnnotationSchemaError", "Binding target struct must only contain exported fields", "struct", t.String(), "field", f.Name)
+		}
+		if err := ensureExportedStructType(f.Type, visited); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func ensureExportedStructType(t reflect.Type, visited map[reflect.Type]bool) Error {
@@ -750,8 +734,7 @@ func ensureExportedStructType(t reflect.Type, visited map[reflect.Type]bool) Err
 			return nil
 		}
 		visited[t] = true
-		for i := range t.NumField() {
-			f := t.Field(i)
+		for f := range t.Fields() {
 			if !f.IsExported() {
 				return NewError("AnnotationSchemaError", "Binding target struct must only contain exported fields", "struct", t.String(), "field", f.Name)
 			}
@@ -766,13 +749,7 @@ func ensureExportedStructType(t reflect.Type, visited map[reflect.Type]bool) Err
 }
 
 func isBoolFieldType(t reflect.Type) bool {
-	if t == boolType || t == boolPtrType {
-		return true
-	}
-	if t.Kind() == reflect.Bool {
-		return true
-	}
-	return t.Kind() == reflect.Pointer && t.Elem().Kind() == reflect.Bool
+	return t.Kind() == reflect.Bool || (t.Kind() == reflect.Pointer && t.Elem().Kind() == reflect.Bool)
 }
 
 func boolValueForType(v bool, t reflect.Type) reflect.Value {
@@ -785,6 +762,10 @@ func boolValueForType(v bool, t reflect.Type) reflect.Value {
 }
 
 func convertTagString(raw string, targetType reflect.Type) (reflect.Value, Error) {
+	return convertTagStringVisited(raw, targetType, nil)
+}
+
+func convertTagStringVisited(raw string, targetType reflect.Type, seen map[reflect.Type]bool) (reflect.Value, Error) {
 	if targetType == byteSliceType {
 		return utils.ConvertFromString(raw, targetType)
 	}
@@ -792,7 +773,15 @@ func convertTagString(raw string, targetType reflect.Type) (reflect.Value, Error
 		if targetType.Implements(textUnmarshalerType) {
 			return utils.ConvertFromString(raw, targetType)
 		}
-		elemVal, err := convertTagString(raw, targetType.Elem())
+		if seen[targetType] {
+			return reflect.Value{}, NewError("AnnotationConversionError", "Recursive type cannot be converted from tag string", "type", targetType.String())
+		}
+		if seen == nil {
+			seen = map[reflect.Type]bool{}
+		}
+		seen[targetType] = true
+		defer delete(seen, targetType)
+		elemVal, err := convertTagStringVisited(raw, targetType.Elem(), seen)
 		if err != nil {
 			return reflect.Value{}, err
 		}
@@ -808,10 +797,18 @@ func convertTagString(raw string, targetType reflect.Type) (reflect.Value, Error
 		if trimmed == "" {
 			return reflect.MakeSlice(targetType, 0, 0), nil
 		}
+		if seen[targetType] {
+			return reflect.Value{}, NewError("AnnotationConversionError", "Recursive type cannot be converted from tag string", "type", targetType.String())
+		}
+		if seen == nil {
+			seen = map[reflect.Type]bool{}
+		}
+		seen[targetType] = true
+		defer delete(seen, targetType)
 		parts := strings.Split(raw, ",")
 		slice := reflect.MakeSlice(targetType, 0, len(parts))
 		for _, part := range parts {
-			elemVal, err := convertTagString(strings.TrimSpace(part), targetType.Elem())
+			elemVal, err := convertTagStringVisited(strings.TrimSpace(part), targetType.Elem(), seen)
 			if err != nil {
 				return reflect.Value{}, err
 			}
@@ -926,19 +923,41 @@ func (this *TypeCache) applyEntriesToStruct(
 
 		converted, convErr := convertTagString(resolved, field.Type)
 		if convErr != nil {
-			return NewError(
-				"AnnotationTagError",
-				"Failed to convert annotation value",
-				"annotation", annotationName,
-				"property", field.Name,
-				"value", resolved,
-				"type", field.Type.String(),
-				"cause", convErr.Error(),
-			)
+			return this.tagConversionError("Failed to convert annotation value", annotationName, field.Name, entry.Value, resolved, field.Type, convErr)
 		}
 		dstVal.Field(fieldIdx).Set(converted)
 	}
 	return nil
+}
+
+func (this *TypeCache) isDynamicTagValue(raw string) bool {
+	return this.resolver != nil || strings.Contains(raw, "${")
+}
+
+func (this *TypeCache) tagConversionError(
+	message, annotation, property, rawValue, resolvedValue string,
+	targetType reflect.Type,
+	convErr Error,
+) Error {
+	if this.isDynamicTagValue(rawValue) {
+		return NewError(
+			"AnnotationTagError",
+			message,
+			"annotation", annotation,
+			"property", property,
+			"tag", rawValue,
+			"type", targetType.String(),
+		)
+	}
+	return NewError(
+		"AnnotationTagError",
+		message,
+		"annotation", annotation,
+		"property", property,
+		"value", resolvedValue,
+		"type", targetType.String(),
+		"cause", convErr.Error(),
+	)
 }
 
 func (this *TypeCache) bindToStruct(
@@ -1131,7 +1150,7 @@ func (this *TypeCache) BindMember(field *reflect.StructField, name string, dst a
 		}
 		return true, nil
 
-	case memberTargetSliceOfStructs, memberTargetSliceOfStructPtrs:
+	default:
 		sliceDst := reflect.ValueOf(dst).Elem()
 		out := reflect.MakeSlice(sliceDst.Type(), 0, len(matches))
 		for _, match := range matches {
@@ -1148,6 +1167,4 @@ func (this *TypeCache) BindMember(field *reflect.StructField, name string, dst a
 		sliceDst.Set(out)
 		return true, nil
 	}
-
-	return false, nil
 }

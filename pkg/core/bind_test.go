@@ -1,12 +1,16 @@
 package core_test
 
 import (
+	"bytes"
+	"errors"
 	"reflect"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	"github.com/BeamFoundry/rays/internal/services"
 	. "github.com/BeamFoundry/rays/pkg/core"
 	. "github.com/BeamFoundry/rays/pkg/lang"
 )
@@ -96,6 +100,44 @@ func (s *stubStructValidator) ValidateStruct(_ any) Error {
 	return s.err
 }
 
+type stubServiceConfigProvider struct {
+	getFn       func(path string) (string, error)
+	unmarshalFn func(path string, dst any) error
+}
+
+func (s *stubServiceConfigProvider) GetConfigValue(path string) (string, error) {
+	return s.getFn(path)
+}
+
+func (s *stubServiceConfigProvider) UnmarshalSubConfig(path string, dst any) error {
+	return s.unmarshalFn(path, dst)
+}
+
+type stubServiceStructValidator struct {
+	validateFn func(dst any) error
+}
+
+func (s *stubServiceStructValidator) ValidateStruct(dst any) error {
+	return s.validateFn(dst)
+}
+
+type customTextSlice []string
+
+func (c *customTextSlice) UnmarshalText(text []byte) error {
+	*c = strings.Split(string(text), "|")
+	return nil
+}
+
+type privateRootTextUnmarshaler struct {
+	Visible string
+	secret  string //nolint:unused // Intentionally unexported to verify root TextUnmarshaler still enforces exported fields
+}
+
+func (p *privateRootTextUnmarshaler) UnmarshalText(text []byte) error {
+	p.Visible = string(text)
+	return nil
+}
+
 var _ = Describe("Tag Parsing & Struct Binding", func() {
 	Describe("ParseAtTag", func() {
 		It("parses multiple member annotations, nested placeholders, quotes, and escapes", func() {
@@ -139,27 +181,40 @@ var _ = Describe("Tag Parsing & Struct Binding", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(parsed).To(BeEmpty())
 
-			parsed, err = ParseAtTag(`Empty{},Quoted{'a,b\'c'}`)
+			parsed, err = ParseAtTag(`Empty{}, Quoted{'a,b\'c'}, Spaced{ TTL= '1m' , L1Only }, Escaped{hello\,world}`)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(parsed).To(HaveLen(2))
+			Expect(parsed).To(HaveLen(4))
 			Expect(parsed[0].HasBraces).To(BeTrue())
 			Expect(parsed[0].Entries).To(BeEmpty())
 			Expect(parsed[1].Entries).To(Equal([]ParsedAtEntry{
 				{Value: "a,b'c", HasValue: false},
+			}))
+			Expect(parsed[2].Entries).To(Equal([]ParsedAtEntry{
+				{Key: "TTL", Value: "1m", HasValue: true},
+				{Value: "L1Only", HasValue: false},
+			}))
+			Expect(parsed[3].Entries).To(Equal([]ParsedAtEntry{
+				{Value: "hello,world", HasValue: false},
 			}))
 		})
 
 		It("rejects malformed @ tag syntax", func() {
 			invalid := []string{
 				`123Bad`,
+				`Cache{`,
 				`Cache{TTL=2m`,
 				`Cache{TTL=2m,}`,
 				`Cache{,TTL=2m}`,
 				`Cache{=2m}`,
 				`Cache{TTL='unclosed}`,
+				`Cache{'unclosed}`,
 				`Cache{TTL='esc\`,
 				`Cache{TTL=abc\`,
+				`Cache{abc\`,
+				`Cache{\ }`,
 				`Cache{TTL=${unclosed}`,
+				`Cache{TTL=${unclosed`,
+				`Cache{${unclosed`,
 				`Cache${unclosed`,
 				`Cache${}`,
 				`Cache${a.b:default}`,
@@ -176,7 +231,12 @@ var _ = Describe("Tag Parsing & Struct Binding", func() {
 
 	Describe("ParseStructAtTag", func() {
 		It("extracts config object placeholder and inline overrides", func() {
-			cfgPath, entries, err := ParseStructAtTag(`${config.cache},TTL=5m,TxAware`)
+			cfgPath, entries, err := ParseStructAtTag("")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(cfgPath).To(BeEmpty())
+			Expect(entries).To(BeEmpty())
+
+			cfgPath, entries, err = ParseStructAtTag(`${config.cache},TTL=5m,TxAware`)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(cfgPath).To(Equal("config.cache"))
 			Expect(entries).To(Equal([]ParsedAtEntry{
@@ -193,11 +253,14 @@ var _ = Describe("Tag Parsing & Struct Binding", func() {
 			}))
 		})
 
-		It("rejects multiple config object placeholders or empty placeholders", func() {
+		It("rejects multiple config object placeholders, empty placeholders, or malformed entries", func() {
 			_, _, err := ParseStructAtTag(`${a.b},${c.d}`)
 			Expect(err).To(HaveOccurred())
 
 			_, _, err = ParseStructAtTag(`${}`)
+			Expect(err).To(HaveOccurred())
+
+			_, _, err = ParseStructAtTag(`Name='unclosed`)
 			Expect(err).To(HaveOccurred())
 		})
 	})
@@ -651,6 +714,425 @@ var _ = Describe("Tag Parsing & Struct Binding", func() {
 			Expect(err.Message()).NotTo(ContainSubstring("legacyName"))
 			Expect(err.Message()).To(ContainSubstring("maxEntries"))
 		})
+
+		It("rejects root TextUnmarshaler structs with unexported fields while keeping nested leaf TextUnmarshaler fields exempt", func() {
+			type host struct {
+				Fn func() `@:"Cache"`
+			}
+			f, _ := reflect.TypeFor[host]().FieldByName("Fn")
+
+			// Root struct with unexported field must fail even though it implements encoding.TextUnmarshaler.
+			_, err := DefaultTypeCache.BindMember(&f, "Cache", &privateRootTextUnmarshaler{})
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal("AnnotationSchemaError"))
+
+			// time.Time itself as a root binding target has unexported fields and must also be rejected.
+			_, err = DefaultTypeCache.BindMember(&f, "Cache", &time.Time{})
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal("AnnotationSchemaError"))
+
+			// Nested time.Time (leaf TextUnmarshaler) remains allowed.
+			type nestedTimeSpec struct {
+				At time.Time
+			}
+			present, err := DefaultTypeCache.BindMember(&f, "Cache", &nestedTimeSpec{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(present).To(BeTrue())
+		})
+
+		It("detects recursive pointer and slice types during string conversion while preserving empty recursive slices", func() {
+			type LoopPtr *LoopPtr
+			type LoopSlice []LoopSlice
+			type recursiveConvertSpec struct {
+				Ptr    LoopPtr
+				Slices LoopSlice
+			}
+
+			type emptySliceHost struct {
+				Fn func() `@:"Cache{Slices=''}"`
+			}
+			fEmpty, _ := reflect.TypeFor[emptySliceHost]().FieldByName("Fn")
+			spec := &recursiveConvertSpec{}
+			present, err := DefaultTypeCache.BindMember(&fEmpty, "Cache", spec)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(present).To(BeTrue())
+			Expect(spec.Slices).To(BeEmpty())
+
+			type nonEmptyPtrHost struct {
+				Fn func() `@:"Cache{Ptr=abc}"`
+			}
+			fPtr, _ := reflect.TypeFor[nonEmptyPtrHost]().FieldByName("Fn")
+			present, err = DefaultTypeCache.BindMember(&fPtr, "Cache", &recursiveConvertSpec{})
+			Expect(present).To(BeTrue())
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal("AnnotationTagError"))
+			Expect(err.Message()).To(Equal("Failed to convert annotation value"))
+
+			type nonEmptySliceHost struct {
+				Fn func() `@:"Cache{Slices=abc}"`
+			}
+			fSlice, _ := reflect.TypeFor[nonEmptySliceHost]().FieldByName("Fn")
+			present, err = DefaultTypeCache.BindMember(&fSlice, "Cache", &recursiveConvertSpec{})
+			Expect(present).To(BeTrue())
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal("AnnotationTagError"))
+			Expect(err.Message()).To(Equal("Failed to convert annotation value"))
+		})
+
+		It("covers schema validation, conversion, placeholder, and target-validation edge cases", func() {
+			// Schema validation edge cases: alias colliding with later field name, empty alias segments,
+			// multiple '_' aliases, duplicate aliases, map with unexported struct key, self-referential struct,
+			// and deeply nested private struct.
+			type host struct {
+				Plain func()
+				Fn    func() `@:"Cache"`
+				Bad   func() `@:"Cache{unclosed"`
+				DupM  func() `@:"CacheSkip,CacheSkip"`
+			}
+			rt := reflect.TypeFor[host]()
+			fFn, _ := rt.FieldByName("Fn")
+			fPlain, _ := rt.FieldByName("Plain")
+			fBad, _ := rt.FieldByName("Bad")
+			fDupM, _ := rt.FieldByName("DupM")
+
+			type aliasCollidesFieldName struct {
+				First  string `alias:"Second"`
+				Second string
+			}
+			_, err := DefaultTypeCache.BindMember(&fFn, "Cache", &aliasCollidesFieldName{})
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal("AnnotationSchemaError"))
+
+			type emptyAliasSegment struct {
+				Value string `alias:"Key,,Name"`
+			}
+			present, err := DefaultTypeCache.BindMember(&fFn, "Cache", &emptyAliasSegment{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(present).To(BeTrue())
+
+			type multipleDefaultAlias struct {
+				A string `alias:"_"`
+				B string `alias:"_"`
+			}
+			_, err = DefaultTypeCache.BindMember(&fFn, "Cache", &multipleDefaultAlias{})
+			Expect(err).To(HaveOccurred())
+
+			type duplicateAlias struct {
+				A string `alias:"Dup"`
+				B string `alias:"Dup"`
+			}
+			_, err = DefaultTypeCache.BindMember(&fFn, "Cache", &duplicateAlias{})
+			Expect(err).To(HaveOccurred())
+
+			type badKeyStruct struct {
+				secret string //nolint:unused // Intentionally unexported to test map key schema check
+			}
+			type mapWithBadKey struct {
+				M map[badKeyStruct]string
+			}
+			_, err = DefaultTypeCache.BindMember(&fFn, "Cache", &mapWithBadKey{})
+			Expect(err).To(HaveOccurred())
+
+			type selfRefNode struct {
+				Next *selfRefNode
+			}
+			present, err = DefaultTypeCache.BindMember(&fFn, "Cache", &selfRefNode{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(present).To(BeTrue())
+
+			type deepPrivateInner struct {
+				secret string //nolint:unused // Intentionally unexported to test recursive nested check
+			}
+			type deepPrivateMiddle struct {
+				Inner deepPrivateInner
+			}
+			type deepPrivateOuter struct {
+				Mid deepPrivateMiddle
+			}
+			_, err = DefaultTypeCache.BindMember(&fFn, "Cache", &deepPrivateOuter{})
+			Expect(err).To(HaveOccurred())
+
+			// Target validation edge cases on BindMember, BindAnnotation, BindAnnotationForInterface, BindField.
+			var stringSlice []string
+			_, err = DefaultTypeCache.BindMember(&fFn, "Cache", &stringSlice)
+			Expect(err).To(HaveOccurred())
+			var scalar int
+			_, err = DefaultTypeCache.BindMember(&fFn, "Cache", &scalar)
+			Expect(err).To(HaveOccurred())
+
+			present, err = DefaultTypeCache.BindMember(&fPlain, "Cache", &CacheMethodSpec{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(present).To(BeFalse())
+
+			present, err = DefaultTypeCache.BindMember(&fBad, "Cache", &CacheMethodSpec{})
+			Expect(present).To(BeFalse())
+			Expect(err).To(HaveOccurred())
+
+			present, err = DefaultTypeCache.BindMember(&fDupM, "CacheSkip", nil)
+			Expect(present).To(BeTrue())
+			Expect(err).To(HaveOccurred())
+
+			_, err = DefaultTypeCache.BindAnnotation[Cacheable](reflect.TypeFor[*host](), CacheableSpec{})
+			Expect(err).To(HaveOccurred())
+			_, err = DefaultTypeCache.BindAnnotationForInterface[Cacheable](reflect.TypeFor[*host](), CacheableSpec{})
+			Expect(err).To(HaveOccurred())
+			present, err = DefaultTypeCache.BindAnnotationForInterface[Cacheable](reflect.TypeFor[*host](), &CacheableSpec{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(present).To(BeFalse())
+			_, err = DefaultTypeCache.BindField(&fFn, CacheableSpec{})
+			Expect(err).To(HaveOccurred())
+
+			// BindField malformed Go struct tag, duplicate @ tags, and invalid struct @ tag.
+			badGoTagField := reflect.StructField{Name: "Cacheable", Type: reflect.TypeFor[Cacheable](), Tag: reflect.StructTag(`Name:"unclosed`)}
+			present, err = DefaultTypeCache.BindField(&badGoTagField, &CacheableSpec{})
+			Expect(present).To(BeTrue())
+			Expect(err).To(HaveOccurred())
+
+			dupAtTagField := reflect.StructField{Name: "Cacheable", Type: reflect.TypeFor[Cacheable](), Tag: reflect.StructTag(`@:"Name=a" @:"Name=b"`)}
+			present, err = DefaultTypeCache.BindField(&dupAtTagField, &CacheableSpec{})
+			Expect(present).To(BeTrue())
+			Expect(err).To(HaveOccurred())
+
+			badStructAtField := reflect.StructField{Name: "Cacheable", Type: reflect.TypeFor[Cacheable](), Tag: reflect.StructTag(`@:"${a},${b}"`)}
+			present, err = DefaultTypeCache.BindField(&badStructAtField, &CacheableSpec{})
+			Expect(present).To(BeTrue())
+			Expect(err).To(HaveOccurred())
+
+			// Conversion edge cases: TextUnmarshaler slice, empty slice, pointer conversion error, slice element conversion error,
+			// duplicate bare bool, unknown bare entry, and slice-of-structs element error.
+			type convSpec struct {
+				Retries *int
+				Custom  customTextSlice
+				Tags    []string
+				Nums    []int
+				L1Only  bool
+			}
+			type convHost struct {
+				OK          func() `@:"Cache{Custom='a|b|c',Tags=''}"`
+				BadPtr      func() `@:"Cache{Retries=notanint}"`
+				BadSlice    func() `@:"Cache{Nums='1,bad'}"`
+				DupBool     func() `@:"Cache{L1Only,L1Only}"`
+				UnknownBare func() `@:"Cache{UnknownBare}"`
+				BadMulti    func() `@:"Cache{Nums='1,bad'},Cache{Tags='a'}"`
+			}
+			crt := reflect.TypeFor[convHost]()
+
+			fOK, _ := crt.FieldByName("OK")
+			var cs convSpec
+			present, err = DefaultTypeCache.BindMember(&fOK, "Cache", &cs)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(present).To(BeTrue())
+			Expect([]string(cs.Custom)).To(Equal([]string{"a", "b", "c"}))
+			Expect(cs.Tags).To(BeEmpty())
+
+			fBadPtr, _ := crt.FieldByName("BadPtr")
+			present, err = DefaultTypeCache.BindMember(&fBadPtr, "Cache", &convSpec{})
+			Expect(present).To(BeTrue())
+			Expect(err).To(HaveOccurred())
+
+			fBadSlice, _ := crt.FieldByName("BadSlice")
+			present, err = DefaultTypeCache.BindMember(&fBadSlice, "Cache", &convSpec{})
+			Expect(present).To(BeTrue())
+			Expect(err).To(HaveOccurred())
+
+			fDupBool, _ := crt.FieldByName("DupBool")
+			present, err = DefaultTypeCache.BindMember(&fDupBool, "Cache", &convSpec{})
+			Expect(present).To(BeTrue())
+			Expect(err).To(HaveOccurred())
+
+			fUnknownBare, _ := crt.FieldByName("UnknownBare")
+			present, err = DefaultTypeCache.BindMember(&fUnknownBare, "Cache", &convSpec{})
+			Expect(present).To(BeTrue())
+			Expect(err).To(HaveOccurred())
+
+			fBadMulti, _ := crt.FieldByName("BadMulti")
+			var multiSpecs []convSpec
+			present, err = DefaultTypeCache.BindMember(&fBadMulti, "Cache", &multiSpecs)
+			Expect(present).To(BeTrue())
+			Expect(err).To(HaveOccurred())
+
+			// Placeholder interpolation edge cases: trailing text, unclosed, empty, empty path, unclosed bracket, provider error.
+			provider := &mapTagConfigProvider{
+				values: map[string]string{"app.env": "prod"},
+				errOn:  map[string]Error{"app.broken": NewError("LookupError", "boom")},
+			}
+			tc := NewTypeCache(WithTagConfigProvider(provider))
+
+			resolved, err := tc.ResolveTagValue("${app.env}-suffix")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(resolved).To(Equal("prod-suffix"))
+
+			for _, badExpr := range []string{"${unclosed", "${}", "${:fallback}", "${[a.b}", "${app.broken}"} {
+				_, err = tc.ResolveTagValue(badExpr)
+				Expect(err).To(HaveOccurred(), "expected error for %q", badExpr)
+			}
+		})
+
+		It("exercises service registry adapters and fallback English validator when services are absent", func() {
+			prev := services.Get()
+			DeferCleanup(func() {
+				services.Register(prev)
+			})
+
+			// 1. No services registered: nil config provider adapter & fallback English validator.
+			services.Reset()
+			tc := NewTypeCache()
+
+			_, err := tc.ResolveTagValue("${app.missing}")
+			Expect(err).To(HaveOccurred())
+
+			type subHost struct {
+				Fn func() `@:"Cache${app.missing}"`
+			}
+			fSub, _ := reflect.TypeFor[subHost]().FieldByName("Fn")
+			present, err := tc.BindMember(&fSub, "Cache", &CacheMethodSpec{})
+			Expect(present).To(BeTrue())
+			Expect(err).To(HaveOccurred())
+
+			// Fallback validator: valid struct, tag-name precedence (config > private > json > lowerCamelCase),
+			// duplicate leaf field names across nested structs, duplicate translated keys on the same struct,
+			// required nested struct, and non-ValidationErrors error.
+			type nestedLeaf struct {
+				Name string `validate:"required"`
+			}
+			type fallbackSpec struct {
+				A        string `config:"cfgKey" validate:"required"`
+				B        string `private:"privKey" validate:"required"`
+				C        string `json:"json_key" validate:"required"`
+				DupOne   string `config:"dupKey" validate:"required"`
+				DupTwo   string `config:"dupKey" validate:"required"`
+				First    nestedLeaf
+				Second   nestedLeaf
+				ReqInner nestedLeaf `validate:"required"`
+				MaxItems int        `validate:"gte=1"`
+			}
+			type emptyAnnoHost struct {
+				Fn func() `@:"Cache"`
+			}
+			fEmpty, _ := reflect.TypeFor[emptyAnnoHost]().FieldByName("Fn")
+			present, err = tc.BindMember(&fEmpty, "Cache", &fallbackSpec{})
+			Expect(present).To(BeTrue())
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal("ValidationError"))
+			Expect(err.Message()).To(ContainSubstring("cfgKey"))
+			Expect(err.Message()).To(ContainSubstring("privKey"))
+			Expect(err.Message()).To(ContainSubstring("json_key"))
+			Expect(err.Message()).To(ContainSubstring("maxItems"))
+			Expect(err.Message()).To(ContainSubstring("dupKey"))
+			Expect(err.Message()).To(ContainSubstring("reqInner"))
+
+			present, err = tc.BindMember(&fEmpty, "Cache", &fallbackSpec{
+				A:        "a",
+				B:        "b",
+				C:        "c",
+				DupOne:   "d1",
+				DupTwo:   "d2",
+				First:    nestedLeaf{Name: "n1"},
+				Second:   nestedLeaf{Name: "n2"},
+				ReqInner: nestedLeaf{Name: "n3"},
+				MaxItems: 1,
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(present).To(BeTrue())
+
+			nonStructErr := FallbackEnglishValidatorForTest().ValidateStruct(123)
+			Expect(nonStructErr).To(HaveOccurred())
+			Expect(nonStructErr.Name()).To(Equal("WrappedError"))
+
+			// 2. Service adapters wrapping lang.Error, plain Go error, ErrConfigNotFound, and success.
+			services.Register(&services.Registry{
+				Config: &stubServiceConfigProvider{
+					getFn: func(path string) (string, error) {
+						switch path {
+						case "ok":
+							return "val", nil
+						case "missing":
+							return "", services.ErrConfigNotFound
+						case "langerr":
+							return "", NewError("CustomLangErr", "lang fail")
+						default:
+							return "", errors.New("std fail")
+						}
+					},
+					unmarshalFn: func(path string, dst any) error {
+						switch path {
+						case "ok":
+							dst.(*CacheMethodSpec).AliasKey = "loaded"
+							return nil
+						case "langerr":
+							return NewError("CustomSubErr", "sub lang fail")
+						default:
+							return errors.New("sub std fail")
+						}
+					},
+				},
+				Validator: &stubServiceStructValidator{
+					validateFn: func(dst any) error {
+						switch dst.(*CacheMethodSpec).AliasKey {
+						case "langerr":
+							return NewError("CustomValErr", "val lang fail")
+						case "stderr":
+							return errors.New("val std fail")
+						default:
+							return nil
+						}
+					},
+				},
+			})
+
+			val, err := tc.ResolveTagValue("${ok}")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(val).To(Equal("val"))
+
+			val, err = tc.ResolveTagValue("${missing:def}")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(val).To(Equal("def"))
+
+			_, err = tc.ResolveTagValue("${langerr}")
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal("CustomLangErr"))
+
+			_, err = tc.ResolveTagValue("${stderr}")
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal("WrappedError"))
+
+			type svcSubHost struct {
+				OK      func() `@:"Cache${ok}"`
+				LangErr func() `@:"Cache${langerr}"`
+				StdErr  func() `@:"Cache${stderr}"`
+				ValLang func() `@:"Cache{AliasKey=langerr}"`
+				ValStd  func() `@:"Cache{AliasKey=stderr}"`
+			}
+			srt := reflect.TypeFor[svcSubHost]()
+
+			fSOK, _ := srt.FieldByName("OK")
+			var specOK CacheMethodSpec
+			present, err = tc.BindMember(&fSOK, "Cache", &specOK)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(present).To(BeTrue())
+			Expect(specOK.AliasKey).To(Equal("loaded"))
+
+			fSLang, _ := srt.FieldByName("LangErr")
+			_, err = tc.BindMember(&fSLang, "Cache", &CacheMethodSpec{})
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal("CustomSubErr"))
+
+			fSStd, _ := srt.FieldByName("StdErr")
+			_, err = tc.BindMember(&fSStd, "Cache", &CacheMethodSpec{})
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal("WrappedError"))
+
+			fVLang, _ := srt.FieldByName("ValLang")
+			_, err = tc.BindMember(&fVLang, "Cache", &CacheMethodSpec{})
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal("CustomValErr"))
+
+			fVStd, _ := srt.FieldByName("ValStd")
+			_, err = tc.BindMember(&fVStd, "Cache", &CacheMethodSpec{})
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal("ValidationError"))
+			Expect(err.Message()).To(Equal("val std fail"))
+		})
 	})
 
 	Describe("TypeCache.Parse placeholder resolution", func() {
@@ -673,6 +1155,63 @@ var _ = Describe("Tag Parsing & Struct Binding", func() {
 			Expect(vals.GetOrDefault("Name", "")).To(Equal("billing-sync"))
 			Expect(vals.GetOrDefault("Enabled", false)).To(BeTrue())
 			Expect(vals.GetOrDefault("Timeout", time.Duration(0))).To(Equal(3 * time.Second))
+		})
+
+		It("omits resolved config values and value-bearing causes from conversion error diagnostics", func() {
+			prev := services.Get()
+			DeferCleanup(func() {
+				services.Register(prev)
+			})
+			services.Reset()
+			var logBuf bytes.Buffer
+			services.Get().Logger.SetOutput(&logBuf)
+
+			const secret = "super-secret-token-value"
+			provider := &mapTagConfigProvider{
+				values: map[string]string{
+					"app.secret.timeout": secret,
+				},
+			}
+			tc := NewTypeCache(WithTagConfigProvider(provider))
+
+			// ParseField path (used by conditions and legacy annotations).
+			type parseHost struct {
+				sampleMultiAnnotation `Timeout:"${app.secret.timeout}"`
+			}
+			_, err := tc.Parse[sampleMultiAnnotation](reflect.TypeFor[*parseHost]())
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal("AnnotationTagError"))
+			err.LogError()
+			Expect(logBuf.String()).To(ContainSubstring("${app.secret.timeout}"))
+			Expect(logBuf.String()).NotTo(ContainSubstring(secret))
+
+			// BindMember path.
+			logBuf.Reset()
+			type bindHost struct {
+				Fn func() `@:"Cache{TTL=${app.secret.timeout}}"`
+			}
+			f, _ := reflect.TypeFor[bindHost]().FieldByName("Fn")
+			present, err := tc.BindMember(&f, "Cache", &CacheMethodSpec{})
+			Expect(present).To(BeTrue())
+			Expect(err).To(HaveOccurred())
+			Expect(err.Name()).To(Equal("AnnotationTagError"))
+			err.LogError()
+			Expect(logBuf.String()).To(ContainSubstring("${app.secret.timeout}"))
+			Expect(logBuf.String()).NotTo(ContainSubstring(secret))
+
+			// Custom TagValueResolver without `${...}` syntax is also redacted.
+			logBuf.Reset()
+			tcResolver := NewTypeCache(WithTagValueResolver(func(string) (string, Error) {
+				return secret, nil
+			}))
+			type resolverHost struct {
+				sampleMultiAnnotation `Timeout:"opaque-ref"`
+			}
+			_, err = tcResolver.Parse[sampleMultiAnnotation](reflect.TypeFor[*resolverHost]())
+			Expect(err).To(HaveOccurred())
+			err.LogError()
+			Expect(logBuf.String()).To(ContainSubstring("opaque-ref"))
+			Expect(logBuf.String()).NotTo(ContainSubstring(secret))
 		})
 	})
 })

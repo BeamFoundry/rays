@@ -7,6 +7,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	"github.com/BeamFoundry/rays/internal/container"
 	. "github.com/BeamFoundry/rays/pkg/core"
 	. "github.com/BeamFoundry/rays/pkg/lang"
 	. "github.com/BeamFoundry/rays/pkg/testing"
@@ -68,8 +69,7 @@ func (b *CacheRepositoryBase) PostConstruct(parent any) Error {
 	b.evicts = map[string][]RepoEvictSpec{}
 
 	st := rt.Elem()
-	for i := range st.NumField() {
-		f := st.Field(i)
+	for f := range st.Fields() {
 		if skip, err := DefaultTypeCache.BindMember(&f, "CacheSkip", nil); err != nil {
 			return err
 		} else if skip {
@@ -166,6 +166,55 @@ type LiteralQualifierConsumer struct {
 type MalformedInjectConsumer struct {
 	Service
 	broken *PlaceholderStorage `@:"Inject,Qualifier{unclosed"` //nolint:unused // Intentionally malformed to verify validateBeam rejection
+}
+
+type EmbeddedDep interface {
+	Ping() string
+}
+
+type EmbeddedDepImpl struct {
+	Component
+	Primary
+}
+
+func (e *EmbeddedDepImpl) Ping() string {
+	return "pong"
+}
+
+type EmbeddedDepConsumer struct {
+	Service
+	EmbeddedDep `@:"Inject"`
+}
+
+type EmbeddedStructMarkerKVRepo struct {
+	Repository
+	RepoCacheable `@:"Name=orders,TTL=3m"`
+	CacheRepositoryBase
+}
+
+type MalformedEmbeddedMarkerUnclosed struct {
+	Component
+	RepoCacheable `@:"${unclosed"`
+}
+
+type MalformedEmbeddedInjectBrace struct {
+	Component
+	EmbeddedDep `@:"Inject{GroupBy=Server"`
+}
+
+type MalformedEmbeddedInjectComma struct {
+	Component
+	EmbeddedDep `@:"Inject,Qualifier{unclosed"`
+}
+
+type MissingOptionPlaceholderConsumer struct {
+	Service
+	items map[string]*PlaceholderStorage `@:"Inject{Flag,GroupBy=${missing.group}}"` //nolint:unused // Intentionally triggers missing placeholder error
+}
+
+type BareAttributeInjectConsumer struct {
+	Service
+	selected *PlaceholderStorage `@:"Inject{Flag},Primary,Qualifier{}"` //nolint:unused // Inspected via reflection in tag parsing test
 }
 
 var _ = Describe("Container Tag Binding & Placeholder Integration", func() {
@@ -279,5 +328,52 @@ var _ = Describe("Container Tag Binding & Placeholder Integration", func() {
 		_, err := GetContainer().AddBeamFor(&MalformedInjectConsumer{})
 		Expect(err).To(HaveOccurred())
 		Expect(err.Name()).To(Equal("AnnotationTagError"))
+
+		_, err = GetContainer().AddBeamFor(&MalformedEmbeddedMarkerUnclosed{})
+		Expect(err).To(HaveOccurred())
+		Expect(err.Name()).To(Equal("AnnotationTagError"))
+
+		_, err = GetContainer().AddBeamFor(&MalformedEmbeddedInjectBrace{})
+		Expect(err).To(HaveOccurred())
+		Expect(err.Name()).To(Equal("AnnotationTagError"))
+
+		_, err = GetContainer().AddBeamFor(&MalformedEmbeddedInjectComma{})
+		Expect(err).To(HaveOccurred())
+		Expect(err.Name()).To(Equal("AnnotationTagError"))
+	})
+
+	It("injects explicitly tagged embedded dependency interfaces while still skipping struct marker interfaces", func() {
+		AddBeamFor(&EmbeddedDepImpl{})
+		AddBeamFor(&EmbeddedDepConsumer{})
+		AddBeamFor(&EmbeddedStructMarkerKVRepo{})
+		Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+
+		consumer := GetBeamDefaultInstance[*EmbeddedDepConsumer]()
+		Expect(consumer.EmbeddedDep).NotTo(BeNil())
+		Expect(consumer.Ping()).To(Equal("pong"))
+
+		repo := GetBeamDefaultInstance[*EmbeddedStructMarkerKVRepo]()
+		Expect(repo.hasClass).To(BeTrue())
+		Expect(repo.classSpec.Name).To(Equal("orders"))
+		Expect(repo.classSpec.TTL).To(Equal(3 * time.Minute))
+	})
+
+	It("handles nil fields, bare Inject options, empty attribute bodies, and missing Inject option placeholders", func() {
+		Expect(container.NewAnnotationField(nil)).To(BeNil())
+
+		f, _ := reflect.TypeFor[BareAttributeInjectConsumer]().FieldByName("selected")
+		af := container.NewAnnotationField(&f)
+		Expect(af).NotTo(BeNil())
+		Expect(af.Err()).NotTo(HaveOccurred())
+		Expect(af.Inject()).To(BeTrue())
+		Expect(af.Options()).To(BeEmpty())
+		Expect(af.Attributes()).To(HaveKeyWithValue("Primary", ""))
+		Expect(af.Attributes()).To(HaveKeyWithValue("Qualifier", ""))
+
+		fMissing, _ := reflect.TypeFor[MissingOptionPlaceholderConsumer]().FieldByName("items")
+		afMissing := container.NewAnnotationField(&fMissing)
+		Expect(afMissing).NotTo(BeNil())
+		Expect(afMissing.Err()).To(HaveOccurred())
+		Expect(afMissing.Err().Name()).To(Equal("AnnotationTagError"))
 	})
 })

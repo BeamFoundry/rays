@@ -163,6 +163,9 @@ func (this *Config) unmarshalStructPointerField(name string, target reflect.Valu
 		return err
 	}
 	ptr := reflect.New(target.Type().Elem())
+	if mode.exportedOnly && !target.IsNil() {
+		ptr.Elem().Set(target.Elem())
+	}
 	if err := s.unmarshalWithMode(ptr.Interface(), mode); err != nil {
 		return err
 	}
