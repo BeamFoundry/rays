@@ -20,16 +20,20 @@ import (
 // leaf shadow types so cyclic reflect.Types always have O(1) size.
 var placeholderType = reflect.TypeFor[struct{}]()
 
-// leafPtrSentinel is a non-zero-sized sentinel struct used as the target of cyclic
-// pointer keys in leaf maps so distinct pointers never coalesce onto runtime.zerobase.
-type leafPtrSentinel struct {
-	Addr uintptr
+// leafKeySentinel is a comparable fixed-size map key preserving exact Go key equality
+// for cyclic map keys (including cyclic structs, non-struct cyclic pointers, and terminal maps).
+type leafKeySentinel struct {
+	ID uint64
 }
 
-var (
-	leafPtrSentinelType    = reflect.TypeFor[leafPtrSentinel]()
-	leafPtrSentinelPtrType = reflect.PointerTo(leafPtrSentinelType)
-)
+var leafKeySentinelType = reflect.TypeFor[leafKeySentinel]()
+
+// leafKeyLookup pairs a map key's runtime type and value so distinct comparable keys receive
+// distinct sentinel IDs while equal keys receive the same ID.
+type leafKeyLookup struct {
+	typ reflect.Type
+	val any
+}
 
 // validationMode distinguishes full validation from dive,omitempty and cycle-only traversal
 // when recording completed DAG nodes.
@@ -192,26 +196,31 @@ type shadowPtrKey struct {
 // Go type, tracks active ancestor references for cycle detection, memoizes completed DAG nodes
 // per validation mode, and preserves shadow pointer identity across map keys and comparisons.
 type proxyContext struct {
-	cyclicCache  map[reflect.Type]bool
-	shallowCache map[reflect.Type]reflect.Type
-	leafCache    map[reflect.Type]reflect.Type
-	noTagCache   map[reflect.Type]reflect.Type
-	shadowPtrs   map[shadowPtrKey]reflect.Value
-	active       map[visitKey]struct{}
-	completed    map[completedKey]struct{}
-	valErrs      validator.ValidationErrors
+	cyclicCache     map[reflect.Type]bool
+	shallowCache    map[reflect.Type]reflect.Type
+	leafCache       map[reflect.Type]reflect.Type
+	leafDepth1Cache map[reflect.Type]reflect.Type
+	noTagCache      map[reflect.Type]reflect.Type
+	shadowPtrs      map[shadowPtrKey]reflect.Value
+	keyIDs          map[leafKeyLookup]uint64
+	active          map[visitKey]struct{}
+	completed       map[completedKey]struct{}
+	valErrs         validator.ValidationErrors
+	nextKeyID       uint64
 }
 
 // newProxyContext constructs a fresh proxyContext for a single validation invocation.
 func newProxyContext() *proxyContext {
 	return &proxyContext{
-		cyclicCache:  map[reflect.Type]bool{},
-		shallowCache: map[reflect.Type]reflect.Type{},
-		leafCache:    map[reflect.Type]reflect.Type{},
-		noTagCache:   map[reflect.Type]reflect.Type{},
-		shadowPtrs:   map[shadowPtrKey]reflect.Value{},
-		active:       map[visitKey]struct{}{},
-		completed:    map[completedKey]struct{}{},
+		cyclicCache:     map[reflect.Type]bool{},
+		shallowCache:    map[reflect.Type]reflect.Type{},
+		leafCache:       map[reflect.Type]reflect.Type{},
+		leafDepth1Cache: map[reflect.Type]reflect.Type{},
+		noTagCache:      map[reflect.Type]reflect.Type{},
+		shadowPtrs:      map[shadowPtrKey]reflect.Value{},
+		keyIDs:          map[leafKeyLookup]uint64{},
+		active:          map[visitKey]struct{}{},
+		completed:       map[completedKey]struct{}{},
 	}
 }
 
@@ -654,8 +663,8 @@ func (this *proxyContext) leafType(t reflect.Type, opts leafOptions) reflect.Typ
 
 // leafMapKeyType resolves the leaf key type for a cyclic map. Pointer-to-struct keys reuse
 // the same *leafStructType as sibling fields so cross-field tags such as eqfield match,
-// while non-struct cyclic pointers use leafPtrSentinelPtrType so distinct keys never coalesce
-// onto runtime.zerobase. Map keys are always tag-free because validator/v10 stops at endkeys.
+// while other cyclic keys (cyclic structs and non-struct cyclic pointers) use leafKeySentinelType
+// so distinct keys never coalesce. Map keys are always tag-free because validator/v10 stops at endkeys.
 func (this *proxyContext) leafMapKeyType(t reflect.Type) reflect.Type {
 	if !this.isCyclic(t) {
 		return this.proxyNoTagType(t)
@@ -663,10 +672,7 @@ func (this *proxyContext) leafMapKeyType(t reflect.Type) reflect.Type {
 	if t.Kind() == reflect.Pointer && t.Elem().Kind() == reflect.Struct {
 		return reflect.PointerTo(this.leafStructType(t.Elem()))
 	}
-	if t.Kind() == reflect.Pointer {
-		return leafPtrSentinelPtrType
-	}
-	return this.leafElemType(t, stripLeafTags)
+	return leafKeySentinelType
 }
 
 // leafElemType returns the depth-0 leaf type for a struct or pointer-to-struct element
@@ -683,14 +689,15 @@ func (this *proxyContext) leafElemType(t reflect.Type, mode leafTagMode) reflect
 	if t.Kind() == reflect.Pointer && t.Elem().Kind() == reflect.Struct {
 		return reflect.PointerTo(this.leafStructType(t.Elem()))
 	}
-	return this.leafTerminalType(t, nil)
+	return this.leafTerminalType(t, nil, 1)
 }
 
-// leafTerminalType returns the fixed-depth terminal shadow type for cyclic fields nested
-// inside a leaf struct, preserving fixed pointer chains (while guarding repeated pointer
-// types) and non-zero-sized pointer sentinels so nilness and struct map-key identity remain
-// accurate in O(1) type size.
-func (this *proxyContext) leafTerminalType(t reflect.Type, seenPtrs map[reflect.Type]struct{}) reflect.Type {
+// leafTerminalType returns the bounded terminal shadow type for cyclic fields nested inside
+// a leaf struct. When structDepth > 0, pointer-to-struct targets expand one extra tag-free
+// struct level (leafDepth1Struct) so unique=Field compares pointee values rather than
+// addresses; nested maps use leafKeySentinelType for cyclic keys so distinct keys survive;
+// and fixed pointer chains are preserved while guarding repeated pointer types.
+func (this *proxyContext) leafTerminalType(t reflect.Type, seenPtrs map[reflect.Type]struct{}, structDepth int) reflect.Type {
 	if !this.isCyclic(t) {
 		return this.proxyNoTagType(t)
 	}
@@ -699,21 +706,22 @@ func (this *proxyContext) leafTerminalType(t reflect.Type, seenPtrs map[reflect.
 		if seenPtrs == nil {
 			seenPtrs = map[reflect.Type]struct{}{}
 		} else if _, ok := seenPtrs[t]; ok {
-			return leafPtrSentinelPtrType
+			return reflect.PointerTo(placeholderType)
 		}
 		if t.Elem().Kind() == reflect.Struct {
-			return leafPtrSentinelPtrType
+			if structDepth > 0 {
+				return reflect.PointerTo(this.leafDepth1Struct(t.Elem()))
+			}
+			return reflect.PointerTo(placeholderType)
 		}
 		seenPtrs[t] = struct{}{}
-		return reflect.PointerTo(this.leafTerminalType(t.Elem(), seenPtrs))
+		return reflect.PointerTo(this.leafTerminalType(t.Elem(), seenPtrs, structDepth))
 	case reflect.Slice:
 		return reflect.SliceOf(placeholderType)
 	case reflect.Map:
-		keyType := placeholderType
+		keyType := leafKeySentinelType
 		if !this.isCyclic(t.Key()) {
 			keyType = this.proxyNoTagType(t.Key())
-		} else if t.Key().Kind() == reflect.Pointer {
-			keyType = leafPtrSentinelPtrType
 		}
 		return reflect.MapOf(keyType, placeholderType)
 	default:
@@ -721,12 +729,29 @@ func (this *proxyContext) leafTerminalType(t reflect.Type, seenPtrs map[reflect.
 		// fields always terminates at a pointer, slice, or map boundary.
 		fields := make([]reflect.StructField, 0, t.NumField())
 		for f := range t.Fields() {
-			sf := shadowStructField(&f, this.leafTerminalType(f.Type, seenPtrs))
+			sf := shadowStructField(&f, this.leafTerminalType(f.Type, seenPtrs, structDepth))
 			sf.Tag = stripValidateTag(sf.Tag)
 			fields = append(fields, sf)
 		}
 		return reflect.StructOf(fields)
 	}
+}
+
+// leafDepth1Struct builds the bounded tag-free depth-1 shadow struct type for pointees of
+// cyclic struct pointers inside a leaf struct so unique=Field compares pointee values in O(1) type size.
+func (this *proxyContext) leafDepth1Struct(t reflect.Type) reflect.Type {
+	if cached, ok := this.leafDepth1Cache[t]; ok {
+		return cached
+	}
+	fields := make([]reflect.StructField, 0, t.NumField())
+	for f := range t.Fields() {
+		sf := shadowStructField(&f, this.leafTerminalType(f.Type, nil, 0))
+		sf.Tag = stripValidateTag(sf.Tag)
+		fields = append(fields, sf)
+	}
+	out := reflect.StructOf(fields)
+	this.leafDepth1Cache[t] = out
+	return out
 }
 
 // leafStructType builds the tag-free depth-0 shadow struct type for cyclic struct t.
@@ -736,7 +761,7 @@ func (this *proxyContext) leafStructType(t reflect.Type) reflect.Type {
 	}
 	fields := make([]reflect.StructField, 0, t.NumField())
 	for f := range t.Fields() {
-		sf := shadowStructField(&f, this.leafTerminalType(f.Type, nil))
+		sf := shadowStructField(&f, this.leafTerminalType(f.Type, nil, 1))
 		sf.Tag = stripValidateTag(sf.Tag)
 		fields = append(fields, sf)
 	}
@@ -752,21 +777,18 @@ func (this *proxyContext) fillLeaf(v reflect.Value, targetType reflect.Type) ref
 	if targetType == placeholderType {
 		return reflect.Zero(placeholderType)
 	}
+	if targetType == leafKeySentinelType {
+		lk := leafKeyLookup{typ: v.Type(), val: v.Interface()}
+		id, ok := this.keyIDs[lk]
+		if !ok {
+			this.nextKeyID++
+			id = this.nextKeyID
+			this.keyIDs[lk] = id
+		}
+		return reflect.ValueOf(leafKeySentinel{ID: id})
+	}
 	if !this.isCyclic(v.Type()) {
 		return this.proxyStaticInto(v, targetType)
-	}
-	if targetType == leafPtrSentinelPtrType {
-		if v.IsNil() {
-			return reflect.Zero(leafPtrSentinelPtrType)
-		}
-		pk := shadowPtrKey{target: targetType, ref: visitKey{typ: v.Type(), ptr: v.Pointer()}}
-		if existing, ok := this.shadowPtrs[pk]; ok {
-			return existing
-		}
-		ptr := reflect.New(leafPtrSentinelType)
-		ptr.Elem().Field(0).SetUint(uint64(v.Pointer()))
-		this.shadowPtrs[pk] = ptr
-		return ptr
 	}
 	switch v.Kind() {
 	case reflect.Pointer:

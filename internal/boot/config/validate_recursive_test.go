@@ -956,5 +956,56 @@ var _ = Describe("Recursive struct validation", func() {
 		tripleErr := config.Validate(cfg, &TriplePtrRequired{item: &pn})
 		Expect(tripleErr).To(HaveOccurred())
 		Expect(tripleErr.Name()).To(Equal("ValidationError"))
+
+		// 9. Cycle 10: unique=Next compares pointee values, and terminal map struct keys stay distinct.
+		type NamedPtrNode struct {
+			next *NamedPtrNode
+			name string
+		}
+		type UniquePointeeHolder struct {
+			items []NamedPtrNode `validate:"unique=Next"`
+		}
+		dupPointeeErr := config.Validate(cfg, &UniquePointeeHolder{
+			items: []NamedPtrNode{
+				{next: &NamedPtrNode{name: "same", next: nil}},
+				{next: &NamedPtrNode{name: "same", next: nil}},
+			},
+		})
+		Expect(dupPointeeErr).To(HaveOccurred())
+		Expect(dupPointeeErr.Name()).To(Equal("ValidationError"))
+		Expect(config.Validate(cfg, &UniquePointeeHolder{
+			items: []NamedPtrNode{
+				{next: &NamedPtrNode{name: "same", next: nil}},
+				{next: &NamedPtrNode{name: "different", next: nil}},
+			},
+		})).NotTo(HaveOccurred())
+
+		type KeyWithID struct {
+			next *KeyWithID
+			id   int
+		}
+		type TerminalMapNode struct {
+			items map[KeyWithID]struct{}
+		}
+		type EqCSFieldTerminalMap struct {
+			node    *TerminalMapNode
+			compare map[string]int `validate:"eqcsfield=Node.Items"`
+		}
+		twoKeys := &TerminalMapNode{
+			items: map[KeyWithID]struct{}{
+				{id: 1, next: nil}: {},
+				{id: 2, next: nil}: {},
+			},
+		}
+		Expect(config.Validate(cfg, &EqCSFieldTerminalMap{
+			node:    twoKeys,
+			compare: map[string]int{"a": 1, "b": 2},
+		})).NotTo(HaveOccurred())
+		mismatchErr := config.Validate(cfg, &EqCSFieldTerminalMap{
+			node:    twoKeys,
+			compare: map[string]int{"a": 1},
+		})
+		Expect(mismatchErr).To(HaveOccurred())
+		Expect(mismatchErr.Name()).To(Equal("ValidationError"))
 	})
 })
