@@ -475,7 +475,7 @@ func (this *Registry) isParentBeam(beam Beam) bool {
 }
 
 func (this *Registry) register(beam Beam) Error {
-	if err := this.validateBeam(beam); err != nil {
+	if err := validateBeam(beam, this.parent[beam]); err != nil {
 		err.LogError()
 		return err
 	}
@@ -497,24 +497,25 @@ func (this *Registry) registerProvider(reflectType reflect.Type, provider BeamPr
 		return nil, NewError("InvalidScope", "Provider parent beam must be a Singleton", "type", parent.Type())
 	}
 
-	if err := this.validateBeam(parent); err != nil {
+	if err := validateBeam(parent, this.parent[parent]); err != nil {
 		return nil, err
 	}
+	// Validate the whole provider before changing either registry map.
+	for _, beam := range beams {
+		if err := validateBeam(beam, parent); err != nil {
+			return nil, err
+		}
+	}
+
 	if _, ok := this.beams[parent]; !ok {
 		this.beams[parent] = NewInstance(parent)
 	}
-	this.parent[Beam(nil)] = parent
 	for _, beam := range beams {
 		this.parent[beam] = parent
-		if err := this.validateBeam(beam); err != nil {
-			delete(this.parent, beam)
-			return nil, err
-		}
 		if _, ok := this.beams[beam]; !ok {
 			this.beams[beam] = NewInstance(beam)
 		}
 	}
-	delete(this.parent, Beam(nil))
 	return parent, nil
 }
 
@@ -523,8 +524,8 @@ func (this *Registry) unregisterBeam(beam Beam) {
 	delete(this.parent, beam)
 }
 
-func (this *Registry) validateBeam(beam Beam) Error {
-	if beam.Type().Kind() == reflect.Interface && this.isChildBeam(beam) {
+func validateBeam(beam, parent Beam) Error {
+	if beam.Type().Kind() == reflect.Interface && parent != nil {
 		return nil
 	}
 	for field := range beam.Type().Elem().Fields() {
