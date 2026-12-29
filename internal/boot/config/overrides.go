@@ -1,9 +1,11 @@
 package config
 
 import (
+	"bytes"
 	"reflect"
 	"slices"
 	"strings"
+	"unicode"
 
 	. "github.com/BeamFoundry/rays/pkg/core"
 	. "github.com/BeamFoundry/rays/pkg/lang"
@@ -272,6 +274,25 @@ type propertyApplier struct {
 	foldCache map[uintptr]map[string]string
 }
 
+func canonicalFoldRune(r rune) rune {
+	minR := r
+	for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+		if f < minR {
+			minR = f
+		}
+	}
+	return minR
+}
+
+func foldKey(s string) string {
+	var b bytes.Buffer
+	b.Grow(len(s))
+	for _, r := range s {
+		b.WriteRune(canonicalFoldRune(r))
+	}
+	return b.String()
+}
+
 func (this *propertyApplier) foldIndexFor(m map[string]any) map[string]string {
 	ptr := reflect.ValueOf(m).Pointer()
 	if idx, ok := this.foldCache[ptr]; ok {
@@ -279,9 +300,9 @@ func (this *propertyApplier) foldIndexFor(m map[string]any) map[string]string {
 	}
 	idx := make(map[string]string, len(m))
 	for k := range m {
-		lower := strings.ToLower(k)
-		if prev, exists := idx[lower]; !exists || k < prev {
-			idx[lower] = k
+		folded := foldKey(k)
+		if prev, exists := idx[folded]; !exists || k < prev {
+			idx[folded] = k
 		}
 	}
 	this.foldCache[ptr] = idx
@@ -293,11 +314,11 @@ func (this *propertyApplier) resolveMapKey(m map[string]any, seg string) string 
 		return seg
 	}
 	idx := this.foldIndexFor(m)
-	lower := strings.ToLower(seg)
-	if existing, ok := idx[lower]; ok {
+	folded := foldKey(seg)
+	if existing, ok := idx[folded]; ok {
 		return existing
 	}
-	idx[lower] = seg
+	idx[folded] = seg
 	return seg
 }
 
@@ -381,9 +402,15 @@ func (this *propertyApplier) setPropertyAt(node any, segs []pathSegment, idx int
 			if sliceIdx >= maxPropertySliceLen {
 				return nil, NewInvalidPathError(fullKey)
 			}
-			grown := make([]any, sliceIdx+1)
-			copy(grown, container)
-			container = grown
+			needed := sliceIdx + 1
+			if needed <= cap(container) {
+				container = container[:needed]
+			} else {
+				newCap := max(needed, min(cap(container)*2, maxPropertySliceLen))
+				grown := make([]any, needed, newCap)
+				copy(grown, container)
+				container = grown
+			}
 		}
 		if isLast {
 			if isContainerValue(container[sliceIdx]) {

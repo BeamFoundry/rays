@@ -205,6 +205,9 @@ func parsePropertyLine(line string) (KeyValueEntry[string, string], error) {
 			i++
 			continue
 		}
+		if !inBracket && ch != ']' && !isWordByte(ch) {
+			curNeedsBracket = true
+		}
 		curSeg.WriteByte(ch)
 		i++
 	}

@@ -53,13 +53,14 @@ Underscore-import (`_`) both external Rays modules and your own application pack
     regardless of format. Within the same filesystem and layer, format order is **`JSON < YAML < custom
     ConfigurationParser < Properties < custom KeyValueConfigurationParser`**.
   - **Java `.properties` Semantics**: Built-in UTF-8 parser supports `#`/`!` comments, `=`/`:`/whitespace separators,
-    `\` line continuations, standard Java escapes (`\t`, `\n`, `\r`, `\f`, `\\`, `\uXXXX`), and verbatim values (no
-    parse-time `${...}` expansion). `.properties` files can define brand-new keys standalone **and** replace existing
-    YAML/JSON keys case-insensitively in place (preserving original key casing), index/extend slices with attached
-    `books[0].title` or dotted `books.0.title` paths, escape literal dots in keys via `\.` (canonicalized to
-    `[a.b]`), and bind comma-separated values into scalar slices (e.g. `app.brokers=a,b` → `[]string`, also supported
-    for whole-slice `AddOverride`). Structural conflicts (e.g. `a=1` and `a.b=2`, or `a.foo=1` and `a[0]=2`) return an
-    error during `InitConfig()`.
+    `\` line continuations, standard Java escapes (`\t`, `\n`, `\r`, `\f`, `\\`, `\uXXXX` including UTF-16 surrogate
+    pairs), and verbatim values (no parse-time `${...}` expansion). `.properties` files can define brand-new keys
+    standalone **and** replace existing YAML/JSON keys case-insensitively in place (preserving original key casing),
+    index/extend slices with attached `books[0].title` or dotted `books.0.title` paths, use unescaped non-word segment
+    characters (such as hyphens or slashes, e.g. `server.max-conns=10`) or Java escapes (`\.`, `\ `, `\:`, `\=`)
+    automatically canonicalized into bracketed Rays segments (`[max-conns]`, `[a.b]`), and bind comma-separated values
+    into scalar slices (e.g. `app.brokers=a,b` → `[]string`, also supported for whole-slice `AddOverride`). Structural
+    conflicts (e.g. `a=1` and `a.b=2`, or `a.foo=1` and `a[0]=2`) return an error during `InitConfig()`.
 - **Profile Suffix Convention & Filename Rules**: For **application** configuration files loaded via `AddConfigFS`,
   files follow `<name>.<ext>` (always loaded) and `<name>-<profile>.<ext>` (loaded on top when `<profile>` is active,
   overriding base values) for `.yaml`, `.yml`, `.json`, and `.properties`. The loader matches base names against

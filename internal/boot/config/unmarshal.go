@@ -261,7 +261,7 @@ func (this *configUnmarshaler) unmarshalSliceField(field *reflect.StructField, k
 
 	elemType := field.Type.Elem()
 	rawVal, hasVal := active.Get(key).Get()
-	if !isNestedStruct(elemType) && !isNestedMap(elemType) {
+	if isScalarSliceElement(elemType) {
 		if ov, hasOv := this.overrides.resolveExactKey(key); hasOv {
 			return this.unmarshalCSVSlice(ov, field.Type, target)
 		}
@@ -585,6 +585,27 @@ func isMapEntryStruct(t reflect.Type) bool {
 	_, hasKey := t.FieldByName("key")
 	_, hasValue := t.FieldByName("value")
 	return hasKey && hasValue && Strings(t.String()).HasPrefix("util.MapEntry[")
+}
+
+// isScalarSliceElement reports whether t is a scalar element type (primitive, pointer to primitive,
+// []byte, or encoding.TextUnmarshaler) eligible for comma-separated string slice decoding.
+func isScalarSliceElement(t reflect.Type) bool {
+	if t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if t == reflect.TypeFor[[]byte]() || reflect.PointerTo(t).Implements(textUnmarshalerType) {
+		return true
+	}
+	switch t.Kind() {
+	case reflect.Bool,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64,
+		reflect.String:
+		return true
+	default:
+		return false
+	}
 }
 
 // isMapValue reports whether v is a string-keyed configuration object map.

@@ -579,6 +579,9 @@ var _ = Describe("PropertiesConfigFSLoader and Layer Precedence", func() {
 					`my\:key = colon-val`,
 					`my\=key = eq-val`,
 					`my\ list[0].label = nested-ok`,
+					`server.max-conns = 10`,
+					`my-list[0].name = hyphen-slice`,
+					`rays.logging.loggers.myrepo/myapp/ = DEBUG`,
 				}, "\n")),
 			},
 		}
@@ -593,6 +596,18 @@ var _ = Describe("PropertiesConfigFSLoader and Layer Precedence", func() {
 		Expect(c.GetConfigValue("[my:key]")).To(Equal("colon-val"))
 		Expect(c.GetConfigValue("[my=key]")).To(Equal("eq-val"))
 		Expect(c.GetConfigValue("[my list][0].label")).To(Equal("nested-ok"))
+		Expect(c.GetConfigValue("server.[max-conns]")).To(Equal("10"))
+		Expect(c.GetConfigValue("[my-list][0].name")).To(Equal("hyphen-slice"))
+		Expect(c.GetConfigValue("rays.logging.loggers.[myrepo/myapp/]")).To(Equal("DEBUG"))
+
+		// Stray unescaped closing bracket in a .properties key is still rejected
+		cBad := config.NewConfig()
+		Expect(cBad.AddConfigFS(fstest.MapFS{
+			"app.properties": &fstest.MapFile{Data: []byte("port]=8080\n")},
+		})).NotTo(HaveOccurred())
+		badErr := cBad.InitConfig()
+		Expect(badErr).To(HaveOccurred())
+		Expect(badErr.Name()).To(Equal("InvalidPathError"))
 	})
 
 	It("handles large flat .properties maps efficiently with O(N) case-fold indexing", func() {
@@ -697,5 +712,46 @@ var _ = Describe("PropertiesConfigFSLoader and Layer Precedence", func() {
 		Expect(c.GetConfigValue("app.only")).To(Equal("from-default"))
 		Expect(c.GetConfigValue("prof.value")).To(Equal("explicit-profile"))
 		Expect(c.GetConfigValue("prof.only")).To(Equal("from-default"))
+	})
+
+	It("preserves Unicode case-fold equivalence, grows slices geometrically, and limits CSV splitting to scalar slices", func() {
+		// Unicode simple-fold equivalence (Σ <-> ς)
+		cFold := config.NewConfigFor(map[string]any{"Σ": "old"})
+		Expect(cFold.AddConfigFS(fstest.MapFS{
+			"app.properties": &fstest.MapFile{Data: []byte("[ς] = new\n")},
+		})).NotTo(HaveOccurred())
+		Expect(cFold.InitConfig()).NotTo(HaveOccurred())
+		Expect(cFold.GetConfigValue("[Σ]")).To(Equal("new"))
+
+		// Sequential slice growth exercises both geometric reallocation and spare-capacity reuse
+		var sliceBuf bytes.Buffer
+		for i := range 20 {
+			fmt.Fprintf(&sliceBuf, "seq[%d] = item-%d\n", i, i)
+		}
+		cSlice := config.NewConfig()
+		Expect(cSlice.AddConfigFS(fstest.MapFS{
+			"app.properties": &fstest.MapFile{Data: sliceBuf.Bytes()},
+		})).NotTo(HaveOccurred())
+		Expect(cSlice.InitConfig()).NotTo(HaveOccurred())
+		Expect(cSlice.GetConfigValue("seq[0]")).To(Equal("item-0"))
+		Expect(cSlice.GetConfigValue("seq[19]")).To(Equal("item-19"))
+
+		// String-backed non-scalar slice fields (e.g. [][]int) remain unset instead of failing CSV conversion;
+		// pointer scalar slices ([]*int) still decode CSV cleanly.
+		type MixedSlices struct {
+			matrix [][]int
+			ptrs   []*int
+		}
+		cMixed := config.NewConfigFor(map[string]any{
+			"matrix": "1,2",
+			"ptrs":   "3, 4",
+		})
+		Expect(cMixed.InitConfig()).NotTo(HaveOccurred())
+		mixed := &MixedSlices{}
+		Expect(cMixed.Unmarshal(mixed)).NotTo(HaveOccurred())
+		Expect(mixed.matrix).To(BeNil())
+		Expect(mixed.ptrs).To(HaveLen(2))
+		Expect(*mixed.ptrs[0]).To(Equal(3))
+		Expect(*mixed.ptrs[1]).To(Equal(4))
 	})
 })
