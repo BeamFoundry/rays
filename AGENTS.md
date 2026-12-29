@@ -41,28 +41,46 @@ Underscore-import (`_`) both external Rays modules and your own application pack
 1. Each module's `init()` runs (e.g., registering default embedded YAML configs via `internal/autoconfig`).
 2. All `Stereotype` structs in isolated packages are compiled into the binary and visible to the runtime scanner.
 
-### Configuration YAML Files, Profiles, and `internal/autoconfig/config`
+### Configuration Files (YAML, JSON, `.properties`), Profiles, and `internal/autoconfig/config`
 
+- **Supported Formats & Precedence**: `AddConfigFS` and `AddDefaultConfigFS` load YAML (`.yaml` / `.yml`), JSON object
+  (`.json`, preserving integer/uint64 precision), and UTF-8 Java `.properties` (`.properties`) files via discovered
+  `core.ConfigurationParser` and `core.KeyValueConfigurationParser` implementations:
+  - **Layer Precedence (lowest to highest)**: `AddDefaultConfigFS` (base only) → `LoadDefaultConfig*` → `CopyDefaultConfig*`
+    duplicators → Base application config (`LoadConfig*` + `AddConfigFS` base files) → Active profile configs (in
+    declaration order, `LoadConfigForProfile*` + `AddConfigFS` profile files) → `AddOverride(key, value)`.
+  - **Multi-FS & Format Precedence**: Later `AddConfigFS` (or `AddDefaultConfigFS`) registrations beat earlier ones
+    regardless of format. Within the same filesystem and layer, format order is **`JSON < YAML < custom
+    ConfigurationParser < Properties < custom KeyValueConfigurationParser`**.
+  - **Java `.properties` Semantics**: Built-in UTF-8 parser supports `#`/`!` comments, `=`/`:`/whitespace separators,
+    `\` line continuations, standard Java escapes (`\t`, `\n`, `\r`, `\f`, `\\`, `\uXXXX`), and verbatim values (no
+    parse-time `${...}` expansion). `.properties` files can define brand-new keys standalone **and** replace existing
+    YAML/JSON keys case-insensitively in place (preserving original key casing), index/extend slices with attached
+    `books[0].title` or dotted `books.0.title` paths, escape literal dots in keys via `\.` (canonicalized to
+    `[a.b]`), and bind comma-separated values into scalar slices (e.g. `app.brokers=a,b` → `[]string`, also supported
+    for whole-slice `AddOverride`). Structural conflicts (e.g. `a=1` and `a.b=2`, or `a.foo=1` and `a[0]=2`) return an
+    error during `InitConfig()`.
 - **Profile Suffix Convention & Filename Rules**: For **application** configuration files loaded via `AddConfigFS`,
-  YAML files (`.yaml` / `.yml`) follow `<name>.yaml` (always loaded) and `<name>-<profile>.yaml` (loaded on top when
-  `<profile>` is active, overriding base values). The loader matches base names against `[a-z][a-zA-Z0-9_]*`, splits on
-  the first hyphen (`-`), requires a non-empty profile after `-`, and anchors the `.yaml`/`.yml` extension at the end:
+  files follow `<name>.<ext>` (always loaded) and `<name>-<profile>.<ext>` (loaded on top when `<profile>` is active,
+  overriding base values) for `.yaml`, `.yml`, `.json`, and `.properties`. The loader matches base names against
+  `[a-z][a-zA-Z0-9_]*`, splits on the first hyphen (`-`), requires a non-empty profile after `-`, and anchors the
+  extension at the end:
   - Base filenames must start with a lowercase letter (`a-z`) followed by optional letters, digits, or underscores
     (uppercase-leading, digit-leading, underscore-leading, or empty-profile names such as `App.yaml` or `app-.yaml` are
     silently skipped).
   - Base filenames must not contain hyphens — a hyphenated filename such as `my-app.yaml` is interpreted as a profile
     file for the `app` profile rather than an always-loaded base file.
   - Profile-specific loading applies only to application configs (`AddConfigFS`). `AddDefaultConfigFS` only loads base
-    files without a profile suffix (files such as `config-test.yaml` are skipped).
+    files without a profile suffix (files such as `config-test.yaml` or `config-test.properties` are skipped).
 - **Activating Profiles via `rays.profiles.active`**: When no profiles are set via `SetActiveProfiles` (or an empty
   slice is passed), `Config.InitConfig()` checks `rays.profiles.active` (a comma-separated string, trimmed and
   deduplicated) before merging profile configs, so profile-specific `rays.logging` and `rays.scheduler` overrides apply
   on the first bootstrap pass. Precedence (highest to lowest):
   1. Non-empty `SetActiveProfiles(...)`
-  2. `AddOverride("rays.profiles.active", "...")` (works even if absent from base YAML; `""` clears YAML profiles)
-  3. Base application config (`AddConfigFS` base files / `LoadConfig` / `LoadConfigAt`)
-  - `rays.profiles.active` is stripped and ignored in `loadDefaultConfig` (`AddDefaultConfigFS` / `LoadDefaultConfig*`)
-    and `loadConfigForProfile` (profile YAML files / `LoadConfigForProfile*`).
+  2. `AddOverride("rays.profiles.active", "...")` (works even if absent from base config; `""` clears config profiles)
+  3. Base application config (`AddConfigFS` base YAML/JSON/Properties files / `LoadConfig` / `LoadConfigAt`)
+  - `rays.profiles.active` is stripped and ignored in default configs (`AddDefaultConfigFS` / `LoadDefaultConfig*`)
+    and profile configs (profile YAML/JSON/Properties files / `LoadConfigForProfile*`).
 - **Module / Autoconfig Convention (`internal/autoconfig/config`)**: Rays itself and Rays extension modules place their
   default YAML configuration files in `internal/autoconfig/config/`.
 

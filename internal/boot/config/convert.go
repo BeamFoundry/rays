@@ -12,10 +12,13 @@ import (
 
 const conversionErrorName = utils.ConversionErrorName
 
+// valueConverter handles type conversion and numeric range checks during config lookups and unmarshaling.
+type valueConverter struct{}
+
 // convert converts a source value of any type into a reflect.Value matching target type t.
 // It supports direct assignment, time.Duration strings, []byte, encoding.TextUnmarshaler,
 // boolean conversions, and numeric string parsing and formatting.
-func (this *Config) convert(value any, t reflect.Type) (reflect.Value, Error) {
+func (this valueConverter) convert(value any, t reflect.Type) (reflect.Value, Error) {
 	if value == nil {
 		if t.Kind() == reflect.Pointer {
 			return reflect.Zero(t), nil
@@ -36,12 +39,12 @@ func (this *Config) convert(value any, t reflect.Type) (reflect.Value, Error) {
 
 // convertFromString converts a string value into target type t, handling time.Duration,
 // []byte, encoding.TextUnmarshaler, booleans, and numeric types.
-func (this *Config) convertFromString(val string, t reflect.Type) (reflect.Value, Error) {
+func (this valueConverter) convertFromString(val string, t reflect.Type) (reflect.Value, Error) {
 	return utils.ConvertFromString(val, t)
 }
 
 // convertToString formats a boolean or numeric value into a reflect.Value of string-kind type t.
-func (this *Config) convertToString(value any, t reflect.Type) (reflect.Value, Error) {
+func (this valueConverter) convertToString(value any, t reflect.Type) (reflect.Value, Error) {
 	v := reflect.ValueOf(value)
 	var str string
 	switch v.Kind() {
@@ -66,7 +69,7 @@ func (this *Config) convertToString(value any, t reflect.Type) (reflect.Value, E
 
 // convertValue converts elem into target type rt for unmarshaling, handling pointer wrapping
 // and falling back to bounds-checked reflect.Value.Convert for compatible numeric and defined types.
-func (this *Config) convertValue(elem any, rt reflect.Type) (reflect.Value, Error) {
+func (this valueConverter) convertValue(elem any, rt reflect.Type) (reflect.Value, Error) {
 	var value reflect.Value
 	t := rt
 
@@ -103,7 +106,7 @@ func (this *Config) convertValue(elem any, rt reflect.Type) (reflect.Value, Erro
 }
 
 // checkNumericRange validates that a numeric value v can be represented within the bounds of target type t.
-func (this *Config) checkNumericRange(v reflect.Value, t reflect.Type) Error {
+func (this valueConverter) checkNumericRange(v reflect.Value, t reflect.Type) Error {
 	vKind := v.Kind()
 	tKind := t.Kind()
 
@@ -119,19 +122,19 @@ func (this *Config) checkNumericRange(v reflect.Value, t reflect.Type) Error {
 	}
 }
 
-func (this *Config) isSignedInt(k reflect.Kind) bool {
+func (this valueConverter) isSignedInt(k reflect.Kind) bool {
 	return k >= reflect.Int && k <= reflect.Int64
 }
 
-func (this *Config) isUnsignedInt(k reflect.Kind) bool {
+func (this valueConverter) isUnsignedInt(k reflect.Kind) bool {
 	return k >= reflect.Uint && k <= reflect.Uintptr
 }
 
-func (this *Config) isFloat(k reflect.Kind) bool {
+func (this valueConverter) isFloat(k reflect.Kind) bool {
 	return k == reflect.Float32 || k == reflect.Float64
 }
 
-func (this *Config) checkSignedTargetRange(v reflect.Value, vKind reflect.Kind, t reflect.Type, tKind reflect.Kind) Error {
+func (this valueConverter) checkSignedTargetRange(v reflect.Value, vKind reflect.Kind, t reflect.Type, tKind reflect.Kind) Error {
 	var minInt64, maxInt64 int64
 	switch tKind {
 	case reflect.Int8:
@@ -170,7 +173,7 @@ func (this *Config) checkSignedTargetRange(v reflect.Value, vKind reflect.Kind, 
 	return nil
 }
 
-func (this *Config) checkUnsignedTargetRange(v reflect.Value, vKind reflect.Kind, t reflect.Type, tKind reflect.Kind) Error {
+func (this valueConverter) checkUnsignedTargetRange(v reflect.Value, vKind reflect.Kind, t reflect.Type, tKind reflect.Kind) Error {
 	var maxUint64 uint64
 	switch tKind {
 	case reflect.Uint8:
@@ -212,7 +215,7 @@ func (this *Config) checkUnsignedTargetRange(v reflect.Value, vKind reflect.Kind
 	return nil
 }
 
-func (this *Config) checkFloatTargetRange(v reflect.Value, vKind, tKind reflect.Kind) Error {
+func (this valueConverter) checkFloatTargetRange(v reflect.Value, vKind, tKind reflect.Kind) Error {
 	if tKind == reflect.Float32 && this.isFloat(vKind) {
 		val := v.Float()
 		if math.Abs(val) > math.MaxFloat32 {

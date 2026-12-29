@@ -4,6 +4,7 @@ import (
 	"encoding"
 	"fmt"
 	"reflect"
+	"strings"
 
 	"github.com/BeamFoundry/rays/internal/utils"
 	. "github.com/BeamFoundry/rays/pkg/core"
@@ -31,6 +32,22 @@ var (
 	}
 )
 
+// configUnmarshaler maps configuration store entries and overrides into strongly-typed Go structs.
+type configUnmarshaler struct {
+	converter valueConverter
+	store     *configStore
+	overrides *overrideStore
+	validator *configValidator
+}
+
+func newConfigUnmarshaler(store *configStore, overrides *overrideStore, validator *configValidator) *configUnmarshaler {
+	return &configUnmarshaler{
+		store:     store,
+		overrides: overrides,
+		validator: validator,
+	}
+}
+
 func exactFieldKey(field *reflect.StructField) string {
 	return field.Name
 }
@@ -45,9 +62,24 @@ func exportedFieldKey(field *reflect.StructField) string {
 	return utils.LowerCamelCase(field.Name)
 }
 
-// Unmarshal maps active configuration values into the fields of the target struct pointer
+func validateUnmarshalTarget(obj any) Error {
+	if obj == nil {
+		return NewError(configErrorName, "object must be a non-nil pointer to a struct")
+	}
+
+	val := reflect.ValueOf(obj)
+	if val.Kind() != reflect.Pointer {
+		return NewError(configErrorName, "object must be a pointer")
+	}
+	if val.IsNil() || val.Elem().Kind() != reflect.Struct {
+		return NewError(configErrorName, "object must be a non-nil pointer to a struct")
+	}
+	return nil
+}
+
+// unmarshal maps active configuration values into the fields of the target struct pointer
 // and validates the resulting structure using defined validation tags.
-func (this *Config) Unmarshal(obj any) Error {
+func (this *configUnmarshaler) unmarshal(obj any) Error {
 	if err := validateUnmarshalTarget(obj); err != nil {
 		return err
 	}
@@ -57,37 +89,54 @@ func (this *Config) Unmarshal(obj any) Error {
 		return err
 	}
 
-	return this.validate(obj)
+	return this.validator.validate(obj)
 }
 
-// UnmarshalExported maps active configuration values into exported struct fields using
+// unmarshalExported maps active configuration values into exported struct fields using
 // `config` tag, `private` tag, or acronym-aware lowerCamelCase key resolution, without
 // running struct validation. Unexported fields are skipped at every recursion depth.
-func (this *Config) UnmarshalExported(obj any) Error {
+func (this *configUnmarshaler) unmarshalExported(obj any) Error {
 	if err := validateUnmarshalTarget(obj); err != nil {
 		return err
 	}
 	return this.unmarshalWithMode(obj, exportedUnmarshalMode)
 }
 
-func validateUnmarshalTarget(obj any) Error {
-	if obj == nil {
-		return NewError("configError", "object must be a non-nil pointer to a struct")
-	}
+// childForMap builds an isolated child unmarshaler backed by a deep clone of m with overrides scoped to key.
+func (this *configUnmarshaler) childForMap(key string, m map[string]any) *configUnmarshaler {
+	childState := newConfigState(this.store.state.getLogger())
+	childStore := newConfigStore(childState)
+	childStore.config = NewHashMapFor(deepCloneMap(m))
+	childStore.result = NewHashMapFor(deepCloneMap(m))
+	childOverrides := newOverrideStore(childState)
+	this.overrides.copyWithPrefix(childOverrides, key)
+	return newConfigUnmarshaler(childStore, childOverrides, this.validator)
+}
 
-	val := reflect.ValueOf(obj)
-	if val.Kind() != reflect.Pointer {
-		return NewError("configError", "object must be a pointer")
+// childMapSubConfig extracts a nested map section for literal key, rejecting slices and scalars.
+func (this *configUnmarshaler) childMapSubConfig(key string) (*configUnmarshaler, Error) {
+	segments := []string{key}
+	fullKey := "[" + key + "]"
+	sliceIndices := map[int]int{}
+	subMap, wrappedSlice, err := getMapValue(this.store.activeConfig().Map(), segments, fullKey, 0, sliceIndices)
+	if err != nil {
+		return nil, err
 	}
-	if val.IsNil() || val.Elem().Kind() != reflect.Struct {
-		return NewError("configError", "object must be a non-nil pointer to a struct")
+	if wrappedSlice {
+		return nil, NewInvalidTypeKeyError(key, fullKey)
 	}
-	return nil
+	childState := newConfigState(this.store.state.getLogger())
+	childStore := newConfigStore(childState)
+	childStore.config = NewHashMapFor(deepCloneMap(subMap))
+	childStore.result = NewHashMapFor(deepCloneMap(subMap))
+	childOverrides := newOverrideStore(childState)
+	this.overrides.copyForSegments(childOverrides, segments, sliceIndices, len(segments))
+	return newConfigUnmarshaler(childStore, childOverrides, this.validator), nil
 }
 
 // unmarshalWithMode recursively maps nested configuration values into the target struct
 // pointer's fields, slices, and maps using mode to select keys and field visibility.
-func (this *Config) unmarshalWithMode(obj any, mode unmarshalMode) Error {
+func (this *configUnmarshaler) unmarshalWithMode(obj any, mode unmarshalMode) Error {
 	structType := reflect.TypeOf(obj).Elem()
 	structVal := reflect.ValueOf(obj).Elem()
 
@@ -105,11 +154,11 @@ func (this *Config) unmarshalWithMode(obj any, mode unmarshalMode) Error {
 }
 
 // unmarshalField dispatches unmarshaling of a single struct field according to its reflected kind.
-func (this *Config) unmarshalField(field *reflect.StructField, key string, target reflect.Value, mode unmarshalMode) Error {
+func (this *configUnmarshaler) unmarshalField(field *reflect.StructField, key string, target reflect.Value, mode unmarshalMode) Error {
 	switch {
-	case this.isNestedStruct(field.Type):
+	case isNestedStruct(field.Type):
 		return this.unmarshalStructField(key, target, mode)
-	case this.isNestedStructPointer(field.Type):
+	case isNestedStructPointer(field.Type):
 		return this.unmarshalStructPointerField(key, target, mode)
 	case field.Type.Kind() == reflect.Slice:
 		if this.isStringBackedByteSlice(field, key) {
@@ -125,16 +174,15 @@ func (this *Config) unmarshalField(field *reflect.StructField, key string, targe
 
 // isStringBackedByteSlice reports whether field is a []byte whose active config value or override
 // should be decoded via string-to-[]byte scalar conversion rather than sequence decoding.
-func (this *Config) isStringBackedByteSlice(field *reflect.StructField, key string) bool {
+func (this *configUnmarshaler) isStringBackedByteSlice(field *reflect.StructField, key string) bool {
 	if field.Type != reflect.TypeFor[[]byte]() {
 		return false
 	}
-	active := this.getActiveConfig()
+	active := this.store.activeConfig()
 	if !active.ContainsKey(key) {
 		return false
 	}
-	override := this.encodeOverrideSegment(key)
-	if _, hasOverride := this.overrides[override]; hasOverride {
+	if _, hasOverride := this.overrides.resolveExactKey(key); hasOverride {
 		return true
 	}
 	v, ok := active.Get(key).Get()
@@ -142,11 +190,11 @@ func (this *Config) isStringBackedByteSlice(field *reflect.StructField, key stri
 }
 
 // unmarshalStructField unmarshals a nested configuration subtree into a struct field.
-func (this *Config) unmarshalStructField(name string, target reflect.Value, mode unmarshalMode) Error {
-	if _, ok := this.getActiveConfig().Get(name).Get(); !ok {
+func (this *configUnmarshaler) unmarshalStructField(name string, target reflect.Value, mode unmarshalMode) Error {
+	if _, ok := this.store.activeConfig().Get(name).Get(); !ok {
 		return nil
 	}
-	s, err := this.GetMapSubConfig("[" + name + "]")
+	s, err := this.childMapSubConfig(name)
 	if err != nil {
 		return err
 	}
@@ -154,11 +202,11 @@ func (this *Config) unmarshalStructField(name string, target reflect.Value, mode
 }
 
 // unmarshalStructPointerField allocates and unmarshals a nested configuration subtree into a pointer-to-struct field.
-func (this *Config) unmarshalStructPointerField(name string, target reflect.Value, mode unmarshalMode) Error {
-	if _, ok := this.getActiveConfig().Get(name).Get(); !ok {
+func (this *configUnmarshaler) unmarshalStructPointerField(name string, target reflect.Value, mode unmarshalMode) Error {
+	if _, ok := this.store.activeConfig().Get(name).Get(); !ok {
 		return nil
 	}
-	s, err := this.GetMapSubConfig("[" + name + "]")
+	s, err := this.childMapSubConfig(name)
 	if err != nil {
 		return err
 	}
@@ -173,34 +221,63 @@ func (this *Config) unmarshalStructPointerField(name string, target reflect.Valu
 	return nil
 }
 
-// unmarshalSliceField unmarshals a configuration sequence into a slice of structs, maps, or scalars.
-func (this *Config) unmarshalSliceField(field *reflect.StructField, key string, target reflect.Value, mode unmarshalMode) Error {
-	subkey, err := this.GetSubConfig("[" + key + "]")
-	if err != nil {
-		// Missing or non-slice section leaves the slice field unset.
-		//nolint:nilerr // Intentionally ignore absent or mismatched slice sections.
+// unmarshalCSVSlice splits a comma-separated string into trimmed scalar slice elements.
+func (this *configUnmarshaler) unmarshalCSVSlice(raw string, sliceType reflect.Type, target reflect.Value) Error {
+	if strings.TrimSpace(raw) == "" {
+		target.Set(reflect.MakeSlice(sliceType, 0, 0))
 		return nil
 	}
-	// GetSubConfig will create the key, no need to check for it.
-	cfg, _ := subkey.config.Get(key).Get()
+	parts := strings.Split(raw, ",")
+	elemType := sliceType.Elem()
+	slice := reflect.MakeSlice(sliceType, 0, len(parts))
+	for _, part := range parts {
+		val, err := this.converter.convertValue(strings.TrimSpace(part), elemType)
+		if err != nil {
+			return err
+		}
+		slice = reflect.Append(slice, val)
+	}
+	target.Set(slice)
+	return nil
+}
 
-	vals, ok := cfg.([]any)
-	if !ok {
+// unmarshalSliceField unmarshals a configuration sequence (or comma-separated scalar string)
+// into a slice of structs, maps, or scalars.
+func (this *configUnmarshaler) unmarshalSliceField(field *reflect.StructField, key string, target reflect.Value, mode unmarshalMode) Error {
+	active := this.store.activeConfig()
+	if !active.ContainsKey(key) {
 		return nil
 	}
 
 	elemType := field.Type.Elem()
+	rawVal, hasVal := active.Get(key).Get()
+	if !isNestedStruct(elemType) && !isNestedMap(elemType) {
+		if ov, hasOv := this.overrides.resolveExactKey(key); hasOv {
+			return this.unmarshalCSVSlice(ov, field.Type, target)
+		}
+		if hasVal {
+			if strVal, isStr := rawVal.(string); isStr {
+				return this.unmarshalCSVSlice(strVal, field.Type, target)
+			}
+		}
+	}
+
+	vals, ok := rawVal.([]any)
+	if !ok {
+		return nil
+	}
+
 	slice := reflect.MakeSlice(field.Type, 0, len(vals))
-	sliceOverrides := this.buildSliceOverrideIndex(key)
+	sliceOverrides := this.overrides.buildSliceIndex(key)
 	for i, v := range vals {
 		if o, ok := sliceOverrides.elements[i]; ok {
-			if this.isNestedMap(elemType) || this.isNestedStruct(elemType) {
+			if isNestedMap(elemType) || isNestedStruct(elemType) {
 				return NewError(conversionErrorName, fmt.Sprintf("cannot convert value of type %T to %v", o.value, elemType))
 			}
 			v = o.value
 		}
 		switch {
-		case elemType.Kind() == reflect.Struct && (this.isNestedStruct(elemType) || this.isMapValue(v)):
+		case elemType.Kind() == reflect.Struct && (isNestedStruct(elemType) || isMapValue(v)):
 			elem, ok, err := this.unmarshalSliceStructElement(sliceOverrides, i, v, elemType, mode)
 			if err != nil {
 				return err
@@ -208,7 +285,7 @@ func (this *Config) unmarshalSliceField(field *reflect.StructField, key string, 
 			if ok {
 				slice = reflect.Append(slice, elem)
 			}
-		case elemType.Kind() == reflect.Map && (this.isNestedMap(elemType) || this.isMapValue(v)):
+		case elemType.Kind() == reflect.Map && (isNestedMap(elemType) || isMapValue(v)):
 			elem, ok, err := this.unmarshalSliceMapElement(sliceOverrides, i, v, elemType)
 			if err != nil {
 				return err
@@ -217,7 +294,7 @@ func (this *Config) unmarshalSliceField(field *reflect.StructField, key string, 
 				slice = reflect.Append(slice, elem)
 			}
 		default:
-			val, err := this.convertValue(v, elemType)
+			val, err := this.converter.convertValue(v, elemType)
 			if err != nil {
 				return err
 			}
@@ -230,26 +307,29 @@ func (this *Config) unmarshalSliceField(field *reflect.StructField, key string, 
 
 // unmarshalSliceStructElement unmarshals a single map entry from a configuration slice into a struct element,
 // supporting util.MapEntry shorthand and pre-indexed overrides.
-func (this *Config) unmarshalSliceStructElement(sliceOverrides *sliceOverrideIndex, idx int, raw any, elemType reflect.Type, mode unmarshalMode) (reflect.Value, bool, Error) {
+func (this *configUnmarshaler) unmarshalSliceStructElement(sliceOverrides *sliceOverrideIndex, idx int, raw any, elemType reflect.Type, mode unmarshalMode) (reflect.Value, bool, Error) {
 	c, ok := raw.(map[string]any)
 	if !ok {
 		return reflect.Value{}, false, nil
 	}
 
-	s := this.newChildConfig()
-	if len(c) == 1 && this.isMapEntryStruct(elemType) {
+	childState := newConfigState(this.store.state.getLogger())
+	childStore := newConfigStore(childState)
+	if len(c) == 1 && isMapEntryStruct(elemType) {
 		for entryKey, entryValue := range c {
-			s.config.Put("key", entryKey)
-			s.config.Put("value", entryValue)
+			childStore.config.Put("key", entryKey)
+			childStore.config.Put("value", entryValue)
 		}
 	} else {
-		s.config.PutAll(NewHashMapFor(c))
+		childStore.config.PutAll(NewHashMapFor(c))
 	}
 
-	this.applySliceIndexOverrides(s, sliceOverrides, idx)
+	childOverrides := newOverrideStore(childState)
+	applySliceIndex(childOverrides, sliceOverrides, idx)
+	child := newConfigUnmarshaler(childStore, childOverrides, this.validator)
 
 	e := reflect.New(elemType)
-	if err := s.unmarshalWithMode(e.Interface(), mode); err != nil {
+	if err := child.unmarshalWithMode(e.Interface(), mode); err != nil {
 		return reflect.Value{}, false, err
 	}
 	return e.Elem(), true, nil
@@ -257,18 +337,21 @@ func (this *Config) unmarshalSliceStructElement(sliceOverrides *sliceOverrideInd
 
 // unmarshalSliceMapElement unmarshals a single map entry from a configuration slice into a typed map element,
 // applying pre-indexed overrides.
-func (this *Config) unmarshalSliceMapElement(sliceOverrides *sliceOverrideIndex, idx int, raw any, elemType reflect.Type) (reflect.Value, bool, Error) {
+func (this *configUnmarshaler) unmarshalSliceMapElement(sliceOverrides *sliceOverrideIndex, idx int, raw any, elemType reflect.Type) (reflect.Value, bool, Error) {
 	c, ok := raw.(map[string]any)
 	if !ok {
 		return reflect.Value{}, false, nil
 	}
 
-	s := this.newChildConfig()
-	s.config.PutAll(NewHashMapFor(c))
+	childState := newConfigState(this.store.state.getLogger())
+	childStore := newConfigStore(childState)
+	childStore.config.PutAll(NewHashMapFor(c))
 
-	this.applySliceIndexOverrides(s, sliceOverrides, idx)
+	childOverrides := newOverrideStore(childState)
+	applySliceIndex(childOverrides, sliceOverrides, idx)
+	child := newConfigUnmarshaler(childStore, childOverrides, this.validator)
 
-	m, err := s.unmarshalMapScalarValues(elemType)
+	m, err := child.unmarshalMapScalarValues(elemType)
 	if err != nil {
 		return reflect.Value{}, false, err
 	}
@@ -276,11 +359,11 @@ func (this *Config) unmarshalSliceMapElement(sliceOverrides *sliceOverrideIndex,
 }
 
 // unmarshalMapField extracts the sub-configuration for a map field and populates the target map.
-func (this *Config) unmarshalMapField(field *reflect.StructField, key string, target reflect.Value, mode unmarshalMode) Error {
-	if _, ok := this.getActiveConfig().Get(key).Get(); !ok {
+func (this *configUnmarshaler) unmarshalMapField(field *reflect.StructField, key string, target reflect.Value, mode unmarshalMode) Error {
+	if _, ok := this.store.activeConfig().Get(key).Get(); !ok {
 		return nil
 	}
-	s, err := this.GetMapSubConfig("[" + key + "]")
+	s, err := this.childMapSubConfig(key)
 	if err != nil {
 		return err
 	}
@@ -294,10 +377,10 @@ func (this *Config) unmarshalMapField(field *reflect.StructField, key string, ta
 
 // unmarshalMap unmarshals this configuration's entries into a map of type mapType,
 // dispatching according to the map's value type.
-func (this *Config) unmarshalMap(mapType reflect.Type, mode unmarshalMode) (reflect.Value, Error) {
+func (this *configUnmarshaler) unmarshalMap(mapType reflect.Type, mode unmarshalMode) (reflect.Value, Error) {
 	elemType := mapType.Elem()
 	switch {
-	case this.isNestedStruct(elemType):
+	case isNestedStruct(elemType):
 		return this.unmarshalMapStructValues(mapType, mode)
 	case elemType.Kind() == reflect.Pointer && elemType.Elem().Kind() == reflect.Struct:
 		return this.unmarshalMapStructPointerValues(mapType, mode)
@@ -309,10 +392,10 @@ func (this *Config) unmarshalMap(mapType reflect.Type, mode unmarshalMode) (refl
 }
 
 // setMapEntry inserts val at kval into m after verifying that no earlier source key converted to the same map key.
-func (this *Config) setMapEntry(m reflect.Value, seen map[any]string, rawKey string, kval, val reflect.Value) Error {
+func setMapEntry(m reflect.Value, seen map[any]string, rawKey string, kval, val reflect.Value) Error {
 	keyIface := kval.Interface()
 	if prev, exists := seen[keyIface]; exists {
-		return NewError("configError", fmt.Sprintf("duplicate map key %v from source keys %q and %q", keyIface, prev, rawKey))
+		return NewError(configErrorName, fmt.Sprintf("duplicate map key %v from source keys %q and %q", keyIface, prev, rawKey))
 	}
 	seen[keyIface] = rawKey
 	m.SetMapIndex(kval, val)
@@ -320,23 +403,24 @@ func (this *Config) setMapEntry(m reflect.Value, seen map[any]string, rawKey str
 }
 
 // unmarshalMapStructValues unmarshals each nested map entry into a struct value in mapType.
-func (this *Config) unmarshalMapStructValues(mapType reflect.Type, mode unmarshalMode) (reflect.Value, Error) {
-	m := reflect.MakeMapWithSize(mapType, this.config.Size())
-	seen := make(map[any]string, this.config.Size())
-	for k, v := range this.config.Iterator() {
+func (this *configUnmarshaler) unmarshalMapStructValues(mapType reflect.Type, mode unmarshalMode) (reflect.Value, Error) {
+	cfg := this.store.config
+	m := reflect.MakeMapWithSize(mapType, cfg.Size())
+	seen := make(map[any]string, cfg.Size())
+	for k, v := range cfg.Iterator() {
 		entryMap, ok := v.(map[string]any)
 		if !ok {
 			continue
 		}
-		kval, err := this.convertValue(k, mapType.Key())
+		kval, err := this.converter.convertValue(k, mapType.Key())
 		if err != nil {
 			return reflect.Value{}, err
 		}
 		ptr := reflect.New(mapType.Elem())
-		if err := this.newSubConfigFromMap(k, entryMap).unmarshalWithMode(ptr.Interface(), mode); err != nil {
+		if err := this.childForMap(k, entryMap).unmarshalWithMode(ptr.Interface(), mode); err != nil {
 			return reflect.Value{}, err
 		}
-		if err := this.setMapEntry(m, seen, k, kval, ptr.Elem()); err != nil {
+		if err := setMapEntry(m, seen, k, kval, ptr.Elem()); err != nil {
 			return reflect.Value{}, err
 		}
 	}
@@ -346,44 +430,44 @@ func (this *Config) unmarshalMapStructValues(mapType reflect.Type, mode unmarsha
 // unmarshalMapStructPointerValues unmarshals each entry into a struct pointer value in mapType.
 // Object entries are decoded recursively; string entries on TextUnmarshaler pointer types
 // are decoded via text conversion; nil entries preserve nil pointers.
-func (this *Config) unmarshalMapStructPointerValues(mapType reflect.Type, mode unmarshalMode) (reflect.Value, Error) {
-	m := reflect.MakeMapWithSize(mapType, this.config.Size())
-	seen := make(map[any]string, this.config.Size())
+func (this *configUnmarshaler) unmarshalMapStructPointerValues(mapType reflect.Type, mode unmarshalMode) (reflect.Value, Error) {
+	cfg := this.store.config
+	m := reflect.MakeMapWithSize(mapType, cfg.Size())
+	seen := make(map[any]string, cfg.Size())
 	elemType := mapType.Elem()
-	textDecodable := !this.isNestedStructPointer(elemType)
-	for k, v := range this.config.Iterator() {
-		kval, err := this.convertValue(k, mapType.Key())
+	textDecodable := !isNestedStructPointer(elemType)
+	for k, v := range cfg.Iterator() {
+		kval, err := this.converter.convertValue(k, mapType.Key())
 		if err != nil {
 			return reflect.Value{}, err
 		}
 		if textDecodable {
-			override := this.encodeOverrideSegment(k)
-			if o, ok := this.overrides[override]; ok {
-				v = o.value
+			if o, ok := this.overrides.resolveExactKey(k); ok {
+				v = o
 			}
 		}
 		if v == nil {
-			if err := this.setMapEntry(m, seen, k, kval, reflect.Zero(elemType)); err != nil {
+			if err := setMapEntry(m, seen, k, kval, reflect.Zero(elemType)); err != nil {
 				return reflect.Value{}, err
 			}
 			continue
 		}
 		if entryMap, ok := v.(map[string]any); ok {
 			ptr := reflect.New(elemType.Elem())
-			if err := this.newSubConfigFromMap(k, entryMap).unmarshalWithMode(ptr.Interface(), mode); err != nil {
+			if err := this.childForMap(k, entryMap).unmarshalWithMode(ptr.Interface(), mode); err != nil {
 				return reflect.Value{}, err
 			}
-			if err := this.setMapEntry(m, seen, k, kval, ptr); err != nil {
+			if err := setMapEntry(m, seen, k, kval, ptr); err != nil {
 				return reflect.Value{}, err
 			}
 			continue
 		}
 		if textDecodable {
-			val, err := this.convertValue(v, elemType)
+			val, err := this.converter.convertValue(v, elemType)
 			if err != nil {
 				return reflect.Value{}, err
 			}
-			if err := this.setMapEntry(m, seen, k, kval, val); err != nil {
+			if err := setMapEntry(m, seen, k, kval, val); err != nil {
 				return reflect.Value{}, err
 			}
 			continue
@@ -394,23 +478,24 @@ func (this *Config) unmarshalMapStructPointerValues(mapType reflect.Type, mode u
 }
 
 // unmarshalNestedMapValues recursively unmarshals each nested map entry into a map value in mapType.
-func (this *Config) unmarshalNestedMapValues(mapType reflect.Type, mode unmarshalMode) (reflect.Value, Error) {
-	m := reflect.MakeMapWithSize(mapType, this.config.Size())
-	seen := make(map[any]string, this.config.Size())
-	for k, v := range this.config.Iterator() {
+func (this *configUnmarshaler) unmarshalNestedMapValues(mapType reflect.Type, mode unmarshalMode) (reflect.Value, Error) {
+	cfg := this.store.config
+	m := reflect.MakeMapWithSize(mapType, cfg.Size())
+	seen := make(map[any]string, cfg.Size())
+	for k, v := range cfg.Iterator() {
 		entryMap, ok := v.(map[string]any)
 		if !ok {
 			continue
 		}
-		kval, err := this.convertValue(k, mapType.Key())
+		kval, err := this.converter.convertValue(k, mapType.Key())
 		if err != nil {
 			return reflect.Value{}, err
 		}
-		val, err := this.newSubConfigFromMap(k, entryMap).unmarshalMap(mapType.Elem(), mode)
+		val, err := this.childForMap(k, entryMap).unmarshalMap(mapType.Elem(), mode)
 		if err != nil {
 			return reflect.Value{}, err
 		}
-		if err := this.setMapEntry(m, seen, k, kval, val); err != nil {
+		if err := setMapEntry(m, seen, k, kval, val); err != nil {
 			return reflect.Value{}, err
 		}
 	}
@@ -419,23 +504,23 @@ func (this *Config) unmarshalNestedMapValues(mapType reflect.Type, mode unmarsha
 
 // unmarshalMapScalarValues unmarshals key-value entries into a map of convertible key and scalar value types,
 // applying matching overrides.
-func (this *Config) unmarshalMapScalarValues(mapType reflect.Type) (reflect.Value, Error) {
-	m := reflect.MakeMapWithSize(mapType, this.config.Size())
-	seen := make(map[any]string, this.config.Size())
-	for k, v := range this.config.Iterator() {
-		kval, err := this.convertValue(k, mapType.Key())
+func (this *configUnmarshaler) unmarshalMapScalarValues(mapType reflect.Type) (reflect.Value, Error) {
+	cfg := this.store.config
+	m := reflect.MakeMapWithSize(mapType, cfg.Size())
+	seen := make(map[any]string, cfg.Size())
+	for k, v := range cfg.Iterator() {
+		kval, err := this.converter.convertValue(k, mapType.Key())
 		if err != nil {
 			return reflect.Value{}, err
 		}
-		override := this.encodeOverrideSegment(k)
-		if o, ok := this.overrides[override]; ok {
-			v = o.value
+		if o, ok := this.overrides.resolveExactKey(k); ok {
+			v = o
 		}
-		val, err := this.convertValue(v, mapType.Elem())
+		val, err := this.converter.convertValue(v, mapType.Elem())
 		if err != nil {
 			return reflect.Value{}, err
 		}
-		if err := this.setMapEntry(m, seen, k, kval, val); err != nil {
+		if err := setMapEntry(m, seen, k, kval, val); err != nil {
 			return reflect.Value{}, err
 		}
 	}
@@ -443,19 +528,18 @@ func (this *Config) unmarshalMapScalarValues(mapType reflect.Type) (reflect.Valu
 }
 
 // unmarshalScalarField resolves a direct configuration value (and any override) for field and converts it into target.
-func (this *Config) unmarshalScalarField(field *reflect.StructField, key string, target reflect.Value) Error {
-	active := this.getActiveConfig()
+func (this *configUnmarshaler) unmarshalScalarField(field *reflect.StructField, key string, target reflect.Value) Error {
+	active := this.store.activeConfig()
 	if !active.ContainsKey(key) {
 		return nil
 	}
 	v, ok := active.Get(key).Get()
-	override := this.encodeOverrideSegment(key)
-	if o, hasOverride := this.overrides[override]; hasOverride {
-		v = o.value
+	if o, hasOverride := this.overrides.resolveExactKey(key); hasOverride {
+		v = o
 	} else if !ok {
 		return nil
 	}
-	val, err := this.convertValue(v, field.Type)
+	val, err := this.converter.convertValue(v, field.Type)
 	if err != nil {
 		return err
 	}
@@ -467,19 +551,19 @@ func (this *Config) unmarshalScalarField(field *reflect.StructField, key string,
 
 // isNestedStruct reports whether t is a struct type that should be unmarshaled recursively
 // rather than via encoding.TextUnmarshaler.
-func (this *Config) isNestedStruct(t reflect.Type) bool {
+func isNestedStruct(t reflect.Type) bool {
 	return t.Kind() == reflect.Struct && !reflect.PointerTo(t).Implements(textUnmarshalerType)
 }
 
 // isNestedMap reports whether t is a map type that should be unmarshaled as a key-value mapping
 // rather than via encoding.TextUnmarshaler.
-func (this *Config) isNestedMap(t reflect.Type) bool {
+func isNestedMap(t reflect.Type) bool {
 	return t.Kind() == reflect.Map && !reflect.PointerTo(t).Implements(textUnmarshalerType)
 }
 
 // isNestedStructPointer reports whether t is a pointer-to-struct type that should be unmarshaled recursively
 // rather than via encoding.TextUnmarshaler.
-func (this *Config) isNestedStructPointer(t reflect.Type) bool {
+func isNestedStructPointer(t reflect.Type) bool {
 	return t.Kind() == reflect.Pointer &&
 		t.Elem().Kind() == reflect.Struct &&
 		!t.Implements(textUnmarshalerType) &&
@@ -487,14 +571,14 @@ func (this *Config) isNestedStructPointer(t reflect.Type) bool {
 }
 
 // isMapEntryStruct reports whether t is a util.MapEntry struct with key and value fields.
-func (this *Config) isMapEntryStruct(t reflect.Type) bool {
+func isMapEntryStruct(t reflect.Type) bool {
 	_, hasKey := t.FieldByName("key")
 	_, hasValue := t.FieldByName("value")
 	return hasKey && hasValue && Strings(t.String()).HasPrefix("util.MapEntry[")
 }
 
 // isMapValue reports whether v is a string-keyed configuration object map.
-func (this *Config) isMapValue(v any) bool {
+func isMapValue(v any) bool {
 	_, ok := v.(map[string]any)
 	return ok
 }
