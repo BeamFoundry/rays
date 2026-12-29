@@ -37,6 +37,8 @@ type selfRefSlice []selfRefSlice
 
 type selfRefMap map[string]selfRefMap
 
+type selfRefPtr *selfRefPtr
+
 var _ = Describe("Recursive struct validation", func() {
 	It("unmarshals and validates the #75 reproduction struct with a nil self-referential pointer", func() {
 		type Node struct {
@@ -796,5 +798,38 @@ var _ = Describe("Recursive struct validation", func() {
 			inner ReqValNode `validate:"nostructlevel"`
 		}
 		Expect(config.Validate(cfg, &NoStructLevelNode{inner: ReqValNode{name: ""}})).NotTo(HaveOccurred())
+
+		// 5. Cycle 6: acyclic map value under dive,dive; pointer-wrapped nested dive; and outer dive not leaking into inner container
+		type AcyclicValMap struct {
+			items map[*SimpleNode]int `validate:"dive,dive"`
+		}
+		Expect(config.Validate(cfg, &AcyclicValMap{items: nil})).NotTo(HaveOccurred())
+
+		type PtrTripleDive struct {
+			items *[][][]SimpleNode `validate:"dive,dive,dive"`
+		}
+		triple := [][][]SimpleNode{{{{next: nil}}}}
+		Expect(config.Validate(cfg, &PtrTripleDive{items: &triple})).NotTo(HaveOccurred())
+
+		type OuterDiveOnly struct {
+			items [][]ReqValNode `validate:"dive"`
+		}
+		Expect(config.Validate(cfg, &OuterDiveOnly{items: [][]ReqValNode{{{name: ""}}}})).NotTo(HaveOccurred())
+
+		type OuterDivePtrInner struct {
+			items []*[]ReqValNode `validate:"dive"`
+		}
+		innerSlice := []ReqValNode{{name: ""}}
+		Expect(config.Validate(cfg, &OuterDivePtrInner{items: []*[]ReqValNode{&innerSlice}})).NotTo(HaveOccurred())
+
+		type NoDivePtrSlice struct {
+			items *[]ReqValNode
+		}
+		Expect(config.Validate(cfg, &NoDivePtrSlice{items: &innerSlice})).NotTo(HaveOccurred())
+
+		type SelfPtrWrapper struct {
+			ptr selfRefPtr
+		}
+		Expect(config.Validate(cfg, &SelfPtrWrapper{ptr: nil})).NotTo(HaveOccurred())
 	})
 })
