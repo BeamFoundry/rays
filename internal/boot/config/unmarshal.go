@@ -221,17 +221,27 @@ func (this *configUnmarshaler) unmarshalStructPointerField(name string, target r
 	return nil
 }
 
-// unmarshalCSVSlice splits a comma-separated string into trimmed scalar slice elements.
-func (this *configUnmarshaler) unmarshalCSVSlice(raw string, sliceType reflect.Type, target reflect.Value) Error {
+// splitCSVElements splits a comma-separated string into trimmed element strings,
+// returning an empty slice for blank input.
+func splitCSVElements(raw string) []any {
 	if strings.TrimSpace(raw) == "" {
-		target.Set(reflect.MakeSlice(sliceType, 0, 0))
-		return nil
+		return []any{}
 	}
 	parts := strings.Split(raw, ",")
-	elemType := sliceType.Elem()
-	slice := reflect.MakeSlice(sliceType, 0, len(parts))
+	elems := make([]any, 0, len(parts))
 	for _, part := range parts {
-		val, err := this.converter.convertValue(strings.TrimSpace(part), elemType)
+		elems = append(elems, strings.TrimSpace(part))
+	}
+	return elems
+}
+
+// unmarshalCSVSlice converts pre-split comma-separated scalar values directly into target.
+func (this *configUnmarshaler) unmarshalCSVSlice(raw string, sliceType reflect.Type, target reflect.Value) Error {
+	elems := splitCSVElements(raw)
+	elemType := sliceType.Elem()
+	slice := reflect.MakeSlice(sliceType, 0, len(elems))
+	for _, elem := range elems {
+		val, err := this.converter.convertValue(elem, elemType)
 		if err != nil {
 			return err
 		}
@@ -257,7 +267,7 @@ func (this *configUnmarshaler) unmarshalSliceField(field *reflect.StructField, k
 		}
 		if hasVal {
 			if strVal, isStr := rawVal.(string); isStr {
-				return this.unmarshalCSVSlice(strVal, field.Type, target)
+				rawVal = splitCSVElements(strVal)
 			}
 		}
 	}

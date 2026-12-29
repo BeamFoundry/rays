@@ -2,6 +2,7 @@ package config
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"io/fs"
 	"reflect"
@@ -124,6 +125,9 @@ func walkConfigFS(fsys fs.FS, pattern *regexp.Regexp, onFile func(path, profile 
 		return onFile(path, m[1], data)
 	})
 	if err != nil {
+		if langErr, ok := errors.AsType[Error](err); ok {
+			return langErr
+		}
 		return NewErrorFrom(err)
 	}
 	return nil

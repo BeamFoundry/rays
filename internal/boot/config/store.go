@@ -212,14 +212,14 @@ func (this *configStore) setActiveProfiles(profiles []string) Error {
 	})
 }
 
-// resolveActiveProfilesFromConfig resolves active profiles from an override for
-// "rays.profiles.active" or, if no override is registered, from the merged base configuration map.
-func (this *configStore) resolveActiveProfilesFromConfig(overrides *overrideStore, converter valueConverter) []string {
+// resolveActiveProfilesFromMap resolves active profiles from an override for
+// "rays.profiles.active" or, if no override is registered, from the provided base map.
+func resolveActiveProfilesFromMap(root map[string]any, overrides *overrideStore, converter valueConverter) []string {
 	segments := []string{activeProfilesRootKey, activeProfilesSectionKey, activeProfilesLeafKey}
 	var raw string
 	if o, ok := overrides.resolveForSegments(segments, nil); ok {
 		raw = o
-	} else if v, _, err := this.resolveValueBySegments(segments, activeProfilesConfigPath); err == nil {
+	} else if v, _, err := resolveValueInMap(root, segments, activeProfilesConfigPath); err == nil {
 		if converted, convErr := converter.convert(v, reflect.TypeFor[string]()); convErr == nil {
 			raw = converted.String()
 		}
@@ -306,9 +306,9 @@ func (this *configStore) initConfig(overrides *overrideStore, converter valueCon
 		}
 	}
 
-	// 4. Base application config: programmatic + duplicated base, then per-FS base ops.
-	merged.Merge(NewHashMapFor(deepCloneMap(this.config.Map())))
+	// 4. Base application config: duplicated defaults, then programmatic LoadConfig*, then per-FS base ops.
 	merged.Merge(dupBase)
+	merged.Merge(NewHashMapFor(deepCloneMap(this.config.Map())))
 
 	profileOps := map[string][]layerOp{}
 	for _, fsys := range this.configFS {
@@ -334,23 +334,24 @@ func (this *configStore) initConfig(overrides *overrideStore, converter valueCon
 		}
 	}
 
-	// 5. Resolve active profiles from merged base config when not explicitly set.
-	this.result = merged
-	if len(this.profiles) == 0 {
-		if activeProfiles := this.resolveActiveProfilesFromConfig(overrides, converter); len(activeProfiles) > 0 {
-			this.profiles = activeProfiles
-			this.profilesFromConfig = true
-			this.state.getLogger().Debug("Config::Activating profiles from rays.profiles.active", "profiles", activeProfiles)
+	// 5. Stage active profiles from merged base config when not explicitly set.
+	activeProfiles := this.profiles
+	derivedFromConfig := this.profilesFromConfig
+	if len(activeProfiles) == 0 {
+		if resolved := resolveActiveProfilesFromMap(mergedRoot, overrides, converter); len(resolved) > 0 {
+			activeProfiles = resolved
+			derivedFromConfig = true
+			this.state.getLogger().Debug("Config::Activating profiles from rays.profiles.active", "profiles", resolved)
 		}
 	}
 
-	// 6. Merge active profiles in declaration order (programmatic + duplicated, then per-FS ops).
-	for _, profile := range this.profiles {
-		if progProf, ok := this.profileConfig.Get(profile).Get(); ok {
-			this.result.Merge(NewHashMapFor(deepCloneMap(progProf.Map())))
-		}
+	// 6. Merge active profiles in declaration order (duplicated defaults, programmatic, then per-FS ops).
+	for _, profile := range activeProfiles {
 		if dupProf, ok := dupProfiles[profile]; ok {
-			this.result.Merge(dupProf)
+			merged.Merge(dupProf)
+		}
+		if progProf, ok := this.profileConfig.Get(profile).Get(); ok {
+			merged.Merge(NewHashMapFor(deepCloneMap(progProf.Map())))
 		}
 		for _, op := range profileOps[profile] {
 			if err := applyProfileLayerOp(mergedRoot, op); err != nil {
@@ -359,6 +360,10 @@ func (this *configStore) initConfig(overrides *overrideStore, converter valueCon
 		}
 	}
 
+	// 7. Commit staged result and derived profiles only after all profile operations succeed.
+	this.result = merged
+	this.profiles = activeProfiles
+	this.profilesFromConfig = derivedFromConfig
 	this.state.getLogger().Debug("Config::Post-Initialize", "config", this.result)
 	this.state.markInitialized()
 	return nil
@@ -367,7 +372,13 @@ func (this *configStore) initConfig(overrides *overrideStore, converter valueCon
 // resolveValueBySegments traverses active configuration maps and slices along segments,
 // returning the resolved value and recording every segment position that indexed a slice.
 func (this *configStore) resolveValueBySegments(segments []string, fullKey string) (val any, sliceIndices map[int]int, err Error) {
-	cur := any(this.activeConfig().Map())
+	return resolveValueInMap(this.activeConfig().Map(), segments, fullKey)
+}
+
+// resolveValueInMap traverses root maps and slices along segments,
+// returning the resolved value and recording every segment position that indexed a slice.
+func resolveValueInMap(root map[string]any, segments []string, fullKey string) (val any, sliceIndices map[int]int, err Error) {
+	cur := any(root)
 	sliceIndices = map[int]int{}
 	prevSeg := ""
 	for i, seg := range segments {

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"reflect"
 	"slices"
 	"strings"
 
@@ -253,36 +254,61 @@ func applySliceIndex(target *overrideStore, idx *sliceOverrideIndex, elemIdx int
 	}
 }
 
-// findMapKeyCaseInsensitive finds an existing key in m matching seg. Exact-case matches win first;
-// otherwise case-insensitive matches are resolved deterministically by choosing the lexicographically
-// smallest key.
-func findMapKeyCaseInsensitive(m map[string]any, seg string) (string, bool) {
-	if _, ok := m[seg]; ok {
-		return seg, true
-	}
-	matched := ""
-	found := false
-	for k := range m {
-		if strings.EqualFold(k, seg) && (!found || k < matched) {
-			matched = k
-			found = true
-		}
-	}
-	return matched, found
-}
-
 type activeProfilesPolicy uint8
 
 const (
 	keepActiveProfiles activeProfilesPolicy = iota
 	omitActiveProfiles
+
+	// maxPropertySliceLen bounds slice growth from flat property indices to prevent
+	// integer overflow and unbounded memory allocation.
+	maxPropertySliceLen = 1 << 16
 )
+
+// propertyApplier maintains per-map case-fold indices while applying a batch of property entries
+// so repeated writes to large maps run in O(1) amortized time per key while preserving exact-case
+// priority and deterministic lexicographical tie-breaking.
+type propertyApplier struct {
+	foldCache map[uintptr]map[string]string
+}
+
+func (this *propertyApplier) foldIndexFor(m map[string]any) map[string]string {
+	ptr := reflect.ValueOf(m).Pointer()
+	if idx, ok := this.foldCache[ptr]; ok {
+		return idx
+	}
+	idx := make(map[string]string, len(m))
+	for k := range m {
+		lower := strings.ToLower(k)
+		if prev, exists := idx[lower]; !exists || k < prev {
+			idx[lower] = k
+		}
+	}
+	this.foldCache[ptr] = idx
+	return idx
+}
+
+func (this *propertyApplier) resolveMapKey(m map[string]any, seg string) string {
+	if _, ok := m[seg]; ok {
+		return seg
+	}
+	idx := this.foldIndexFor(m)
+	lower := strings.ToLower(seg)
+	if existing, ok := idx[lower]; ok {
+		return existing
+	}
+	idx[lower] = seg
+	return seg
+}
 
 // applyProperties applies ordered key-value entries directly onto root using the shared path rules:
 // existing map keys are matched case-insensitively and replaced in place, existing slices are indexed
 // and extended as needed, new keys are created with their declared casing (and attached [N] brackets
 // create slices), and structural conflicts return an InvalidTypeKeyError.
 func applyProperties(root map[string]any, entries []KeyValueEntry[string, string], policy activeProfilesPolicy) Error {
+	applier := &propertyApplier{
+		foldCache: map[uintptr]map[string]string{},
+	}
 	for _, entry := range entries {
 		fullKey := entry.Key()
 		segs, err := parsePathSegments(fullKey)
@@ -292,7 +318,7 @@ func applyProperties(root map[string]any, entries []KeyValueEntry[string, string
 		if policy == omitActiveProfiles && isActiveProfilesSegments(segs) {
 			continue
 		}
-		if _, err := setPropertyAt(root, segs, 0, entry.Value(), fullKey); err != nil {
+		if _, err := applier.setPropertyAt(root, segs, 0, entry.Value(), fullKey); err != nil {
 			return err
 		}
 	}
@@ -315,19 +341,19 @@ func newChildContainer(next pathSegment) any {
 	return map[string]any{}
 }
 
-func setPropertyAt(node any, segs []pathSegment, idx int, value, fullKey string) (any, Error) {
+func (this *propertyApplier) setPropertyAt(node any, segs []pathSegment, idx int, value, fullKey string) (any, Error) {
 	seg := segs[idx]
 	isLast := idx == len(segs)-1
 
 	switch container := node.(type) {
 	case map[string]any:
+		if container == nil {
+			container = map[string]any{}
+		}
 		if seg.indexBracket {
 			return nil, NewInvalidTypeKeyError(seg.value, fullKey)
 		}
-		targetKey := seg.value
-		if existingKey, ok := findMapKeyCaseInsensitive(container, seg.value); ok {
-			targetKey = existingKey
-		}
+		targetKey := this.resolveMapKey(container, seg.value)
 		if isLast {
 			if existing, exists := container[targetKey]; exists && isContainerValue(existing) {
 				return nil, NewInvalidTypeKeyError(seg.value, fullKey)
@@ -339,7 +365,7 @@ func setPropertyAt(node any, segs []pathSegment, idx int, value, fullKey string)
 		if !exists || child == nil {
 			child = newChildContainer(segs[idx+1])
 		}
-		updated, err := setPropertyAt(child, segs, idx+1, value, fullKey)
+		updated, err := this.setPropertyAt(child, segs, idx+1, value, fullKey)
 		if err != nil {
 			return nil, err
 		}
@@ -352,6 +378,9 @@ func setPropertyAt(node any, segs []pathSegment, idx int, value, fullKey string)
 			return nil, NewInvalidTypeKeyError(seg.value, fullKey)
 		}
 		if sliceIdx >= len(container) {
+			if sliceIdx >= maxPropertySliceLen {
+				return nil, NewInvalidPathError(fullKey)
+			}
 			grown := make([]any, sliceIdx+1)
 			copy(grown, container)
 			container = grown
@@ -367,7 +396,7 @@ func setPropertyAt(node any, segs []pathSegment, idx int, value, fullKey string)
 		if child == nil {
 			child = newChildContainer(segs[idx+1])
 		}
-		updated, err := setPropertyAt(child, segs, idx+1, value, fullKey)
+		updated, err := this.setPropertyAt(child, segs, idx+1, value, fullKey)
 		if err != nil {
 			return nil, err
 		}

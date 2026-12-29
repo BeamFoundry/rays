@@ -11,10 +11,12 @@ import (
 // Exported for internal package tests.
 var (
 	GetConfigLogger = func(c *Config) *logger.Logger {
+		c.ensureReady()
 		return c.state.getLogger()
 	}
 	GetConfigValidator = func(c *Config) i18n.MessageSourceValidator {
-		return c.ensureValidator().get()
+		c.ensureReady()
+		return c.validator.get()
 	}
 	DeepCloneMap   = deepCloneMap
 	DeepCloneSlice = deepCloneSlice
@@ -22,6 +24,7 @@ var (
 		return valueConverter{}.convert(value, t)
 	}
 	Validate = func(c *Config, obj any) Error {
-		return c.ensureValidator().validate(obj)
+		c.ensureReady()
+		return c.validator.validate(obj)
 	}
 )

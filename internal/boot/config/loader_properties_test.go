@@ -1,6 +1,7 @@
 package config_test
 
 import (
+	"bytes"
 	"fmt"
 	"io/fs"
 	"regexp"
@@ -518,5 +519,183 @@ var _ = Describe("PropertiesConfigFSLoader and Layer Precedence", func() {
 		_, scalarSubErr := c.GetSubConfig("favorites.books[1].title.nested")
 		Expect(scalarSubErr).To(HaveOccurred())
 		Expect(scalarSubErr.Name()).To(Equal("InvalidTypeKeyError"))
+	})
+
+	It("supports zero-value Config facade calls safely while preserving component instances", func() {
+		var zero config.Config
+		Expect(zero.ActiveProfiles()).To(BeEmpty())
+
+		v1 := config.GetConfigValidator(&zero)
+		l1 := config.GetConfigLogger(&zero)
+
+		Expect(zero.AddConfigFS(fstest.MapFS{
+			"app.properties": &fstest.MapFile{Data: []byte("app.name = zero-init\n")},
+		})).NotTo(HaveOccurred())
+		Expect(zero.InitConfig()).NotTo(HaveOccurred())
+		Expect(zero.GetConfigValue("app.name")).To(Equal("zero-init"))
+
+		type ExportedTarget struct {
+			Name string
+		}
+		sub, err := zero.GetMapSubConfig("app")
+		Expect(err).NotTo(HaveOccurred())
+		target := &ExportedTarget{}
+		Expect(sub.UnmarshalExported(target)).NotTo(HaveOccurred())
+		Expect(target.Name).To(Equal("zero-init"))
+
+		zero.Clear()
+		Expect(config.GetConfigValidator(&zero)).To(BeIdenticalTo(v1))
+		Expect(config.GetConfigLogger(&zero)).To(BeIdenticalTo(l1))
+	})
+
+	It("allocates typed-nil maps inside slices and rejects overflowing or excessive slice indices", func() {
+		c := config.NewConfigFor(map[string]any{
+			"a": []any{map[string]any(nil)},
+		})
+		Expect(c.AddConfigFS(fstest.MapFS{
+			"app.properties": &fstest.MapFile{Data: []byte("a[0].name = ok\n")},
+		})).NotTo(HaveOccurred())
+		Expect(c.InitConfig()).NotTo(HaveOccurred())
+		Expect(c.GetConfigValue("a[0].name")).To(Equal("ok"))
+
+		for _, huge := range []string{"a[9223372036854775807]=bad\n", "a[70000]=bad\n"} {
+			cHuge := config.NewConfig()
+			Expect(cHuge.AddConfigFS(fstest.MapFS{
+				"app.properties": &fstest.MapFile{Data: []byte(huge)},
+			})).NotTo(HaveOccurred())
+			err := cHuge.InitConfig()
+			Expect(err).To(HaveOccurred(), huge)
+			Expect(err.Name()).To(Equal("InvalidPathError"), huge)
+		}
+	})
+
+	It("decodes Unicode surrogate pairs and brackets escaped non-word key segments in .properties", func() {
+		fsys := fstest.MapFS{
+			"app.properties": &fstest.MapFile{
+				Data: []byte(strings.Join([]string{
+					`app.emoji = \uD83D\uDE00`,
+					`app.lone = \uD83D\u0041`,
+					`my\ key = space-val`,
+					`my\:key = colon-val`,
+					`my\=key = eq-val`,
+					`my\ list[0].label = nested-ok`,
+				}, "\n")),
+			},
+		}
+
+		c := config.NewConfig()
+		Expect(c.AddConfigFS(fsys)).NotTo(HaveOccurred())
+		Expect(c.InitConfig()).NotTo(HaveOccurred())
+
+		Expect(c.GetConfigValue("app.emoji")).To(Equal("😀"))
+		Expect(c.GetConfigValue("app.lone")).To(Equal("\uFFFDA"))
+		Expect(c.GetConfigValue("[my key]")).To(Equal("space-val"))
+		Expect(c.GetConfigValue("[my:key]")).To(Equal("colon-val"))
+		Expect(c.GetConfigValue("[my=key]")).To(Equal("eq-val"))
+		Expect(c.GetConfigValue("[my list][0].label")).To(Equal("nested-ok"))
+	})
+
+	It("handles large flat .properties maps efficiently with O(N) case-fold indexing", func() {
+		var b bytes.Buffer
+		for i := range 2000 {
+			fmt.Fprintf(&b, "flat.key_%d = val_%d\n", i, i)
+		}
+		b.WriteString("flat.KEY_42 = updated_42\n")
+
+		c := config.NewConfig()
+		Expect(c.AddConfigFS(fstest.MapFS{
+			"app.properties": &fstest.MapFile{Data: b.Bytes()},
+		})).NotTo(HaveOccurred())
+		Expect(c.InitConfig()).NotTo(HaveOccurred())
+
+		Expect(c.GetConfigValue("flat.key_0")).To(Equal("val_0"))
+		Expect(c.GetConfigValue("flat.key_42")).To(Equal("updated_42"))
+		Expect(c.GetConfigValue("flat.key_1999")).To(Equal("val_1999"))
+	})
+
+	It("rolls back result and derived profiles when a profile operation fails so retries succeed", func() {
+		fsys := fstest.MapFS{
+			"app.properties": &fstest.MapFile{
+				Data: []byte("rays.profiles.active = dev\na = scalar\n"),
+			},
+			"app-dev.properties": &fstest.MapFile{
+				Data: []byte("name = dev\na.b = conflict\n"),
+			},
+			"app-prod.properties": &fstest.MapFile{
+				Data: []byte("name = prod\n"),
+			},
+		}
+
+		c := config.NewConfig()
+		Expect(c.AddConfigFS(fsys)).NotTo(HaveOccurred())
+		Expect(c.InitConfig()).To(HaveOccurred())
+
+		// Partial profile data and derived profile must not leak after failure
+		Expect(c.ActiveProfiles()).To(BeEmpty())
+		_, nameErr := c.GetConfigValue("name")
+		Expect(nameErr).To(HaveOccurred())
+
+		// Overriding rays.profiles.active and retrying succeeds without requiring Clear()
+		Expect(c.AddOverride("rays.profiles.active", "prod")).NotTo(HaveOccurred())
+		Expect(c.InitConfig()).NotTo(HaveOccurred())
+		Expect(c.ActiveProfiles()).To(Equal([]string{"prod"}))
+		Expect(c.GetConfigValue("name")).To(Equal("prod"))
+	})
+
+	It("applies indexed overrides to CSV-backed scalar slices and rejects invalid whole-slice CSV overrides", func() {
+		type SliceCfg struct {
+			nums []int
+		}
+
+		c := config.NewConfigFor(map[string]any{
+			"app": map[string]any{
+				"nums": "bad, 2",
+			},
+		})
+		Expect(c.AddOverride("app.nums.0", "1")).NotTo(HaveOccurred())
+		Expect(c.InitConfig()).NotTo(HaveOccurred())
+
+		sub, err := c.GetMapSubConfig("app")
+		Expect(err).NotTo(HaveOccurred())
+		cfg := &SliceCfg{}
+		Expect(sub.Unmarshal(cfg)).NotTo(HaveOccurred())
+		Expect(cfg.nums).To(Equal([]int{1, 2}))
+
+		// Whole-slice override conversion failure returns an error
+		cBadOv := config.NewConfigFor(map[string]any{
+			"app": map[string]any{
+				"nums": []any{1, 2},
+			},
+		})
+		Expect(cBadOv.AddOverride("app.nums", "1, nope")).NotTo(HaveOccurred())
+		Expect(cBadOv.InitConfig()).NotTo(HaveOccurred())
+		subBad, err := cBadOv.GetMapSubConfig("app")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(subBad.Unmarshal(&SliceCfg{})).To(HaveOccurred())
+	})
+
+	It("lets programmatic LoadConfig and LoadConfigForProfile override duplicated defaults", func() {
+		c := config.NewConfig()
+		Expect(c.LoadDefaultConfig(map[string]any{
+			"defaults": map[string]any{
+				"value": "default",
+				"only":  "from-default",
+			},
+		})).NotTo(HaveOccurred())
+		Expect(c.CopyDefaultConfig("defaults", "app")).NotTo(HaveOccurred())
+		Expect(c.CopyDefaultConfigForProfile("defaults", "prof", "dev")).NotTo(HaveOccurred())
+		Expect(c.LoadConfig(map[string]any{
+			"app": map[string]any{"value": "explicit-base"},
+		})).NotTo(HaveOccurred())
+		Expect(c.LoadConfigForProfile(map[string]any{
+			"prof": map[string]any{"value": "explicit-profile"},
+		}, "dev")).NotTo(HaveOccurred())
+		Expect(c.SetActiveProfiles([]string{"dev"})).NotTo(HaveOccurred())
+		Expect(c.InitConfig()).NotTo(HaveOccurred())
+
+		Expect(c.GetConfigValue("app.value")).To(Equal("explicit-base"))
+		Expect(c.GetConfigValue("app.only")).To(Equal("from-default"))
+		Expect(c.GetConfigValue("prof.value")).To(Equal("explicit-profile"))
+		Expect(c.GetConfigValue("prof.only")).To(Equal("from-default"))
 	})
 })

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	. "github.com/BeamFoundry/rays/pkg/core"
@@ -102,6 +103,18 @@ func joinLogicalLines(text string) []string {
 	return logical
 }
 
+func parseHexRune4(s string, start int) (rune, error) {
+	if start+4 > len(s) {
+		return 0, fmt.Errorf("incomplete unicode escape %q", s[start-2:])
+	}
+	hexStr := s[start : start+4]
+	code, parseErr := strconv.ParseUint(hexStr, 16, 16)
+	if parseErr != nil {
+		return 0, fmt.Errorf("invalid unicode escape \\u%s: %w", hexStr, parseErr)
+	}
+	return rune(code), nil
+}
+
 func decodePropertyEscape(s string, backslashIdx int) (r rune, nextIdx int, err error) {
 	ch := s[backslashIdx+1]
 	switch ch {
@@ -114,29 +127,35 @@ func decodePropertyEscape(s string, backslashIdx int) (r rune, nextIdx int, err 
 	case 'f':
 		return '\f', backslashIdx + 2, nil
 	case 'u':
-		if backslashIdx+6 > len(s) {
-			return 0, 0, fmt.Errorf("incomplete unicode escape %q", s[backslashIdx:])
-		}
-		hexStr := s[backslashIdx+2 : backslashIdx+6]
-		code, parseErr := strconv.ParseUint(hexStr, 16, 16)
+		r1, parseErr := parseHexRune4(s, backslashIdx+2)
 		if parseErr != nil {
-			return 0, 0, fmt.Errorf("invalid unicode escape \\u%s: %w", hexStr, parseErr)
+			return 0, 0, parseErr
 		}
-		return rune(code), backslashIdx + 6, nil
+		next := backslashIdx + 6
+		if r1 >= 0xD800 && r1 <= 0xDBFF && next+6 <= len(s) && s[next] == '\\' && s[next+1] == 'u' {
+			if r2, err2 := parseHexRune4(s, next+2); err2 == nil && r2 >= 0xDC00 && r2 <= 0xDFFF {
+				return utf16.DecodeRune(r1, r2), next + 6, nil
+			}
+		}
+		return r1, next, nil
 	default:
 		decoded, size := utf8.DecodeRuneInString(s[backslashIdx+1:])
 		return decoded, backslashIdx + 1 + size, nil
 	}
 }
 
+func isWordRune(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_'
+}
+
 func parsePropertyLine(line string) (KeyValueEntry[string, string], error) {
 	var keyOut bytes.Buffer
 	var curSeg bytes.Buffer
-	curHasEscapedDot := false
+	curNeedsBracket := false
 	inBracket := false
 
 	flushSeg := func() {
-		if curHasEscapedDot {
+		if curNeedsBracket {
 			keyOut.WriteByte('[')
 			keyOut.WriteString(curSeg.String())
 			keyOut.WriteByte(']')
@@ -144,7 +163,7 @@ func parsePropertyLine(line string) (KeyValueEntry[string, string], error) {
 			keyOut.WriteString(curSeg.String())
 		}
 		curSeg.Reset()
-		curHasEscapedDot = false
+		curNeedsBracket = false
 	}
 
 	i := 0
@@ -158,8 +177,8 @@ func parsePropertyLine(line string) (KeyValueEntry[string, string], error) {
 			if err != nil {
 				return nil, err
 			}
-			if decoded == '.' && !inBracket {
-				curHasEscapedDot = true
+			if !inBracket && !isWordRune(decoded) {
+				curNeedsBracket = true
 			}
 			curSeg.WriteRune(decoded)
 			i = nextIdx
@@ -172,7 +191,7 @@ func parsePropertyLine(line string) (KeyValueEntry[string, string], error) {
 			continue
 		}
 		if ch == '[' && !inBracket {
-			if curHasEscapedDot {
+			if curNeedsBracket {
 				flushSeg()
 			}
 			inBracket = true
