@@ -1,0 +1,340 @@
+package config_test
+
+import (
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+
+	"github.com/BeamFoundry/rays/internal/boot/config"
+)
+
+type mutualAlpha struct {
+	beta *mutualBeta
+	name string `validate:"required"`
+}
+
+type mutualBeta struct {
+	alpha *mutualAlpha
+	score int `validate:"gt=0"`
+}
+
+type mutualWrapper struct {
+	root *mutualAlpha
+	book Book
+}
+
+type selfRefSlice []selfRefSlice
+
+type selfRefMap map[string]selfRefMap
+
+var _ = Describe("Recursive struct validation", func() {
+	It("unmarshals and validates the #75 reproduction struct with a nil self-referential pointer", func() {
+		type Node struct {
+			next *Node
+		}
+
+		cfg := config.NewConfig()
+		Expect(cfg.InitConfig()).NotTo(HaveOccurred())
+		node := &Node{}
+		Expect(cfg.Unmarshal(node)).NotTo(HaveOccurred())
+		Expect(node.next).To(BeNil())
+	})
+
+	It("validates finite pointer-recursive structs and reports localized nested field errors", func() {
+		type Node struct {
+			next *Node
+			name string `validate:"required"`
+		}
+
+		// Valid multi-level chain
+		cValid := config.NewConfigFor(map[string]any{
+			"name": "root",
+			"next": map[string]any{
+				"name": "child",
+				"next": map[string]any{
+					"name": "leaf",
+				},
+			},
+		})
+		Expect(cValid.InitConfig()).NotTo(HaveOccurred())
+		root := &Node{}
+		Expect(cValid.Unmarshal(root)).NotTo(HaveOccurred())
+		Expect(root.name).To(Equal("root"))
+		Expect(root.next.name).To(Equal("child"))
+		Expect(root.next.next.name).To(Equal("leaf"))
+
+		// Failing validation on nested child field reports original private field name
+		cInvalid := config.NewConfigFor(map[string]any{
+			"name": "root",
+			"next": map[string]any{
+				"name": "",
+			},
+		})
+		Expect(cInvalid.InitConfig()).NotTo(HaveOccurred())
+		err := cInvalid.Unmarshal(&Node{})
+		Expect(err).To(HaveOccurred())
+		Expect(err.Name()).To(Equal("ValidationError"))
+		Expect(err.Error()).To(ContainSubstring("name"))
+	})
+
+	It("enforces required and omitempty tags on nil recursive pointers", func() {
+		type RequiredNode struct {
+			next *RequiredNode `validate:"required"`
+		}
+		type OptionalNode struct {
+			next *OptionalNode `validate:"omitempty"`
+		}
+
+		cfg := config.NewConfig()
+		Expect(cfg.InitConfig()).NotTo(HaveOccurred())
+
+		reqNode := &RequiredNode{}
+		err := cfg.Unmarshal(reqNode)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Name()).To(Equal("ValidationError"))
+		Expect(err.Error()).To(ContainSubstring("next"))
+		Expect(reqNode.next).To(BeNil())
+
+		optNode := &OptionalNode{}
+		Expect(cfg.Unmarshal(optNode)).NotTo(HaveOccurred())
+		Expect(optNode.next).To(BeNil())
+	})
+
+	It("validates mutually recursive structs and non-recursive wrappers referencing cyclic types", func() {
+		w := &mutualWrapper{
+			book: Book{pages: 10},
+			root: &mutualAlpha{
+				name: "a1",
+				beta: &mutualBeta{
+					score: 5,
+					alpha: &mutualAlpha{name: "a2"},
+				},
+			},
+		}
+		Expect(config.Validate(config.NewConfig(), w)).NotTo(HaveOccurred())
+
+		wInvalid := &mutualWrapper{
+			book: Book{pages: 10},
+			root: &mutualAlpha{
+				name: "a1",
+				beta: &mutualBeta{score: 0},
+			},
+		}
+		err := config.Validate(config.NewConfig(), wInvalid)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Name()).To(Equal("ValidationError"))
+		Expect(err.Error()).To(ContainSubstring("score"))
+	})
+
+	It("validates recursive slices with heterogeneous depths and nil pointer elements", func() {
+		type Tree struct {
+			name     string `validate:"required"`
+			children []Tree `validate:"dive"`
+		}
+
+		cValid := config.NewConfigFor(map[string]any{
+			"name": "root",
+			"children": []any{
+				map[string]any{"name": "leaf"},
+				map[string]any{
+					"name": "branch",
+					"children": []any{
+						map[string]any{"name": "grandchild"},
+					},
+				},
+			},
+		})
+		Expect(cValid.InitConfig()).NotTo(HaveOccurred())
+		tree := &Tree{}
+		Expect(cValid.Unmarshal(tree)).NotTo(HaveOccurred())
+		Expect(tree.name).To(Equal("root"))
+		Expect(tree.children).To(HaveLen(2))
+
+		// Empty and nil recursive slices respect required/gt=0 tags
+		type RequiredTree struct {
+			children []RequiredTree `validate:"required,gt=0,dive"`
+		}
+		cfg := config.NewConfig()
+		Expect(cfg.InitConfig()).NotTo(HaveOccurred())
+		Expect(cfg.Unmarshal(&RequiredTree{})).To(HaveOccurred())
+		Expect(config.Validate(cfg, &RequiredTree{children: []RequiredTree{}})).To(HaveOccurred())
+
+		// Slice of recursive pointers with dive,required rejects nil element; dive,omitempty allows it
+		type ReqPtrTree struct {
+			children []*ReqPtrTree `validate:"dive,required"`
+		}
+		type OptPtrTree struct {
+			name     string        `validate:"required"`
+			children []*OptPtrTree `validate:"dive,omitempty"`
+		}
+
+		validLeaf := &OptPtrTree{name: "leaf"}
+		Expect(config.Validate(cfg, &OptPtrTree{name: "root", children: []*OptPtrTree{validLeaf, nil}})).NotTo(HaveOccurred())
+
+		reqWithNil := &ReqPtrTree{children: []*ReqPtrTree{{}, nil}}
+		err := config.Validate(cfg, reqWithNil)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Name()).To(Equal("ValidationError"))
+	})
+
+	It("validates recursive maps including cyclic map values and cyclic map keys", func() {
+		type MapTree struct {
+			children map[string]MapTree `validate:"dive"`
+			name     string             `validate:"required"`
+		}
+
+		cValid := config.NewConfigFor(map[string]any{
+			"name": "root",
+			"children": map[string]any{
+				"first": map[string]any{"name": "one"},
+				"second": map[string]any{
+					"name": "two",
+					"children": map[string]any{
+						"nested": map[string]any{"name": "three"},
+					},
+				},
+			},
+		})
+		Expect(cValid.InitConfig()).NotTo(HaveOccurred())
+		Expect(cValid.Unmarshal(&MapTree{})).NotTo(HaveOccurred())
+
+		// Nil and empty recursive maps
+		cfg := config.NewConfig()
+		Expect(cfg.InitConfig()).NotTo(HaveOccurred())
+		Expect(config.Validate(cfg, &MapTree{name: "nil-children"})).NotTo(HaveOccurred())
+		Expect(config.Validate(cfg, &MapTree{name: "empty-children", children: map[string]MapTree{}})).NotTo(HaveOccurred())
+
+		// Pointer-valued recursive map
+		type PtrMapTree struct {
+			children map[string]*PtrMapTree
+			name     string
+		}
+		Expect(config.Validate(cfg, &PtrMapTree{
+			name: "root",
+			children: map[string]*PtrMapTree{
+				"a": {name: "child"},
+				"b": nil,
+			},
+		})).NotTo(HaveOccurred())
+
+		// Map with cyclic key type
+		type KeyNode struct {
+			byKey map[*KeyNode]string
+		}
+		k := &KeyNode{}
+		root := &KeyNode{byKey: map[*KeyNode]string{k: "value"}}
+		Expect(config.Validate(cfg, root)).NotTo(HaveOccurred())
+	})
+
+	It("allows non-cyclic DAGs with shared pointers without false cycle errors", func() {
+		type DAGNode struct {
+			left  *DAGNode
+			right *DAGNode
+			value int `validate:"gt=0"`
+		}
+
+		cfg := config.NewConfig()
+		sharedLeaf := &DAGNode{value: 42}
+		root := &DAGNode{left: sharedLeaf, right: sharedLeaf, value: 1}
+		Expect(config.Validate(cfg, root)).NotTo(HaveOccurred())
+
+		badLeaf := &DAGNode{value: 0}
+		badRoot := &DAGNode{left: badLeaf, right: badLeaf, value: 1}
+		err := config.Validate(cfg, badRoot)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Name()).To(Equal("ValidationError"))
+		Expect(err.Error()).To(ContainSubstring("value"))
+	})
+
+	It("rejects runtime cycles across pointers, slices, and maps with a configError", func() {
+		cfg := config.NewConfig()
+
+		// Direct pointer cycle
+		type Node struct {
+			next *Node
+		}
+		self := &Node{}
+		self.next = self
+		err := config.Validate(cfg, self)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Name()).To(Equal("configError"))
+
+		// Indirect pointer cycle
+		a := &Node{}
+		b := &Node{next: a}
+		a.next = b
+		err = config.Validate(cfg, a)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Name()).To(Equal("configError"))
+
+		// Slice-of-pointer cycle
+		type SliceNode struct {
+			children []*SliceNode
+		}
+		sNode := &SliceNode{}
+		sNode.children = []*SliceNode{sNode}
+		err = config.Validate(cfg, sNode)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Name()).To(Equal("configError"))
+
+		// Map-of-pointer cycle (value side)
+		type MapNode struct {
+			byName map[string]*MapNode
+		}
+		mNode := &MapNode{byName: map[string]*MapNode{}}
+		mNode.byName["self"] = mNode
+		err = config.Validate(cfg, mNode)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Name()).To(Equal("configError"))
+
+		// Map-of-pointer cycle (key side)
+		type MapKeyNode struct {
+			byKey map[*MapKeyNode]string
+		}
+		mkNode := &MapKeyNode{byKey: map[*MapKeyNode]string{}}
+		mkNode.byKey[mkNode] = "self"
+		err = config.Validate(cfg, mkNode)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Name()).To(Equal("configError"))
+
+		// Self-referential slice type (type S []S)
+		type SliceHolder struct {
+			s selfRefSlice
+		}
+		ss := make(selfRefSlice, 1)
+		ss[0] = ss
+		err = config.Validate(cfg, &SliceHolder{s: ss})
+		Expect(err).To(HaveOccurred())
+		Expect(err.Name()).To(Equal("configError"))
+
+		// Self-referential map type (type M map[string]M)
+		type MapHolder struct {
+			m selfRefMap
+		}
+		sm := selfRefMap{}
+		sm["self"] = sm
+		err = config.Validate(cfg, &MapHolder{m: sm})
+		Expect(err).To(HaveOccurred())
+		Expect(err.Name()).To(Equal("configError"))
+	})
+
+	It("handles non-addressable cyclic struct values inside maps", func() {
+		type Holder struct {
+			m selfRefMap
+		}
+		sm := selfRefMap{"leaf": selfRefMap{}}
+		Expect(config.Validate(config.NewConfig(), &Holder{m: sm})).NotTo(HaveOccurred())
+
+		type Entry struct {
+			next *Entry
+			val  int `validate:"gt=0"`
+		}
+		type Container struct {
+			entries map[string]Entry
+		}
+		Expect(config.Validate(config.NewConfig(), &Container{
+			entries: map[string]Entry{
+				"one": {val: 1, next: &Entry{val: 2}},
+			},
+		})).NotTo(HaveOccurred())
+	})
+})
