@@ -20,8 +20,19 @@ import (
 // leaf shadow types so cyclic reflect.Types always have O(1) size.
 var placeholderType = reflect.TypeFor[struct{}]()
 
+// leafPtrSentinel is a non-zero-sized sentinel struct used as the target of non-struct
+// cyclic pointer map keys so nil keys stay nil and distinct non-nil keys never coalesce.
+type leafPtrSentinel struct {
+	Addr uintptr
+}
+
+var (
+	leafPtrSentinelType    = reflect.TypeFor[leafPtrSentinel]()
+	leafPtrSentinelPtrType = reflect.PointerTo(leafPtrSentinelType)
+)
+
 // leafKeySentinel is a comparable fixed-size map key preserving exact Go key equality
-// for cyclic map keys (including cyclic structs, non-struct cyclic pointers, and terminal maps).
+// for cyclic keys inside tag-free terminal maps.
 type leafKeySentinel struct {
 	ID uint64
 }
@@ -661,10 +672,10 @@ func (this *proxyContext) leafType(t reflect.Type, opts leafOptions) reflect.Typ
 	}
 }
 
-// leafMapKeyType resolves the leaf key type for a cyclic map. Pointer-to-struct keys reuse
-// the same *leafStructType as sibling fields so cross-field tags such as eqfield match,
-// while other cyclic keys (cyclic structs and non-struct cyclic pointers) use leafKeySentinelType
-// so distinct keys never coalesce. Map keys are always tag-free because validator/v10 stops at endkeys.
+// leafMapKeyType resolves the leaf key type for a cyclic map. Struct and pointer-to-struct
+// keys reuse leafStructType so zero-value required checks and cross-field tags such as eqfield
+// match sibling fields, while non-struct cyclic pointers use leafPtrSentinelPtrType so nil
+// keys stay nil and distinct non-nil keys never coalesce.
 func (this *proxyContext) leafMapKeyType(t reflect.Type) reflect.Type {
 	if !this.isCyclic(t) {
 		return this.proxyNoTagType(t)
@@ -672,7 +683,10 @@ func (this *proxyContext) leafMapKeyType(t reflect.Type) reflect.Type {
 	if t.Kind() == reflect.Pointer && t.Elem().Kind() == reflect.Struct {
 		return reflect.PointerTo(this.leafStructType(t.Elem()))
 	}
-	return leafKeySentinelType
+	if t.Kind() == reflect.Pointer {
+		return leafPtrSentinelPtrType
+	}
+	return this.leafStructType(t)
 }
 
 // leafElemType returns the depth-0 leaf type for a struct or pointer-to-struct element
@@ -799,9 +813,15 @@ func (this *proxyContext) fillLeaf(v reflect.Value, targetType reflect.Type) ref
 		if existing, ok := this.shadowPtrs[pk]; ok {
 			return existing
 		}
-		elem := this.fillLeaf(v.Elem(), targetType.Elem())
-		ptr := reflect.New(targetType.Elem())
-		ptr.Elem().Set(elem)
+		var ptr reflect.Value
+		if targetType == leafPtrSentinelPtrType {
+			ptr = reflect.New(leafPtrSentinelType)
+			ptr.Elem().Field(0).SetUint(uint64(v.Pointer()))
+		} else {
+			elem := this.fillLeaf(v.Elem(), targetType.Elem())
+			ptr = reflect.New(targetType.Elem())
+			ptr.Elem().Set(elem)
+		}
 		this.shadowPtrs[pk] = ptr
 		return ptr
 

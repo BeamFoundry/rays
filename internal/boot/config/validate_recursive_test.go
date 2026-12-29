@@ -1007,5 +1007,35 @@ var _ = Describe("Recursive struct validation", func() {
 		})
 		Expect(mismatchErr).To(HaveOccurred())
 		Expect(mismatchErr.Name()).To(Equal("ValidationError"))
+
+		// 10. Cycle 11: struct-key required/eqfield semantics and nil non-struct pointer map keys.
+		type StructKeyRequired struct {
+			items map[KeyWithID]int `validate:"dive,keys,required,endkeys"`
+		}
+		zeroKeyErr := config.Validate(cfg, &StructKeyRequired{items: map[KeyWithID]int{{}: 1}})
+		Expect(zeroKeyErr).To(HaveOccurred())
+		Expect(zeroKeyErr.Name()).To(Equal("ValidationError"))
+		Expect(config.Validate(cfg, &StructKeyRequired{items: map[KeyWithID]int{{id: 1}: 1}})).NotTo(HaveOccurred())
+
+		type StructKeyEqField struct {
+			items    map[KeyWithID]int `validate:"dive,keys,eqfield=Expected,endkeys"`
+			expected KeyWithID
+		}
+		Expect(config.Validate(cfg, &StructKeyEqField{
+			expected: KeyWithID{id: 1},
+			items:    map[KeyWithID]int{{id: 1}: 1},
+		})).NotTo(HaveOccurred())
+
+		type NilNonStructPtrKeyOmitEmpty struct {
+			items map[*selfRefSlice]int `validate:"dive,keys,omitempty,min=1,endkeys"`
+		}
+		Expect(config.Validate(cfg, &NilNonStructPtrKeyOmitEmpty{items: map[*selfRefSlice]int{nil: 1}})).NotTo(HaveOccurred())
+
+		type NilNonStructPtrKeyRequired struct {
+			items map[*selfRefSlice]int `validate:"dive,keys,required,endkeys"`
+		}
+		nilPtrKeyErr := config.Validate(cfg, &NilNonStructPtrKeyRequired{items: map[*selfRefSlice]int{nil: 1}})
+		Expect(nilPtrKeyErr).To(HaveOccurred())
+		Expect(nilPtrKeyErr.Name()).To(Equal("ValidationError"))
 	})
 })
