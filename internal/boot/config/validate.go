@@ -181,14 +181,22 @@ type leafOptions struct {
 	valTags  leafTagMode
 }
 
+// shadowPtrKey identifies a projected shadow pointer allocation by original pointer identity
+// and target shadow pointer type so shared pointers remain equal and distinct pointers stay distinct.
+type shadowPtrKey struct {
+	target reflect.Type
+	ref    visitKey
+}
+
 // proxyContext caches type-cycle checks, builds O(1) shallow and leaf shadow types per original
-// Go type, tracks active ancestor references for cycle detection, and memoizes completed DAG
-// nodes per validation mode.
+// Go type, tracks active ancestor references for cycle detection, memoizes completed DAG nodes
+// per validation mode, and preserves shadow pointer identity across map keys and comparisons.
 type proxyContext struct {
 	cyclicCache  map[reflect.Type]bool
 	shallowCache map[reflect.Type]reflect.Type
 	leafCache    map[reflect.Type]reflect.Type
 	noTagCache   map[reflect.Type]reflect.Type
+	shadowPtrs   map[shadowPtrKey]reflect.Value
 	active       map[visitKey]struct{}
 	completed    map[completedKey]struct{}
 	valErrs      validator.ValidationErrors
@@ -201,6 +209,7 @@ func newProxyContext() *proxyContext {
 		shallowCache: map[reflect.Type]reflect.Type{},
 		leafCache:    map[reflect.Type]reflect.Type{},
 		noTagCache:   map[reflect.Type]reflect.Type{},
+		shadowPtrs:   map[shadowPtrKey]reflect.Value{},
 		active:       map[visitKey]struct{}{},
 		completed:    map[completedKey]struct{}{},
 	}
@@ -643,12 +652,16 @@ func (this *proxyContext) leafType(t reflect.Type, opts leafOptions) reflect.Typ
 	}
 }
 
-// leafMapKeyType resolves the leaf key type for a cyclic map, using leafPtrSentinelPtrType
-// for cyclic pointer keys so distinct keys never coalesce onto runtime.zerobase. Map keys
-// are always tag-free because validator/v10 stops key validation at endkeys.
+// leafMapKeyType resolves the leaf key type for a cyclic map. Pointer-to-struct keys reuse
+// the same *leafStructType as sibling fields so cross-field tags such as eqfield match,
+// while non-struct cyclic pointers use leafPtrSentinelPtrType so distinct keys never coalesce
+// onto runtime.zerobase. Map keys are always tag-free because validator/v10 stops at endkeys.
 func (this *proxyContext) leafMapKeyType(t reflect.Type) reflect.Type {
 	if !this.isCyclic(t) {
 		return this.proxyNoTagType(t)
+	}
+	if t.Kind() == reflect.Pointer && t.Elem().Kind() == reflect.Struct {
+		return reflect.PointerTo(this.leafStructType(t.Elem()))
 	}
 	if t.Kind() == reflect.Pointer {
 		return leafPtrSentinelPtrType
@@ -670,29 +683,45 @@ func (this *proxyContext) leafElemType(t reflect.Type, mode leafTagMode) reflect
 	if t.Kind() == reflect.Pointer && t.Elem().Kind() == reflect.Struct {
 		return reflect.PointerTo(this.leafStructType(t.Elem()))
 	}
-	return this.leafTerminalType(t)
+	return this.leafTerminalType(t, nil)
 }
 
 // leafTerminalType returns the fixed-depth terminal shadow type for cyclic fields nested
-// inside a leaf struct, preserving inline structs up to pointer/slice/map boundaries so
-// zero-value semantics remain accurate in O(1) type size.
-func (this *proxyContext) leafTerminalType(t reflect.Type) reflect.Type {
+// inside a leaf struct, preserving fixed pointer chains (while guarding repeated pointer
+// types) and non-zero-sized pointer sentinels so nilness and struct map-key identity remain
+// accurate in O(1) type size.
+func (this *proxyContext) leafTerminalType(t reflect.Type, seenPtrs map[reflect.Type]struct{}) reflect.Type {
 	if !this.isCyclic(t) {
 		return this.proxyNoTagType(t)
 	}
 	switch t.Kind() {
 	case reflect.Pointer:
-		return reflect.PointerTo(placeholderType)
+		if seenPtrs == nil {
+			seenPtrs = map[reflect.Type]struct{}{}
+		} else if _, ok := seenPtrs[t]; ok {
+			return leafPtrSentinelPtrType
+		}
+		if t.Elem().Kind() == reflect.Struct {
+			return leafPtrSentinelPtrType
+		}
+		seenPtrs[t] = struct{}{}
+		return reflect.PointerTo(this.leafTerminalType(t.Elem(), seenPtrs))
 	case reflect.Slice:
 		return reflect.SliceOf(placeholderType)
 	case reflect.Map:
-		return reflect.MapOf(this.leafMapKeyType(t.Key()), placeholderType)
+		keyType := placeholderType
+		if !this.isCyclic(t.Key()) {
+			keyType = this.proxyNoTagType(t.Key())
+		} else if t.Key().Kind() == reflect.Pointer {
+			keyType = leafPtrSentinelPtrType
+		}
+		return reflect.MapOf(keyType, placeholderType)
 	default:
 		// Inline structs cannot form a value-only cycle in Go, so recursing through struct
 		// fields always terminates at a pointer, slice, or map boundary.
 		fields := make([]reflect.StructField, 0, t.NumField())
 		for f := range t.Fields() {
-			sf := shadowStructField(&f, this.leafTerminalType(f.Type))
+			sf := shadowStructField(&f, this.leafTerminalType(f.Type, seenPtrs))
 			sf.Tag = stripValidateTag(sf.Tag)
 			fields = append(fields, sf)
 		}
@@ -707,7 +736,7 @@ func (this *proxyContext) leafStructType(t reflect.Type) reflect.Type {
 	}
 	fields := make([]reflect.StructField, 0, t.NumField())
 	for f := range t.Fields() {
-		sf := shadowStructField(&f, this.leafTerminalType(f.Type))
+		sf := shadowStructField(&f, this.leafTerminalType(f.Type, nil))
 		sf.Tag = stripValidateTag(sf.Tag)
 		fields = append(fields, sf)
 	}
@@ -720,18 +749,23 @@ func (this *proxyContext) leafStructType(t reflect.Type) reflect.Type {
 // nilness, slice/map lengths, map-key pointer identity, inline cyclic struct zero-ness,
 // and all acyclic field values for unique/required/omitempty checks.
 func (this *proxyContext) fillLeaf(v reflect.Value, targetType reflect.Type) reflect.Value {
-	if !this.isCyclic(v.Type()) {
-		return this.proxyStaticInto(v, targetType)
-	}
 	if targetType == placeholderType {
 		return reflect.Zero(placeholderType)
+	}
+	if !this.isCyclic(v.Type()) {
+		return this.proxyStaticInto(v, targetType)
 	}
 	if targetType == leafPtrSentinelPtrType {
 		if v.IsNil() {
 			return reflect.Zero(leafPtrSentinelPtrType)
 		}
+		pk := shadowPtrKey{target: targetType, ref: visitKey{typ: v.Type(), ptr: v.Pointer()}}
+		if existing, ok := this.shadowPtrs[pk]; ok {
+			return existing
+		}
 		ptr := reflect.New(leafPtrSentinelType)
 		ptr.Elem().Field(0).SetUint(uint64(v.Pointer()))
+		this.shadowPtrs[pk] = ptr
 		return ptr
 	}
 	switch v.Kind() {
@@ -739,9 +773,14 @@ func (this *proxyContext) fillLeaf(v reflect.Value, targetType reflect.Type) ref
 		if v.IsNil() {
 			return reflect.Zero(targetType)
 		}
+		pk := shadowPtrKey{target: targetType, ref: visitKey{typ: v.Type(), ptr: v.Pointer()}}
+		if existing, ok := this.shadowPtrs[pk]; ok {
+			return existing
+		}
 		elem := this.fillLeaf(v.Elem(), targetType.Elem())
 		ptr := reflect.New(targetType.Elem())
 		ptr.Elem().Set(elem)
+		this.shadowPtrs[pk] = ptr
 		return ptr
 
 	case reflect.Slice:

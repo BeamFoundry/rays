@@ -912,5 +912,49 @@ var _ = Describe("Recursive struct validation", func() {
 		top := []selfRefPtrSlice{l2}
 		var l1 selfRefPtrSlice = &top
 		Expect(config.Validate(cfg, &SelfPtrSliceTripleDive{items: l1})).NotTo(HaveOccurred())
+
+		// 8. Cycle 9: eqfield on recursive pointer map keys, distinct cyclic pointer fields
+		//    inside struct map keys, non-struct cyclic pointer map keys, and triple-pointer nil.
+		type PtrKeyEqField struct {
+			expected *SimpleNode
+			items    map[*SimpleNode]int `validate:"dive,keys,eqfield=Expected,endkeys"`
+		}
+		k1 := &SimpleNode{next: nil}
+		k2 := &SimpleNode{next: nil}
+		ptrKeyHolder := &PtrKeyEqField{expected: k1, items: map[*SimpleNode]int{k1: 1, k2: 2}}
+		Expect(config.Validate(cfg, ptrKeyHolder) == nil).To(Equal(cfg.ValidateExported(&struct {
+			Expected *SimpleNode
+			Items    map[*SimpleNode]int `validate:"dive,keys,eqfield=Expected,endkeys"`
+		}{Expected: k1, Items: map[*SimpleNode]int{k1: 1, k2: 2}}) == nil))
+
+		type CyclicStructMapKeyLen struct {
+			items map[SimpleNode]int `validate:"len=2"`
+		}
+		sk1 := SimpleNode{next: &SimpleNode{next: nil}}
+		sk2 := SimpleNode{next: &SimpleNode{next: nil}}
+		Expect(config.Validate(cfg, &CyclicStructMapKeyLen{items: map[SimpleNode]int{sk1: 1, sk2: 2}})).NotTo(HaveOccurred())
+
+		type SharedInnerPtrKeyLen struct {
+			items map[SimpleNode]int `validate:"len=1"`
+		}
+		shared := &SimpleNode{next: nil}
+		Expect(config.Validate(cfg, &SharedInnerPtrKeyLen{
+			items: map[SimpleNode]int{{next: shared}: 1, {next: shared}: 2},
+		})).NotTo(HaveOccurred())
+
+		type NonStructPtrMapKey struct {
+			items map[*selfRefSlice]int `validate:"len=2"`
+		}
+		var s1, s2 selfRefSlice
+		Expect(config.Validate(cfg, &NonStructPtrMapKey{items: map[*selfRefSlice]int{&s1: 1, &s2: 2}})).NotTo(HaveOccurred())
+
+		type TriplePtrRequired struct {
+			item ***SimpleNode `validate:"required"`
+		}
+		var nilNode *SimpleNode
+		pn := &nilNode
+		tripleErr := config.Validate(cfg, &TriplePtrRequired{item: &pn})
+		Expect(tripleErr).To(HaveOccurred())
+		Expect(tripleErr.Name()).To(Equal("ValidationError"))
 	})
 })
