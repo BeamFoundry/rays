@@ -337,4 +337,107 @@ var _ = Describe("Recursive struct validation", func() {
 			},
 		})).NotTo(HaveOccurred())
 	})
+
+	It("supports unique=Field, zero-value required/omitempty semantics, prefix slice views, and empty cyclic-key maps", func() {
+		cfg := config.NewConfig()
+		Expect(cfg.InitConfig()).NotTo(HaveOccurred())
+
+		// unique=Name on recursive slice with heterogeneous depths must not panic and must detect duplicates
+		type UniqueTree struct {
+			name     string       `validate:"required"`
+			children []UniqueTree `validate:"unique=Name,dive"`
+		}
+		Expect(config.Validate(cfg, &UniqueTree{
+			name: "root",
+			children: []UniqueTree{
+				{name: "alpha"},
+				{name: "beta", children: []UniqueTree{{name: "gamma"}}},
+			},
+		})).NotTo(HaveOccurred())
+
+		dupErr := config.Validate(cfg, &UniqueTree{
+			name: "root",
+			children: []UniqueTree{
+				{name: "alpha"},
+				{name: "alpha", children: []UniqueTree{{name: "gamma"}}},
+			},
+		})
+		Expect(dupErr).To(HaveOccurred())
+		Expect(dupErr.Name()).To(Equal("ValidationError"))
+		Expect(dupErr.Error()).To(ContainSubstring("children"))
+
+		// Zero-value struct elements in recursive slices and maps preserve required and omitempty semantics
+		type ReqSliceNode struct {
+			children []ReqSliceNode `validate:"dive,required"`
+		}
+		reqSliceErr := config.Validate(cfg, &ReqSliceNode{children: []ReqSliceNode{{}}})
+		Expect(reqSliceErr).To(HaveOccurred())
+		Expect(reqSliceErr.Name()).To(Equal("ValidationError"))
+
+		type OptSliceNode struct {
+			name     string         `validate:"required"`
+			children []OptSliceNode `validate:"dive,omitempty"`
+		}
+		Expect(config.Validate(cfg, &OptSliceNode{name: "root", children: []OptSliceNode{{}}})).NotTo(HaveOccurred())
+
+		type ReqMapNode struct {
+			children map[string]ReqMapNode `validate:"dive,required"`
+		}
+		reqMapErr := config.Validate(cfg, &ReqMapNode{children: map[string]ReqMapNode{"zero": {}}})
+		Expect(reqMapErr).To(HaveOccurred())
+		Expect(reqMapErr.Name()).To(Equal("ValidationError"))
+
+		type OptMapNode struct {
+			children map[string]OptMapNode `validate:"dive,omitempty"`
+			name     string                `validate:"required"`
+		}
+		Expect(config.Validate(cfg, &OptMapNode{name: "root", children: map[string]OptMapNode{"zero": {}}})).NotTo(HaveOccurred())
+
+		// Non-cyclic prefix slice view sharing a backing array must not trigger a false cycle error
+		type PrefixNode struct {
+			children []PrefixNode
+		}
+		nodes := make([]PrefixNode, 2)
+		nodes[1].children = nodes[:1]
+		Expect(config.Validate(cfg, &PrefixNode{children: nodes})).NotTo(HaveOccurred())
+
+		// Nil map with cyclic key type hits placeholder materialization cleanly
+		type EmptyKeyMap struct {
+			byKey map[*EmptyKeyMap]string
+		}
+		ek := &EmptyKeyMap{}
+		Expect(config.Validate(cfg, ek)).NotTo(HaveOccurred())
+		Expect(ek.byKey).To(BeNil())
+
+		// Non-nil empty slice and map inside heterogeneous parent elements
+		type MixedDepth struct {
+			name     string
+			children []MixedDepth
+		}
+		Expect(config.Validate(cfg, &MixedDepth{
+			children: []MixedDepth{
+				{name: "empty", children: []MixedDepth{}},
+				{name: "nested", children: []MixedDepth{{name: "leaf"}}},
+			},
+		})).NotTo(HaveOccurred())
+
+		// Cyclic map with non-nil and nil pointer values merged across entries
+		type MergedPtrMap struct {
+			children map[string]*MergedPtrMap
+			name     string
+		}
+		Expect(config.Validate(cfg, &MergedPtrMap{
+			children: map[string]*MergedPtrMap{
+				"nilFirst": nil,
+				"concrete": {name: "child"},
+			},
+		})).NotTo(HaveOccurred())
+
+		// Same-type prefix slice still caught when length matches active slice
+		sameView := make([]PrefixNode, 1)
+		sameView[0].children = sameView
+		cycleErr := config.Validate(cfg, &PrefixNode{children: sameView})
+		Expect(cycleErr).To(HaveOccurred())
+		Expect(cycleErr.Name()).To(Equal("configError"))
+	})
 })
