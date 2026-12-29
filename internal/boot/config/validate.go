@@ -20,6 +20,27 @@ import (
 // leaf shadow types so cyclic reflect.Types always have O(1) size.
 var placeholderType = reflect.TypeFor[struct{}]()
 
+// leafPtrSentinel is a non-zero-sized sentinel struct used as the target of cyclic
+// pointer keys in leaf maps so distinct pointers never coalesce onto runtime.zerobase.
+type leafPtrSentinel struct {
+	Addr uintptr
+}
+
+var (
+	leafPtrSentinelType    = reflect.TypeFor[leafPtrSentinel]()
+	leafPtrSentinelPtrType = reflect.PointerTo(leafPtrSentinelType)
+)
+
+// validationMode distinguishes full validation from dive,omitempty and cycle-only traversal
+// when recording completed DAG nodes.
+type validationMode uint8
+
+const (
+	modeFull validationMode = iota
+	modeOmitZero
+	modeSkip
+)
+
 // visitKey uniquely identifies a reference value on the active DFS stack or completed set
 // by type, starting address, and slice length so struct pointers sharing an address with
 // their first field and shorter prefix slice views sharing a backing array never collide.
@@ -29,24 +50,82 @@ type visitKey struct {
 	length int
 }
 
-// fieldValidationIssue pairs a validator.FieldError with its full relative namespace path
-// across independently validated cyclic struct nodes.
-type fieldValidationIssue struct {
-	fe        validator.FieldError
-	namespace string
+// completedKey pairs a reference identity with the validation mode completed for it so a
+// skipped or dive,omitempty traversal never suppresses a later full validation pass.
+type completedKey struct {
+	ref  visitKey
+	mode validationMode
+}
+
+// rebasedFieldError wraps a validator.FieldError to expose its full tag-resolved and
+// Go-struct namespaces after node-by-node validation of cyclic structs.
+type rebasedFieldError struct {
+	validator.FieldError
+	namespace       string
+	structNamespace string
+}
+
+// Namespace returns the full rebased tag-resolved namespace path.
+func (e rebasedFieldError) Namespace() string {
+	return e.namespace
+}
+
+// StructNamespace returns the full rebased Go struct field namespace path.
+func (e rebasedFieldError) StructNamespace() string {
+	return e.structNamespace
+}
+
+// validateTagInfo summarizes validator descent directives extracted from a field's validate tag.
+type validateTagInfo struct {
+	skip          bool
+	structOnly    bool
+	omitEmpty     bool
+	dive          bool
+	diveOmitEmpty bool
+}
+
+// parseValidateTag extracts descent-controlling directives from a validator/v10 tag string.
+func parseValidateTag(tag string) validateTagInfo {
+	if tag == "-" {
+		return validateTagInfo{skip: true}
+	}
+	before, after, hasDive := strings.Cut(tag, "dive")
+	info := validateTagInfo{dive: hasDive}
+	for part := range strings.SplitSeq(before, ",") {
+		switch part {
+		case "structonly":
+			info.structOnly = true
+		case "omitempty":
+			info.omitEmpty = true
+		}
+	}
+	if hasDive {
+		for part := range strings.SplitSeq(after, ",") {
+			if part == "omitempty" {
+				info.diveOmitEmpty = true
+			}
+		}
+	}
+	return info
+}
+
+// walkOptions carries traversal context and validation mode for recursive cyclic validation.
+type walkOptions struct {
+	structNamespace string
+	mode            validationMode
 }
 
 // proxyContext caches type-cycle checks, builds O(1) shallow and leaf shadow types per original
-// Go type, tracks active ancestor references for cycle detection, and skips already-validated
-// DAG nodes during cyclic validation.
+// Go type, tracks active ancestor references for cycle detection, and memoizes completed DAG
+// nodes per validation mode.
 type proxyContext struct {
 	cyclicCache  map[reflect.Type]bool
 	shallowCache map[reflect.Type]reflect.Type
 	leafCache    map[reflect.Type]reflect.Type
 	noTagCache   map[reflect.Type]reflect.Type
 	active       map[visitKey]struct{}
-	completed    map[visitKey]struct{}
-	issues       []fieldValidationIssue
+	completed    map[completedKey]struct{}
+	valErrs      validator.ValidationErrors
 }
 
 // newProxyContext constructs a fresh proxyContext for a single validation invocation.
@@ -57,8 +136,25 @@ func newProxyContext() *proxyContext {
 		leafCache:    map[reflect.Type]reflect.Type{},
 		noTagCache:   map[reflect.Type]reflect.Type{},
 		active:       map[visitKey]struct{}{},
-		completed:    map[visitKey]struct{}{},
+		completed:    map[completedKey]struct{}{},
 	}
+}
+
+// isCompleted reports whether key has already been traversed under mode or a strictly stronger mode.
+func (this *proxyContext) isCompleted(key visitKey, mode validationMode) bool {
+	if _, ok := this.completed[completedKey{ref: key, mode: modeFull}]; ok {
+		return true
+	}
+	if mode >= modeOmitZero {
+		if _, ok := this.completed[completedKey{ref: key, mode: modeOmitZero}]; ok {
+			return true
+		}
+	}
+	if mode == modeSkip {
+		_, ok := this.completed[completedKey{ref: key, mode: modeSkip}]
+		return ok
+	}
+	return false
 }
 
 // isCyclic reports whether t is part of or can reach a type cycle across pointers, slices, maps, or structs.
@@ -101,6 +197,21 @@ func (this *proxyContext) detectTypeCycle(t reflect.Type, visiting map[reflect.T
 	return cyclic
 }
 
+// resolveConfigFieldName resolves the configuration diagnostic name for field using the same
+// tag precedence as validator registration.
+func resolveConfigFieldName(field *reflect.StructField) string {
+	if cfg, ok := field.Tag.Lookup("config"); ok && cfg != "" {
+		return cfg
+	}
+	if private, ok := field.Tag.Lookup("private"); ok && private != "" {
+		return private
+	}
+	if tag := GetFieldFirstTag(field, []string{"json", "form", "xml", "field"}); tag != "" {
+		return tag
+	}
+	return utils.LowerCamelCase(field.Name)
+}
+
 // configValidator manages the localized MessageSourceValidator shared across a Config and its children,
 // and dynamically proxies unexported struct fields to exported shadow structs for validation.
 type configValidator struct {
@@ -122,16 +233,7 @@ func (this *configValidator) initDefault() {
 	holder := i18n.DefaultLocaleContextHolder{}.New(defaultLocale)
 	messageSource := i18n.DefaultMessageSource{}.New(defaultLocale)
 	messageSource.Validator().RegisterTagNameFunc(func(field reflect.StructField) string {
-		if cfg, ok := field.Tag.Lookup("config"); ok && cfg != "" {
-			return cfg
-		}
-		if private, ok := field.Tag.Lookup("private"); ok && private != "" {
-			return private
-		}
-		if tag := GetFieldFirstTag(&field, []string{"json", "form", "xml", "field"}); tag != "" {
-			return tag
-		}
-		return utils.LowerCamelCase(field.Name)
+		return resolveConfigFieldName(&field)
 	})
 	//nolint:errcheck // Built-in English validator translations cannot fail on a valid translator
 	_ = messageSource.DefaultMessageBundle().LoadValidationTranslation(entranslations.RegisterDefaultTranslations)
@@ -157,31 +259,21 @@ func (this *configValidator) get() i18n.MessageSourceValidator {
 // translateValidationErrors translates each validation failure via v, preserving simple field keys
 // when unambiguous and falling back to the relative config path when multiple fields share the same leaf name.
 func translateValidationErrors(v i18n.MessageSourceValidator, valErrs validator.ValidationErrors) validator.ValidationErrorsTranslations {
-	issues := make([]fieldValidationIssue, 0, len(valErrs))
+	counts := make(map[string]int, len(valErrs))
 	for _, fe := range valErrs {
-		issues = append(issues, fieldValidationIssue{fe: fe, namespace: fe.Namespace()})
-	}
-	return translateValidationIssues(v, issues)
-}
-
-// translateValidationIssues translates a slice of collected field validation issues via v,
-// using the simple field name when unambiguous and the relative namespace path on collisions.
-func translateValidationIssues(v i18n.MessageSourceValidator, issues []fieldValidationIssue) validator.ValidationErrorsTranslations {
-	counts := make(map[string]int, len(issues))
-	for _, issue := range issues {
-		counts[issue.fe.Field()]++
+		counts[fe.Field()]++
 	}
 
-	translations := make(validator.ValidationErrorsTranslations, len(issues))
-	for _, issue := range issues {
-		field := issue.fe.Field()
+	translations := make(validator.ValidationErrorsTranslations, len(valErrs))
+	for _, fe := range valErrs {
+		field := fe.Field()
 		key := field
 		if counts[field] > 1 {
-			if _, rel, ok := strings.Cut(issue.namespace, "."); ok {
+			if _, rel, ok := strings.Cut(fe.Namespace(), "."); ok {
 				key = rel
 			}
 		}
-		single := v.TranslateValidationErrors(validator.ValidationErrors{issue.fe})
+		single := v.TranslateValidationErrors(validator.ValidationErrors{fe})
 		msg := single[field]
 		if existing, exists := translations[key]; exists {
 			translations[key] = existing + "; " + msg
@@ -217,20 +309,6 @@ func stripValidateTag(tag reflect.StructTag) reflect.StructTag {
 	}
 	_, after, _ := strings.Cut(rest, `"`)
 	return reflect.StructTag(strings.TrimSpace(before) + " " + strings.TrimSpace(after))
-}
-
-// hasDiveOmitEmpty reports whether a validate struct tag includes "dive" followed by "omitempty".
-func hasDiveOmitEmpty(tag string) bool {
-	_, after, ok := strings.Cut(tag, "dive")
-	if !ok {
-		return false
-	}
-	for part := range strings.SplitSeq(after, ",") {
-		if part == "omitempty" {
-			return true
-		}
-	}
-	return false
 }
 
 // validateExported validates an exported struct (or pointer to an exported struct) directly
@@ -271,12 +349,12 @@ func (this *configValidator) validate(obj any) Error {
 		return runWrappedValidation(v, rootName, proxiedVal)
 	}
 
-	if err := ctx.walkCyclic(v, val, rootName, walkOptions{}); err != nil {
+	opts := walkOptions{structNamespace: rootName, mode: modeFull}
+	if err := ctx.walkCyclic(v, val, rootName, opts); err != nil {
 		return err
 	}
-	if len(ctx.issues) > 0 {
-		var firstErr error = ctx.issues[0].fe
-		return NewValidationError(firstErr, translateValidationIssues(v, ctx.issues))
+	if len(ctx.valErrs) > 0 {
+		return NewValidationError(ctx.valErrs, translateValidationErrors(v, ctx.valErrs))
 	}
 	return nil
 }
@@ -438,7 +516,7 @@ func (this *proxyContext) shallowType(t reflect.Type) reflect.Type {
 }
 
 // leafType returns an O(1) tag-free shadow reflect.Type for a cyclic field type t,
-// collapsing any nested cyclic fields inside a leaf struct to zero-depth placeholders.
+// collapsing nested cyclic references inside a leaf struct to kind-preserving terminal types.
 func (this *proxyContext) leafType(t reflect.Type) reflect.Type {
 	if cached, ok := this.leafCache[t]; ok {
 		return cached
@@ -450,7 +528,7 @@ func (this *proxyContext) leafType(t reflect.Type) reflect.Type {
 	case reflect.Slice:
 		out = reflect.SliceOf(this.leafElemType(t.Elem()))
 	case reflect.Map:
-		out = reflect.MapOf(this.leafElemType(t.Key()), this.leafElemType(t.Elem()))
+		out = reflect.MapOf(this.leafMapKeyType(t.Key()), this.leafElemType(t.Elem()))
 	default:
 		// isCyclic only returns true for Pointer, Slice, Map, and Struct.
 		out = this.leafStructType(t)
@@ -459,8 +537,20 @@ func (this *proxyContext) leafType(t reflect.Type) reflect.Type {
 	return out
 }
 
-// leafElemType returns the depth-0 leaf type for a struct element or terminal placeholder
-// for nested cyclic containers so leaf types never recurse.
+// leafMapKeyType resolves the leaf key type for a cyclic map, using leafPtrSentinelPtrType
+// for cyclic pointer keys so distinct keys never coalesce onto runtime.zerobase.
+func (this *proxyContext) leafMapKeyType(t reflect.Type) reflect.Type {
+	if !this.isCyclic(t) {
+		return this.proxyNoTagType(t)
+	}
+	if t.Kind() == reflect.Pointer {
+		return leafPtrSentinelPtrType
+	}
+	return this.leafElemType(t)
+}
+
+// leafElemType returns the depth-0 leaf type for a struct element or the kind-preserving
+// terminal shape for nested cyclic containers so collection element kinds remain intact.
 func (this *proxyContext) leafElemType(t reflect.Type) reflect.Type {
 	if !this.isCyclic(t) {
 		return this.proxyNoTagType(t)
@@ -468,11 +558,12 @@ func (this *proxyContext) leafElemType(t reflect.Type) reflect.Type {
 	if t.Kind() == reflect.Struct {
 		return this.leafStructType(t)
 	}
-	return placeholderType
+	return this.leafTerminalType(t)
 }
 
-// leafTerminalType returns the fixed-depth placeholder type for cyclic fields nested
-// inside a leaf struct, terminating all recursion in O(1) type size.
+// leafTerminalType returns the fixed-depth terminal shadow type for cyclic fields nested
+// inside a leaf struct, preserving inline structs up to pointer/slice/map boundaries so
+// zero-value semantics remain accurate in O(1) type size.
 func (this *proxyContext) leafTerminalType(t reflect.Type) reflect.Type {
 	if !this.isCyclic(t) {
 		return this.proxyNoTagType(t)
@@ -483,9 +574,17 @@ func (this *proxyContext) leafTerminalType(t reflect.Type) reflect.Type {
 	case reflect.Slice:
 		return reflect.SliceOf(placeholderType)
 	case reflect.Map:
-		return reflect.MapOf(this.leafTerminalType(t.Key()), placeholderType)
+		return reflect.MapOf(this.leafMapKeyType(t.Key()), placeholderType)
 	default:
-		return placeholderType
+		// Inline structs cannot form a value-only cycle in Go, so recursing through struct
+		// fields always terminates at a pointer, slice, or map boundary.
+		fields := make([]reflect.StructField, 0, t.NumField())
+		for f := range t.Fields() {
+			sf := shadowStructField(&f, this.leafTerminalType(f.Type))
+			sf.Tag = stripValidateTag(sf.Tag)
+			fields = append(fields, sf)
+		}
+		return reflect.StructOf(fields)
 	}
 }
 
@@ -506,13 +605,22 @@ func (this *proxyContext) leafStructType(t reflect.Type) reflect.Type {
 }
 
 // fillLeaf populates a tag-free leaf shadow value of type targetType from v, preserving
-// nilness, slice/map lengths, and all acyclic field values for unique/required/omitempty checks.
+// nilness, slice/map lengths, map-key pointer identity, inline cyclic struct zero-ness,
+// and all acyclic field values for unique/required/omitempty checks.
 func (this *proxyContext) fillLeaf(v reflect.Value, targetType reflect.Type) reflect.Value {
 	if !this.isCyclic(v.Type()) {
 		return this.proxyStaticInto(v, targetType)
 	}
 	if targetType == placeholderType {
 		return reflect.Zero(placeholderType)
+	}
+	if targetType == leafPtrSentinelPtrType {
+		if v.IsNil() {
+			return reflect.Zero(leafPtrSentinelPtrType)
+		}
+		ptr := reflect.New(leafPtrSentinelType)
+		ptr.Elem().Field(0).SetUint(uint64(v.Pointer()))
+		return ptr
 	}
 	switch v.Kind() {
 	case reflect.Pointer:
@@ -567,14 +675,9 @@ func (this *proxyContext) fillLeaf(v reflect.Value, targetType reflect.Type) ref
 	}
 }
 
-// walkOptions carries traversal flags for recursive cyclic node validation.
-type walkOptions struct {
-	skipValidate bool
-	omitZero     bool
-}
-
 // walkCyclic traverses a cyclic value graph node-by-node with active-ancestor cycle detection
-// and completed-node DAG memoization, validating each cyclic struct node with its O(1) shallow shadow.
+// and mode-aware completed-node DAG memoization, validating each cyclic struct node with its
+// O(1) shallow shadow type.
 func (this *proxyContext) walkCyclic(validatorSrc i18n.MessageSourceValidator, v reflect.Value, namespace string, opts walkOptions) Error {
 	if !this.isCyclic(v.Type()) {
 		return nil
@@ -592,8 +695,8 @@ func (this *proxyContext) walkCyclic(validatorSrc i18n.MessageSourceValidator, v
 	}
 }
 
-// walkCyclicPointer tracks active pointer ancestors, skips nil or already-completed targets,
-// and recurses into the pointed-to value.
+// walkCyclicPointer tracks active pointer ancestors, skips nil or already-completed targets
+// for the current validation mode, and recurses into the pointed-to value.
 func (this *proxyContext) walkCyclicPointer(validatorSrc i18n.MessageSourceValidator, v reflect.Value, namespace string, opts walkOptions) Error {
 	if v.IsNil() {
 		return nil
@@ -602,7 +705,7 @@ func (this *proxyContext) walkCyclicPointer(validatorSrc i18n.MessageSourceValid
 	if _, exists := this.active[key]; exists {
 		return NewError(configErrorName, fmt.Sprintf("cyclic reference detected while validating type %s", v.Type()))
 	}
-	if _, done := this.completed[key]; done {
+	if this.isCompleted(key, opts.mode) {
 		return nil
 	}
 	this.active[key] = struct{}{}
@@ -611,13 +714,13 @@ func (this *proxyContext) walkCyclicPointer(validatorSrc i18n.MessageSourceValid
 	if err := this.walkCyclic(validatorSrc, v.Elem(), namespace, opts); err != nil {
 		return err
 	}
-	this.completed[key] = struct{}{}
+	this.completed[completedKey{ref: key, mode: opts.mode}] = struct{}{}
 	return nil
 }
 
 // walkCyclicSlice tracks active slice views (including slice length so prefix views sharing
-// a backing array are not mistaken for cycles), skips nil/empty/completed views, and recurses
-// into each element while respecting dive,omitempty on zero-value elements.
+// a backing array are not mistaken for cycles), skips nil/empty/completed views for the current
+// validation mode, and recurses into each element while respecting dive,omitempty.
 func (this *proxyContext) walkCyclicSlice(validatorSrc i18n.MessageSourceValidator, v reflect.Value, namespace string, opts walkOptions) Error {
 	if v.IsNil() || v.Len() == 0 {
 		return nil
@@ -626,28 +729,35 @@ func (this *proxyContext) walkCyclicSlice(validatorSrc i18n.MessageSourceValidat
 	if _, exists := this.active[key]; exists {
 		return NewError(configErrorName, fmt.Sprintf("cyclic reference detected while validating type %s", v.Type()))
 	}
-	if _, done := this.completed[key]; done {
+	if this.isCompleted(key, opts.mode) {
 		return nil
 	}
 	this.active[key] = struct{}{}
 	defer delete(this.active, key)
 
-	elemOpts := walkOptions{skipValidate: opts.skipValidate}
+	elemMode := modeFull
+	if opts.mode == modeSkip {
+		elemMode = modeSkip
+	}
 	for i := range v.Len() {
 		elem := v.Index(i)
-		if opts.omitZero && elem.IsZero() {
+		if opts.mode == modeOmitZero && elem.IsZero() {
 			continue
+		}
+		elemOpts := walkOptions{
+			structNamespace: fmt.Sprintf("%s[%d]", opts.structNamespace, i),
+			mode:            elemMode,
 		}
 		if err := this.walkCyclic(validatorSrc, elem, fmt.Sprintf("%s[%d]", namespace, i), elemOpts); err != nil {
 			return err
 		}
 	}
-	this.completed[key] = struct{}{}
+	this.completed[completedKey{ref: key, mode: opts.mode}] = struct{}{}
 	return nil
 }
 
-// walkCyclicMap tracks active map references, skips nil/empty/completed maps, and recurses
-// into cyclic keys and values while respecting dive,omitempty on zero-value entries.
+// walkCyclicMap tracks active map references, skips nil/empty/completed maps for the current
+// validation mode, and recurses into cyclic keys and values while respecting dive,omitempty.
 func (this *proxyContext) walkCyclicMap(validatorSrc i18n.MessageSourceValidator, v reflect.Value, namespace string, opts walkOptions) Error {
 	if v.IsNil() || v.Len() == 0 {
 		return nil
@@ -656,34 +766,63 @@ func (this *proxyContext) walkCyclicMap(validatorSrc i18n.MessageSourceValidator
 	if _, exists := this.active[key]; exists {
 		return NewError(configErrorName, fmt.Sprintf("cyclic reference detected while validating type %s", v.Type()))
 	}
-	if _, done := this.completed[key]; done {
+	if this.isCompleted(key, opts.mode) {
 		return nil
 	}
 	this.active[key] = struct{}{}
 	defer delete(this.active, key)
 
-	entryOpts := walkOptions{skipValidate: opts.skipValidate}
+	entryMode := modeFull
+	if opts.mode == modeSkip {
+		entryMode = modeSkip
+	}
 	iter := v.MapRange()
 	for iter.Next() {
 		mk := iter.Key()
 		mv := iter.Value()
 		entryNS := fmt.Sprintf("%s[%v]", namespace, mk)
+		entryOpts := walkOptions{
+			structNamespace: fmt.Sprintf("%s[%v]", opts.structNamespace, mk),
+			mode:            entryMode,
+		}
 		if err := this.walkCyclic(validatorSrc, mk, entryNS, entryOpts); err != nil {
 			return err
 		}
-		if opts.omitZero && mv.IsZero() {
+		if opts.mode == modeOmitZero && mv.IsZero() {
 			continue
 		}
 		if err := this.walkCyclic(validatorSrc, mv, entryNS, entryOpts); err != nil {
 			return err
 		}
 	}
-	this.completed[key] = struct{}{}
+	this.completed[completedKey{ref: key, mode: opts.mode}] = struct{}{}
 	return nil
 }
 
-// walkCyclicStruct validates v using its O(1) shallow shadow type (unless skipped via validate:"-"),
-// records any validation errors under namespace, and recurses into every cyclic field.
+// childValidationMode determines the validation descent mode for a cyclic struct field f
+// while keeping cycle detection active even when validation is skipped.
+func childValidationMode(parentMode validationMode, f *reflect.StructField, fieldVal reflect.Value) validationMode {
+	if parentMode == modeSkip {
+		return modeSkip
+	}
+	info := parseValidateTag(f.Tag.Get("validate"))
+	switch {
+	case info.skip || info.structOnly:
+		return modeSkip
+	case (fieldVal.Kind() == reflect.Slice || fieldVal.Kind() == reflect.Map) && !info.dive:
+		return modeSkip
+	case info.omitEmpty && fieldVal.Kind() == reflect.Struct && fieldVal.IsZero():
+		return modeSkip
+	case info.dive && info.diveOmitEmpty:
+		return modeOmitZero
+	default:
+		return modeFull
+	}
+}
+
+// walkCyclicStruct validates v using its O(1) shallow shadow type (when opts.mode != modeSkip),
+// rebases collected FieldErrors onto full tag-resolved and struct namespaces, and recurses into
+// every cyclic field according to validator descent directives.
 func (this *proxyContext) walkCyclicStruct(validatorSrc i18n.MessageSourceValidator, v reflect.Value, namespace string, opts walkOptions) Error {
 	if !v.CanAddr() {
 		addrVal := reflect.New(v.Type())
@@ -692,7 +831,7 @@ func (this *proxyContext) walkCyclicStruct(validatorSrc i18n.MessageSourceValida
 	}
 
 	t := v.Type()
-	if !opts.skipValidate {
+	if opts.mode != modeSkip {
 		pt := this.shallowType(t)
 		pval := reflect.New(pt).Elem()
 		for i := range t.NumField() {
@@ -725,7 +864,16 @@ func (this *proxyContext) walkCyclicStruct(validatorSrc i18n.MessageSourceValida
 				if hasRel {
 					ns = namespace + "." + rel
 				}
-				this.issues = append(this.issues, fieldValidationIssue{fe: fe, namespace: ns})
+				_, sRel, hasSRel := strings.Cut(fe.StructNamespace(), ".")
+				sns := opts.structNamespace
+				if hasSRel {
+					sns = opts.structNamespace + "." + sRel
+				}
+				this.valErrs = append(this.valErrs, rebasedFieldError{
+					FieldError:      fe,
+					namespace:       ns,
+					structNamespace: sns,
+				})
 			}
 		}
 	}
@@ -739,13 +887,11 @@ func (this *proxyContext) walkCyclicStruct(validatorSrc i18n.MessageSourceValida
 		if !f.IsExported() {
 			fieldVal = UnprotectValue(fieldVal)
 		}
-		vTag := f.Tag.Get("validate")
 		childOpts := walkOptions{
-			skipValidate: opts.skipValidate || vTag == "-",
-			omitZero:     hasDiveOmitEmpty(vTag),
+			structNamespace: opts.structNamespace + "." + strings.ToUpper(f.Name[:1]) + f.Name[1:],
+			mode:            childValidationMode(opts.mode, &f, fieldVal),
 		}
-		childNS := namespace + "." + f.Name
-
+		childNS := namespace + "." + resolveConfigFieldName(&f)
 		if err := this.walkCyclic(validatorSrc, fieldVal, childNS, childOpts); err != nil {
 			return err
 		}

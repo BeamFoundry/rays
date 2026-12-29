@@ -7,7 +7,16 @@ import (
 	. "github.com/onsi/gomega"
 
 	"github.com/BeamFoundry/rays/internal/boot/config"
+	"github.com/go-playground/validator/v10"
 )
+
+type inlineA struct {
+	inner inlineB
+}
+
+type inlineB struct {
+	next *inlineA
+}
 
 type mutualAlpha struct {
 	beta *mutualBeta
@@ -606,5 +615,120 @@ var _ = Describe("Recursive struct validation", func() {
 		valErr := config.Validate(cFail, rw)
 		Expect(valErr).To(HaveOccurred())
 		Expect(valErr.Error()).To(ContainSubstring("validator boom"))
+	})
+
+	It("handles Cycle 4 validation semantics: full ValidationErrors unwrap, container leaf kinds, inline cyclic structs, map key identity, mode-aware DAG completion, tagged namespaces, and descent rules", func() {
+		cfg := config.NewConfig()
+		Expect(cfg.InitConfig()).NotTo(HaveOccurred())
+
+		// 1. ValidationError.Unwrap returns the full validator.ValidationErrors collection
+		type MultiErrNode struct {
+			next *MultiErrNode
+			name string `validate:"required"`
+		}
+		multiErr := config.Validate(cfg, &MultiErrNode{name: "", next: &MultiErrNode{name: ""}})
+		Expect(multiErr).To(HaveOccurred())
+		var unwrappedErrs validator.ValidationErrors
+		Expect(errors.As(multiErr, &unwrappedErrs)).To(BeTrue())
+		Expect(unwrappedErrs).To(HaveLen(2))
+
+		// 2. Container element kinds preserved in leafElemType
+		type PtrChildren struct {
+			children []*PtrChildren `validate:"dive,required"`
+		}
+		Expect(config.Validate(cfg, &PtrChildren{children: []*PtrChildren{{}}})).NotTo(HaveOccurred())
+
+		type SliceHolder struct {
+			s selfRefSlice `validate:"dive,min=1"`
+		}
+		sliceMinErr := config.Validate(cfg, &SliceHolder{s: selfRefSlice{selfRefSlice{}}})
+		Expect(sliceMinErr).To(HaveOccurred())
+		Expect(sliceMinErr.Name()).To(Equal("ValidationError"))
+
+		// 3. Inline mutually recursive struct preserves zero-value semantics for dive,required
+		type InlineWrap struct {
+			items []inlineA `validate:"dive,required"`
+		}
+		Expect(config.Validate(cfg, &InlineWrap{items: []inlineA{{inner: inlineB{next: &inlineA{}}}}})).NotTo(HaveOccurred())
+
+		// 4. Distinct cyclic pointer map keys do not collapse onto runtime.zerobase; nil key stays nil
+		type KeyedNode struct {
+			byKey map[*KeyedNode]int `validate:"len=3"`
+		}
+		k1 := &KeyedNode{}
+		k2 := &KeyedNode{}
+		Expect(config.Validate(cfg, &KeyedNode{byKey: map[*KeyedNode]int{k1: 1, k2: 2, nil: 3}})).NotTo(HaveOccurred())
+
+		// Value-typed cyclic struct map key
+		type ValKey struct {
+			next *ValKey
+		}
+		type ValKeyMap struct {
+			byVal map[ValKey]int `validate:"len=1"`
+		}
+		Expect(config.Validate(cfg, &ValKeyMap{byVal: map[ValKey]int{{next: nil}: 1}})).NotTo(HaveOccurred())
+
+		// Shared node visited twice under modeSkip hits skip completion cache
+		type TwoSkips struct {
+			first  *MultiErrNode `validate:"-"`
+			second *MultiErrNode `validate:"-"`
+		}
+		sharedSkipTarget := &MultiErrNode{name: ""}
+		Expect(config.Validate(cfg, &TwoSkips{first: sharedSkipTarget, second: sharedSkipTarget})).NotTo(HaveOccurred())
+
+		// 5. Mode-aware completion: skipValidate visit must not suppress later full validation on shared node
+		type SharedSkip struct {
+			skip  *SharedSkip `validate:"-"`
+			check *SharedSkip
+			name  string `validate:"required"`
+		}
+		badShared := &SharedSkip{name: ""}
+		skipErr := config.Validate(cfg, &SharedSkip{name: "root", skip: badShared, check: badShared})
+		Expect(skipErr).To(HaveOccurred())
+		Expect(skipErr.Name()).To(Equal("ValidationError"))
+
+		// omitZero visit must not suppress later full dive validation on shared slice,
+		// and a second omitZero visit reuses the omitZero completion entry
+		type SharedSliceWrap struct {
+			omit  []MultiErrNode `validate:"dive,omitempty"`
+			omit2 []MultiErrNode `validate:"dive,omitempty"`
+			full  []MultiErrNode `validate:"dive"`
+		}
+		sharedZero := []MultiErrNode{{name: ""}}
+		omitThenFullErr := config.Validate(cfg, &SharedSliceWrap{omit: sharedZero, omit2: sharedZero, full: sharedZero})
+		Expect(omitThenFullErr).To(HaveOccurred())
+		Expect(omitThenFullErr.Name()).To(Equal("ValidationError"))
+
+		// 6. Full rebased tagged namespaces and StructNamespace on FieldError
+		type TaggedNode struct {
+			next *TaggedNode `config:"next-node"`
+			name string      `config:"node-name" validate:"required"`
+		}
+		taggedErr := config.Validate(cfg, &TaggedNode{name: "", next: &TaggedNode{name: ""}})
+		Expect(taggedErr).To(HaveOccurred())
+		var taggedValErrs validator.ValidationErrors
+		Expect(errors.As(taggedErr, &taggedValErrs)).To(BeTrue())
+		Expect(taggedValErrs[1].Namespace()).To(Equal("TaggedNode.next-node.node-name"))
+		Expect(taggedValErrs[1].StructNamespace()).To(Equal("TaggedNode.Next.Name"))
+
+		// 7. Validator descent rules: structonly, omitempty on zero inline struct, and slice/map without dive
+		type StructOnlyWrap struct {
+			child MultiErrNode `validate:"structonly"`
+		}
+		Expect(config.Validate(cfg, &StructOnlyWrap{child: MultiErrNode{name: ""}})).NotTo(HaveOccurred())
+
+		type OmitZeroStructWrap struct {
+			child MultiErrNode `validate:"omitempty"`
+		}
+		Expect(config.Validate(cfg, &OmitZeroStructWrap{child: MultiErrNode{}})).NotTo(HaveOccurred())
+
+		type NoDiveWrap struct {
+			m     map[string]MultiErrNode
+			slice []MultiErrNode
+		}
+		Expect(config.Validate(cfg, &NoDiveWrap{
+			slice: []MultiErrNode{{name: ""}},
+			m:     map[string]MultiErrNode{"bad": {name: ""}},
+		})).NotTo(HaveOccurred())
 	})
 })
