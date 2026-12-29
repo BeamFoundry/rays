@@ -753,5 +753,22 @@ var _ = Describe("PropertiesConfigFSLoader and Layer Precedence", func() {
 		Expect(mixed.ptrs).To(HaveLen(2))
 		Expect(*mixed.ptrs[0]).To(Equal(3))
 		Expect(*mixed.ptrs[1]).To(Equal(4))
+
+		// Unmarshaling into []any / [][]any clones nested maps and slices so mutations do not leak back to Config
+		type AnySlices struct {
+			Items  []any
+			Matrix [][]any
+		}
+		cIso := config.NewConfigFor(map[string]any{
+			"items":  []any{map[string]any{"name": "original"}},
+			"matrix": []any{[]any{"cell"}},
+		})
+		Expect(cIso.InitConfig()).NotTo(HaveOccurred())
+		iso := &AnySlices{}
+		Expect(cIso.UnmarshalExported(iso)).NotTo(HaveOccurred())
+		iso.Items[0].(map[string]any)["name"] = "mutated"
+		iso.Matrix[0][0] = "changed"
+		Expect(cIso.GetConfigValue("items[0].name")).To(Equal("original"))
+		Expect(cIso.GetConfigValue("matrix[0][0]")).To(Equal("cell"))
 	})
 })

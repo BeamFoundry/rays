@@ -276,6 +276,7 @@ func (this *configUnmarshaler) unmarshalSliceField(field *reflect.StructField, k
 	if !ok {
 		return nil
 	}
+	vals = deepCloneSlice(vals)
 
 	slice := reflect.MakeSlice(field.Type, 0, len(vals))
 	sliceOverrides := this.overrides.buildSliceIndex(key)
