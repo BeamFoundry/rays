@@ -831,5 +831,64 @@ var _ = Describe("Recursive struct validation", func() {
 			ptr selfRefPtr
 		}
 		Expect(config.Validate(cfg, &SelfPtrWrapper{ptr: nil})).NotTo(HaveOccurred())
+
+		// 6. Cycle 7: exact dive directive matching, repeated pointer projection guard,
+		//    acyclic element/key tag preservation, per-level dive,omitempty, and map keys gating.
+		type DiveSubstringParam struct {
+			mode  string
+			items []ReqValNode `validate:"required_if=Mode dive"`
+		}
+		Expect(config.Validate(cfg, &DiveSubstringParam{mode: "other", items: []ReqValNode{{name: ""}}})).NotTo(HaveOccurred())
+
+		type SelfPtrDoubleDive struct {
+			ptr selfRefPtr `validate:"omitempty,dive,dive"`
+		}
+		Expect(config.Validate(cfg, &SelfPtrDoubleDive{ptr: nil})).NotTo(HaveOccurred())
+
+		type AcyclicEntry struct {
+			name string `validate:"required"`
+		}
+		type CyclicKeyAcyclicVal struct {
+			items map[*SimpleNode]AcyclicEntry `validate:"dive"`
+		}
+		acyclicValErr := config.Validate(cfg, &CyclicKeyAcyclicVal{items: map[*SimpleNode]AcyclicEntry{nil: {name: ""}}})
+		Expect(acyclicValErr).To(HaveOccurred())
+		Expect(acyclicValErr.Name()).To(Equal("ValidationError"))
+
+		type AcyclicKeyCyclicValWithKeys struct {
+			items map[AcyclicEntry]*SimpleNode `validate:"dive,keys,required,endkeys"`
+		}
+		acyclicKeyErr := config.Validate(cfg, &AcyclicKeyCyclicValWithKeys{items: map[AcyclicEntry]*SimpleNode{{name: ""}: nil}})
+		Expect(acyclicKeyErr).To(HaveOccurred())
+		Expect(acyclicKeyErr.Name()).To(Equal("ValidationError"))
+
+		type AcyclicKeyCyclicValNoKeys struct {
+			items map[AcyclicEntry]*SimpleNode `validate:"dive"`
+		}
+		Expect(config.Validate(cfg, &AcyclicKeyCyclicValNoKeys{items: map[AcyclicEntry]*SimpleNode{{name: ""}: nil}})).NotTo(HaveOccurred())
+
+		type CyclicKeyNoKeys struct {
+			items map[*ReqValNode]int `validate:"dive"`
+		}
+		Expect(config.Validate(cfg, &CyclicKeyNoKeys{items: map[*ReqValNode]int{{name: ""}: 1}})).NotTo(HaveOccurred())
+
+		type CyclicKeyWithKeys struct {
+			items map[*ReqValNode]int `validate:"dive,keys,required,endkeys"`
+		}
+		cyclicKeyErr := config.Validate(cfg, &CyclicKeyWithKeys{items: map[*ReqValNode]int{{name: ""}: 1}})
+		Expect(cyclicKeyErr).To(HaveOccurred())
+		Expect(cyclicKeyErr.Name()).To(Equal("ValidationError"))
+
+		type InnerDiveOmitEmpty struct {
+			items [][]ReqValNode `validate:"dive,dive,omitempty"`
+		}
+		Expect(config.Validate(cfg, &InnerDiveOmitEmpty{items: [][]ReqValNode{{{name: ""}}}})).NotTo(HaveOccurred())
+
+		type OuterDiveOmitEmpty struct {
+			items [][]ReqValNode `validate:"dive,omitempty,dive"`
+		}
+		outerOmitErr := config.Validate(cfg, &OuterDiveOmitEmpty{items: [][]ReqValNode{{{name: ""}}}})
+		Expect(outerOmitErr).To(HaveOccurred())
+		Expect(outerOmitErr.Name()).To(Equal("ValidationError"))
 	})
 })

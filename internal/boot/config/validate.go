@@ -50,13 +50,14 @@ type visitKey struct {
 	length int
 }
 
-// completedKey pairs a reference identity with the validation mode and remaining dive depth
-// completed for it so a skipped, dive,omitempty, or shallower dive traversal never suppresses
-// a later stronger validation pass.
+// completedKey pairs a reference identity with the validation mode, per-level dive omitempty
+// flags, and map-key validation flag completed for it so a skipped, dive,omitempty, shallower,
+// or non-key-validating traversal never suppresses a later stronger validation pass.
 type completedKey struct {
-	ref           visitKey
-	diveRemaining int
-	mode          validationMode
+	diveOmitFlags   string
+	ref             visitKey
+	mode            validationMode
+	validateMapKeys bool
 }
 
 // rebasedFieldError wraps a validator.FieldError to expose its full tag-resolved and
@@ -79,66 +80,87 @@ func (e rebasedFieldError) StructNamespace() string {
 
 // validateTagInfo summarizes validator descent directives extracted from a field's validate tag.
 type validateTagInfo struct {
-	diveCount     int
+	diveOmitFlags string
 	skip          bool
 	structOnly    bool
 	noStructLevel bool
 	omitEmpty     bool
 	omitZero      bool
 	dive          bool
-	diveOmitEmpty bool
+	hasKeys       bool
 }
 
 // parseValidateTag extracts descent-controlling directives from a validator/v10 tag string,
-// distinguishing map-key directives (between keys and endkeys) from value directives and
-// counting outer dive levels for bounded container projection.
+// matching dive only as a complete comma-separated directive, distinguishing map-key directives
+// (between keys and endkeys) from value directives, and recording omitempty per outer dive level.
 func parseValidateTag(tag string) validateTagInfo {
 	if tag == "-" {
 		return validateTagInfo{skip: true}
 	}
-	before, after, hasDive := strings.Cut(tag, "dive")
-	info := validateTagInfo{dive: hasDive}
-	for part := range strings.SplitSeq(before, ",") {
-		switch part {
-		case "structonly":
-			info.structOnly = true
-		case "nostructlevel":
-			info.noStructLevel = true
-		case "omitempty":
-			info.omitEmpty = true
-		case "omitzero":
-			info.omitZero = true
-		}
-	}
-	if hasDive {
-		info.diveCount = 1
-		inKeys := false
-		for part := range strings.SplitSeq(after, ",") {
+	var info validateTagInfo
+	inKeys := false
+	var omitFlags []byte
+	for part := range strings.SplitSeq(tag, ",") {
+		if !info.dive {
 			switch part {
-			case "keys":
-				inKeys = true
-			case "endkeys":
-				inKeys = false
 			case "dive":
-				if !inKeys {
-					info.diveCount++
-				}
+				info.dive = true
+				omitFlags = append(omitFlags, '0')
+			case "structonly":
+				info.structOnly = true
+			case "nostructlevel":
+				info.noStructLevel = true
 			case "omitempty":
-				if !inKeys {
-					info.diveOmitEmpty = true
-				}
+				info.omitEmpty = true
+			case "omitzero":
+				info.omitZero = true
+			}
+			continue
+		}
+		switch part {
+		case "keys":
+			inKeys = true
+			info.hasKeys = true
+		case "endkeys":
+			inKeys = false
+		case "dive":
+			if !inKeys {
+				omitFlags = append(omitFlags, '0')
+			}
+		case "omitempty":
+			if !inKeys {
+				omitFlags[len(omitFlags)-1] = '1'
 			}
 		}
 	}
+	info.diveOmitFlags = string(omitFlags)
 	return info
 }
 
-// walkOptions carries traversal context, validation mode, and remaining container dive depth
-// for recursive cyclic validation.
+// walkOptions carries traversal context, validation mode, per-level dive omitempty flags,
+// and map-key validation intent for recursive cyclic validation.
 type walkOptions struct {
 	structNamespace string
-	diveRemaining   int
+	diveOmitFlags   string
 	mode            validationMode
+	validateMapKeys bool
+}
+
+// leafTagMode selects whether acyclic elements or map keys inside a cyclic container retain
+// their validate tags during leaf shadow projection.
+type leafTagMode uint8
+
+const (
+	stripLeafTags leafTagMode = iota
+	preserveLeafTags
+)
+
+// leafOptions controls how leaf shadow projection preserves validation tags on acyclic
+// collection elements/keys and guards against self-referential pointer type cycles.
+type leafOptions struct {
+	seenPtrs map[reflect.Type]struct{}
+	valTags  leafTagMode
+	keyTags  leafTagMode
 }
 
 // proxyContext caches type-cycle checks, builds O(1) shallow and leaf shadow types per original
@@ -166,19 +188,18 @@ func newProxyContext() *proxyContext {
 	}
 }
 
-// isCompleted reports whether key has already been traversed under mode and diveRemaining
-// or a strictly stronger mode.
-func (this *proxyContext) isCompleted(key visitKey, mode validationMode, diveRemaining int) bool {
-	if _, ok := this.completed[completedKey{ref: key, mode: modeFull, diveRemaining: diveRemaining}]; ok {
+// isCompleted reports whether key has already been traversed under opts or a strictly stronger mode.
+func (this *proxyContext) isCompleted(key visitKey, opts walkOptions) bool {
+	if _, ok := this.completed[completedKey{ref: key, diveOmitFlags: opts.diveOmitFlags, mode: modeFull, validateMapKeys: opts.validateMapKeys}]; ok {
 		return true
 	}
-	if mode >= modeOmitZero {
-		if _, ok := this.completed[completedKey{ref: key, mode: modeOmitZero, diveRemaining: diveRemaining}]; ok {
+	if opts.mode >= modeOmitZero {
+		if _, ok := this.completed[completedKey{ref: key, diveOmitFlags: opts.diveOmitFlags, mode: modeOmitZero, validateMapKeys: opts.validateMapKeys}]; ok {
 			return true
 		}
 	}
-	if mode == modeSkip {
-		_, ok := this.completed[completedKey{ref: key, mode: modeSkip, diveRemaining: diveRemaining}]
+	if opts.mode == modeSkip {
+		_, ok := this.completed[completedKey{ref: key, diveOmitFlags: opts.diveOmitFlags, mode: modeSkip, validateMapKeys: opts.validateMapKeys}]
 		return ok
 	}
 	return false
@@ -533,7 +554,14 @@ func (this *proxyContext) shallowType(t reflect.Type) reflect.Type {
 		var ft reflect.Type
 		if this.isCyclic(f.Type) {
 			info := parseValidateTag(f.Tag.Get("validate"))
-			ft = this.leafTypeWithDepth(f.Type, info.diveCount)
+			opts := leafOptions{valTags: stripLeafTags, keyTags: stripLeafTags}
+			if info.dive {
+				opts.valTags = preserveLeafTags
+			}
+			if info.hasKeys {
+				opts.keyTags = preserveLeafTags
+			}
+			ft = this.leafTypeWithDepth(f.Type, len(info.diveOmitFlags), opts)
 		} else {
 			ft = proxyType(f.Type)
 		}
@@ -544,68 +572,82 @@ func (this *proxyContext) shallowType(t reflect.Type) reflect.Type {
 	return out
 }
 
+// acyclicLeafType projects an acyclic type t with or without validate tags according to mode.
+func (this *proxyContext) acyclicLeafType(t reflect.Type, mode leafTagMode) reflect.Type {
+	if mode == preserveLeafTags {
+		return proxyType(t)
+	}
+	return this.proxyNoTagType(t)
+}
+
 // leafTypeWithDepth preserves depth nested container layers requested by repeated dive
-// directives (passing through pointer wrappers and stopping on acyclic types) before
-// terminating at the bounded leaf shadow type.
-func (this *proxyContext) leafTypeWithDepth(t reflect.Type, depth int) reflect.Type {
+// directives (passing through each pointer type at most once and stopping on acyclic types)
+// before terminating at the bounded leaf shadow type.
+func (this *proxyContext) leafTypeWithDepth(t reflect.Type, depth int, opts leafOptions) reflect.Type {
 	if !this.isCyclic(t) {
-		return this.proxyNoTagType(t)
+		return this.acyclicLeafType(t, opts.valTags)
 	}
 	if depth <= 1 {
-		return this.leafType(t)
+		return this.leafType(t, opts)
 	}
 	switch t.Kind() {
 	case reflect.Pointer:
-		return reflect.PointerTo(this.leafTypeWithDepth(t.Elem(), depth))
+		if opts.seenPtrs == nil {
+			opts.seenPtrs = map[reflect.Type]struct{}{}
+		} else if _, ok := opts.seenPtrs[t]; ok {
+			return this.leafType(t, opts)
+		}
+		opts.seenPtrs[t] = struct{}{}
+		return reflect.PointerTo(this.leafTypeWithDepth(t.Elem(), depth, opts))
 	case reflect.Slice:
-		return reflect.SliceOf(this.leafTypeWithDepth(t.Elem(), depth-1))
+		opts.keyTags = stripLeafTags
+		return reflect.SliceOf(this.leafTypeWithDepth(t.Elem(), depth-1, opts))
 	case reflect.Map:
-		return reflect.MapOf(this.leafMapKeyType(t.Key()), this.leafTypeWithDepth(t.Elem(), depth-1))
+		keyType := this.leafMapKeyType(t.Key(), opts.keyTags)
+		opts.keyTags = stripLeafTags
+		return reflect.MapOf(keyType, this.leafTypeWithDepth(t.Elem(), depth-1, opts))
 	default:
-		return this.leafType(t)
+		return this.leafType(t, opts)
 	}
 }
 
-// leafType returns an O(1) tag-free shadow reflect.Type for a cyclic field type t,
-// collapsing nested cyclic references inside a leaf struct to kind-preserving terminal types.
-func (this *proxyContext) leafType(t reflect.Type) reflect.Type {
-	if cached, ok := this.leafCache[t]; ok {
-		return cached
-	}
-	var out reflect.Type
+// leafType returns an O(1) shadow reflect.Type for a cyclic field type t, collapsing nested
+// cyclic references inside a leaf struct to kind-preserving terminal types while preserving
+// validation tags on acyclic collection elements/keys according to opts.
+func (this *proxyContext) leafType(t reflect.Type, opts leafOptions) reflect.Type {
 	switch t.Kind() {
 	case reflect.Pointer:
-		out = reflect.PointerTo(this.leafElemType(t.Elem()))
+		return reflect.PointerTo(this.leafElemType(t.Elem(), opts.valTags))
 	case reflect.Slice:
-		out = reflect.SliceOf(this.leafElemType(t.Elem()))
+		return reflect.SliceOf(this.leafElemType(t.Elem(), opts.valTags))
 	case reflect.Map:
-		out = reflect.MapOf(this.leafMapKeyType(t.Key()), this.leafElemType(t.Elem()))
+		return reflect.MapOf(this.leafMapKeyType(t.Key(), opts.keyTags), this.leafElemType(t.Elem(), opts.valTags))
 	default:
 		// isCyclic only returns true for Pointer, Slice, Map, and Struct.
-		out = this.leafStructType(t)
+		return this.leafStructType(t)
 	}
-	this.leafCache[t] = out
-	return out
 }
 
 // leafMapKeyType resolves the leaf key type for a cyclic map, using leafPtrSentinelPtrType
-// for cyclic pointer keys so distinct keys never coalesce onto runtime.zerobase.
-func (this *proxyContext) leafMapKeyType(t reflect.Type) reflect.Type {
+// for cyclic pointer keys so distinct keys never coalesce onto runtime.zerobase, and keeping
+// acyclic key tags only when a keys directive validates them.
+func (this *proxyContext) leafMapKeyType(t reflect.Type, mode leafTagMode) reflect.Type {
 	if !this.isCyclic(t) {
-		return this.proxyNoTagType(t)
+		return this.acyclicLeafType(t, mode)
 	}
 	if t.Kind() == reflect.Pointer {
 		return leafPtrSentinelPtrType
 	}
-	return this.leafElemType(t)
+	return this.leafElemType(t, mode)
 }
 
 // leafElemType returns the depth-0 leaf type for a struct or pointer-to-struct element
 // (preserving exported fields for rules such as unique=Field), or the kind-preserving
-// terminal shape for nested cyclic containers.
-func (this *proxyContext) leafElemType(t reflect.Type) reflect.Type {
+// terminal shape for nested cyclic containers, preserving tags on acyclic elements according
+// to mode.
+func (this *proxyContext) leafElemType(t reflect.Type, mode leafTagMode) reflect.Type {
 	if !this.isCyclic(t) {
-		return this.proxyNoTagType(t)
+		return this.acyclicLeafType(t, mode)
 	}
 	if t.Kind() == reflect.Struct {
 		return this.leafStructType(t)
@@ -629,7 +671,7 @@ func (this *proxyContext) leafTerminalType(t reflect.Type) reflect.Type {
 	case reflect.Slice:
 		return reflect.SliceOf(placeholderType)
 	case reflect.Map:
-		return reflect.MapOf(this.leafMapKeyType(t.Key()), placeholderType)
+		return reflect.MapOf(this.leafMapKeyType(t.Key(), stripLeafTags), placeholderType)
 	default:
 		// Inline structs cannot form a value-only cycle in Go, so recursing through struct
 		// fields always terminates at a pointer, slice, or map boundary.
@@ -766,18 +808,27 @@ func isContainerType(t reflect.Type) bool {
 	return t.Kind() == reflect.Slice || t.Kind() == reflect.Map
 }
 
-// containerElemMode computes the validation mode and remaining dive depth for an element
-// inside a slice or map so nested containers (including pointer-wrapped ones) stop being
-// validated once outer dive directives are exhausted while cycle detection continues.
-func containerElemMode(parentMode validationMode, diveRemaining int, elem reflect.Value) (mode validationMode, nextDive int) {
+// containerElemMode computes the validation mode and remaining per-level dive omitempty flags
+// for an element inside a slice or map so nested containers (including pointer-wrapped ones)
+// stop being validated once outer dive directives are exhausted and retain each level's own
+// omitempty rule while cycle detection continues.
+func containerElemMode(parentMode validationMode, diveOmitFlags string, elem reflect.Value) (mode validationMode, nextFlags string) {
 	if parentMode == modeSkip {
-		return modeSkip, 0
+		return modeSkip, ""
 	}
-	nextDive = max(diveRemaining-1, 0)
-	if isContainerType(elem.Type()) && nextDive == 0 {
-		return modeSkip, 0
+	if len(diveOmitFlags) > 1 {
+		nextFlags = diveOmitFlags[1:]
 	}
-	return modeFull, nextDive
+	if isContainerType(elem.Type()) {
+		if nextFlags == "" {
+			return modeSkip, ""
+		}
+		if nextFlags[0] == '1' {
+			return modeOmitZero, nextFlags
+		}
+		return modeFull, nextFlags
+	}
+	return modeFull, nextFlags
 }
 
 // walkCyclicPointer tracks active pointer ancestors, skips nil or already-completed targets
@@ -790,7 +841,7 @@ func (this *proxyContext) walkCyclicPointer(validatorSrc i18n.MessageSourceValid
 	if _, exists := this.active[key]; exists {
 		return NewError(configErrorName, fmt.Sprintf("cyclic reference detected while validating type %s", v.Type()))
 	}
-	if this.isCompleted(key, opts.mode, opts.diveRemaining) {
+	if this.isCompleted(key, opts) {
 		return nil
 	}
 	this.active[key] = struct{}{}
@@ -799,13 +850,13 @@ func (this *proxyContext) walkCyclicPointer(validatorSrc i18n.MessageSourceValid
 	if err := this.walkCyclic(validatorSrc, v.Elem(), namespace, opts); err != nil {
 		return err
 	}
-	this.completed[completedKey{ref: key, mode: opts.mode, diveRemaining: opts.diveRemaining}] = struct{}{}
+	this.completed[completedKey{ref: key, diveOmitFlags: opts.diveOmitFlags, mode: opts.mode, validateMapKeys: opts.validateMapKeys}] = struct{}{}
 	return nil
 }
 
 // walkCyclicSlice tracks active slice views (including slice length so prefix views sharing
 // a backing array are not mistaken for cycles), skips nil/empty/completed views for the current
-// validation mode, and recurses into each element while respecting dive,omitempty and remaining dive depth.
+// validation mode, and recurses into each element while respecting per-level dive,omitempty.
 func (this *proxyContext) walkCyclicSlice(validatorSrc i18n.MessageSourceValidator, v reflect.Value, namespace string, opts walkOptions) Error {
 	if v.IsNil() || v.Len() == 0 {
 		return nil
@@ -814,7 +865,7 @@ func (this *proxyContext) walkCyclicSlice(validatorSrc i18n.MessageSourceValidat
 	if _, exists := this.active[key]; exists {
 		return NewError(configErrorName, fmt.Sprintf("cyclic reference detected while validating type %s", v.Type()))
 	}
-	if this.isCompleted(key, opts.mode, opts.diveRemaining) {
+	if this.isCompleted(key, opts) {
 		return nil
 	}
 	this.active[key] = struct{}{}
@@ -825,22 +876,23 @@ func (this *proxyContext) walkCyclicSlice(validatorSrc i18n.MessageSourceValidat
 		if opts.mode == modeOmitZero && elem.IsZero() {
 			continue
 		}
-		elemMode, nextDive := containerElemMode(opts.mode, opts.diveRemaining, elem)
+		elemMode, nextFlags := containerElemMode(opts.mode, opts.diveOmitFlags, elem)
 		elemOpts := walkOptions{
 			structNamespace: fmt.Sprintf("%s[%d]", opts.structNamespace, i),
-			diveRemaining:   nextDive,
+			diveOmitFlags:   nextFlags,
 			mode:            elemMode,
 		}
 		if err := this.walkCyclic(validatorSrc, elem, fmt.Sprintf("%s[%d]", namespace, i), elemOpts); err != nil {
 			return err
 		}
 	}
-	this.completed[completedKey{ref: key, mode: opts.mode, diveRemaining: opts.diveRemaining}] = struct{}{}
+	this.completed[completedKey{ref: key, diveOmitFlags: opts.diveOmitFlags, mode: opts.mode, validateMapKeys: opts.validateMapKeys}] = struct{}{}
 	return nil
 }
 
 // walkCyclicMap tracks active map references, skips nil/empty/completed maps for the current
-// validation mode, and recurses into cyclic keys and values while respecting dive,omitempty and remaining dive depth.
+// validation mode, checks map keys for cycles (validating them only when keys is present),
+// and recurses into cyclic values while respecting per-level dive,omitempty.
 func (this *proxyContext) walkCyclicMap(validatorSrc i18n.MessageSourceValidator, v reflect.Value, namespace string, opts walkOptions) Error {
 	if v.IsNil() || v.Len() == 0 {
 		return nil
@@ -849,7 +901,7 @@ func (this *proxyContext) walkCyclicMap(validatorSrc i18n.MessageSourceValidator
 	if _, exists := this.active[key]; exists {
 		return NewError(configErrorName, fmt.Sprintf("cyclic reference detected while validating type %s", v.Type()))
 	}
-	if this.isCompleted(key, opts.mode, opts.diveRemaining) {
+	if this.isCompleted(key, opts) {
 		return nil
 	}
 	this.active[key] = struct{}{}
@@ -861,19 +913,23 @@ func (this *proxyContext) walkCyclicMap(validatorSrc i18n.MessageSourceValidator
 		mv := iter.Value()
 		entryNS := fmt.Sprintf("%s[%v]", namespace, mk)
 		entrySNS := fmt.Sprintf("%s[%v]", opts.structNamespace, mk)
-		keyMode, keyDive := containerElemMode(opts.mode, opts.diveRemaining, mk)
-		if err := this.walkCyclic(validatorSrc, mk, entryNS, walkOptions{structNamespace: entrySNS, diveRemaining: keyDive, mode: keyMode}); err != nil {
+		keyOpts := walkOptions{structNamespace: entrySNS, mode: modeSkip}
+		if opts.validateMapKeys {
+			keyMode, keyFlags := containerElemMode(opts.mode, opts.diveOmitFlags, mk)
+			keyOpts = walkOptions{structNamespace: entrySNS, diveOmitFlags: keyFlags, mode: keyMode}
+		}
+		if err := this.walkCyclic(validatorSrc, mk, entryNS, keyOpts); err != nil {
 			return err
 		}
 		if opts.mode == modeOmitZero && mv.IsZero() {
 			continue
 		}
-		valMode, valDive := containerElemMode(opts.mode, opts.diveRemaining, mv)
-		if err := this.walkCyclic(validatorSrc, mv, entryNS, walkOptions{structNamespace: entrySNS, diveRemaining: valDive, mode: valMode}); err != nil {
+		valMode, valFlags := containerElemMode(opts.mode, opts.diveOmitFlags, mv)
+		if err := this.walkCyclic(validatorSrc, mv, entryNS, walkOptions{structNamespace: entrySNS, diveOmitFlags: valFlags, mode: valMode}); err != nil {
 			return err
 		}
 	}
-	this.completed[completedKey{ref: key, mode: opts.mode, diveRemaining: opts.diveRemaining}] = struct{}{}
+	this.completed[completedKey{ref: key, diveOmitFlags: opts.diveOmitFlags, mode: opts.mode, validateMapKeys: opts.validateMapKeys}] = struct{}{}
 	return nil
 }
 
@@ -891,7 +947,7 @@ func childValidationMode(parentMode validationMode, f *reflect.StructField, fiel
 		return modeSkip
 	case (info.omitEmpty || info.omitZero) && fieldVal.Kind() == reflect.Struct && fieldVal.IsZero():
 		return modeSkip
-	case info.dive && info.diveOmitEmpty:
+	case info.diveOmitFlags != "" && info.diveOmitFlags[0] == '1':
 		return modeOmitZero
 	default:
 		return modeFull
@@ -968,8 +1024,9 @@ func (this *proxyContext) walkCyclicStruct(validatorSrc i18n.MessageSourceValida
 		info := parseValidateTag(f.Tag.Get("validate"))
 		childOpts := walkOptions{
 			structNamespace: opts.structNamespace + "." + strings.ToUpper(f.Name[:1]) + f.Name[1:],
-			diveRemaining:   info.diveCount,
+			diveOmitFlags:   info.diveOmitFlags,
 			mode:            childValidationMode(opts.mode, &f, fieldVal),
+			validateMapKeys: info.hasKeys,
 		}
 		childNS := namespace + "." + resolveConfigFieldName(&f)
 		if err := this.walkCyclic(validatorSrc, fieldVal, childNS, childOpts); err != nil {
