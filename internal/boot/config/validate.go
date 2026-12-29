@@ -2,10 +2,9 @@ package config
 
 import (
 	"errors"
-	"maps"
 	"reflect"
-	"slices"
 	"strings"
+	"sync"
 
 	"github.com/BeamFoundry/rays/internal/utils"
 	. "github.com/BeamFoundry/rays/pkg/core"
@@ -16,40 +15,23 @@ import (
 	entranslations "github.com/go-playground/validator/v10/translations/en"
 )
 
-// ValidationError represents a configuration validation failure with localized field error messages.
-type ValidationError struct {
-	wrapped error
-	*DefaultError
-	translations validator.ValidationErrorsTranslations
+// configValidator manages the localized MessageSourceValidator shared across a Config and its children,
+// and dynamically proxies unexported struct fields to exported shadow structs for validation.
+type configValidator struct {
+	validator i18n.MessageSourceValidator
+	mu        sync.Mutex
 }
 
-// NewValidationError constructs a ValidationError wrapping err with localized field translations.
-func NewValidationError(err error, translations validator.ValidationErrorsTranslations) *ValidationError {
-	keys := slices.Sorted(maps.Keys(translations))
-	msgs := make([]string, 0, len(keys))
-	for _, k := range keys {
-		msgs = append(msgs, translations[k])
-	}
-	return &ValidationError{
-		wrapped:      err,
-		DefaultError: NewError("ValidationError", strings.Join(msgs, "; ")),
-		translations: translations,
-	}
+// newConfigValidator constructs a configValidator initialized with the default English validator.
+func newConfigValidator() *configValidator {
+	v := &configValidator{}
+	v.initDefault()
+	return v
 }
 
-// Unwrap returns the underlying validation error.
-func (this *ValidationError) Unwrap() error {
-	return this.wrapped
-}
-
-// Translations returns the localized field-level validation error messages.
-func (this *ValidationError) Translations() validator.ValidationErrorsTranslations {
-	return this.translations
-}
-
-// initValidator initializes the default English MessageSourceValidator on this Config,
+// initDefault initializes the default English MessageSourceValidator,
 // configuring tag name resolution to report original unexported field names.
-func (this *Config) initValidator() {
+func (this *configValidator) initDefault() {
 	defaultLocale := en.New()
 	holder := i18n.DefaultLocaleContextHolder{}.New(defaultLocale)
 	messageSource := i18n.DefaultMessageSource{}.New(defaultLocale)
@@ -70,14 +52,19 @@ func (this *Config) initValidator() {
 	this.validator = i18n.DefaultMessageSourceValidator{}.New(holder, messageSource)
 }
 
-// getValidator returns this Config's MessageSourceValidator instance, lazily initializing it on a zero-value Config
-// while keeping constructed configs and child configs sharing their pre-initialized validator.
-func (this *Config) getValidator() i18n.MessageSourceValidator {
-	this.validatorLock.Lock()
-	defer this.validatorLock.Unlock()
-	if this.validator == nil {
-		this.initValidator()
+// set replaces the active MessageSourceValidator if non-nil.
+func (this *configValidator) set(v i18n.MessageSourceValidator) {
+	if v != nil {
+		this.mu.Lock()
+		defer this.mu.Unlock()
+		this.validator = v
 	}
+}
+
+// get returns the active MessageSourceValidator instance.
+func (this *configValidator) get() i18n.MessageSourceValidator {
+	this.mu.Lock()
+	defer this.mu.Unlock()
 	return this.validator
 }
 
@@ -109,9 +96,9 @@ func translateValidationErrors(v i18n.MessageSourceValidator, valErrs validator.
 	return translations
 }
 
-// ValidateExported validates an exported struct (or pointer to an exported struct) directly
+// validateExported validates an exported struct (or pointer to an exported struct) directly
 // using the configured MessageSourceValidator and returns a localized ValidationError on failure.
-func (this *Config) ValidateExported(obj any) Error {
+func (this *configValidator) validateExported(obj any) Error {
 	if obj != nil {
 		if val := reflect.ValueOf(obj); val.Kind() == reflect.Struct {
 			ptr := reflect.New(val.Type())
@@ -119,7 +106,7 @@ func (this *Config) ValidateExported(obj any) Error {
 			obj = ptr.Interface()
 		}
 	}
-	v := this.getValidator()
+	v := this.get()
 	if err := v.Validate(obj); err != nil {
 		if valErrs, ok := errors.AsType[validator.ValidationErrors](err); ok {
 			return NewValidationError(err, translateValidationErrors(v, valErrs))
@@ -131,7 +118,7 @@ func (this *Config) ValidateExported(obj any) Error {
 
 // validate validates struct fields on obj using the configured MessageSourceValidator,
 // dynamically proxying unexported fields to shadow exported fields while preserving validation tags.
-func (this *Config) validate(obj any) Error {
+func (this *configValidator) validate(obj any) Error {
 	val := reflect.ValueOf(obj)
 
 	// 1. Extract the original struct name
@@ -148,7 +135,6 @@ func (this *Config) validate(obj any) Error {
 	wrapperField := reflect.StructField{
 		Name: rootName,
 		Type: proxiedVal.Type(),
-		// We don't need any tags here; the validator automatically steps into exported struct fields
 	}
 	wrapperType := reflect.StructOf([]reflect.StructField{wrapperField})
 
@@ -156,8 +142,8 @@ func (this *Config) validate(obj any) Error {
 	wrapperVal := reflect.New(wrapperType).Elem()
 	wrapperVal.Field(0).Set(proxiedVal)
 
-	// 5. Pass a pointer to our fully-exported anonymous shadow struct to the MessageSourceValidator!
-	v := this.getValidator()
+	// 5. Pass a pointer to our fully-exported anonymous shadow struct to the MessageSourceValidator.
+	v := this.get()
 	if err := v.Validate(wrapperVal.Addr().Interface()); err != nil {
 		if valErrs, ok := errors.AsType[validator.ValidationErrors](err); ok {
 			return NewValidationError(err, translateValidationErrors(v, valErrs))
@@ -168,7 +154,7 @@ func (this *Config) validate(obj any) Error {
 }
 
 // proxyType recursively generates a new reflect.Type where all struct fields are capitalized.
-func (this *Config) proxyType(t reflect.Type) reflect.Type {
+func (this *configValidator) proxyType(t reflect.Type) reflect.Type {
 	switch t.Kind() {
 	case reflect.Pointer:
 		return reflect.PointerTo(this.proxyType(t.Elem()))
@@ -184,11 +170,11 @@ func (this *Config) proxyType(t reflect.Type) reflect.Type {
 			if tag != "" {
 				tag += " "
 			}
-			tag = tag + `private:"` + f.Name + `"`
+			tag += `private:"` + f.Name + `"`
 			fields = append(fields, reflect.StructField{
 				Name: exportName,
 				Type: this.proxyType(f.Type),
-				Tag:  reflect.StructTag(tag), // Preserve validation tags
+				Tag:  reflect.StructTag(tag),
 			})
 		}
 		return reflect.StructOf(fields)
@@ -199,14 +185,7 @@ func (this *Config) proxyType(t reflect.Type) reflect.Type {
 
 // proxyValue recursively traverses the data, extracts private fields using unsafe,
 // and populates the new dynamically generated shadow types.
-func (this *Config) proxyValue(v reflect.Value) reflect.Value {
-	//nolint:gocritic // Untestable for now
-	/*
-		if !v.IsValid() {
-			return v
-		}
-	*/
-
+func (this *configValidator) proxyValue(v reflect.Value) reflect.Value {
 	switch v.Kind() {
 	case reflect.Pointer:
 		if v.IsNil() {
@@ -220,7 +199,7 @@ func (this *Config) proxyValue(v reflect.Value) reflect.Value {
 	case reflect.Struct:
 		if !v.CanAddr() {
 			addrVal := reflect.New(v.Type())
-			addrVal.Elem().Set(v) // .Set() safely copies private fields in Go!
+			addrVal.Elem().Set(v)
 			v = addrVal.Elem()
 		}
 
@@ -228,7 +207,7 @@ func (this *Config) proxyValue(v reflect.Value) reflect.Value {
 		pt := this.proxyType(t)
 		pval := reflect.New(pt).Elem()
 
-		for i := 0; i < t.NumField(); i++ {
+		for i := range t.NumField() {
 			f := t.Field(i)
 			fieldVal := v.Field(i)
 
@@ -236,7 +215,6 @@ func (this *Config) proxyValue(v reflect.Value) reflect.Value {
 				fieldVal = UnprotectValue(fieldVal)
 			}
 
-			// Recursively proxy the extracted field
 			pval.Field(i).Set(this.proxyValue(fieldVal))
 		}
 		return pval
@@ -247,7 +225,7 @@ func (this *Config) proxyValue(v reflect.Value) reflect.Value {
 		}
 		pt := this.proxyType(v.Type())
 		pval := reflect.MakeSlice(pt, v.Len(), v.Cap())
-		for i := 0; i < v.Len(); i++ {
+		for i := range v.Len() {
 			pval.Index(i).Set(this.proxyValue(v.Index(i)))
 		}
 		return pval
@@ -260,13 +238,11 @@ func (this *Config) proxyValue(v reflect.Value) reflect.Value {
 		pval := reflect.MakeMap(pt)
 		iter := v.MapRange()
 		for iter.Next() {
-			// Proxy both keys and values recursively
 			pval.SetMapIndex(this.proxyValue(iter.Key()), this.proxyValue(iter.Value()))
 		}
 		return pval
 
 	default:
-		// Base case: primitives (strings, ints, etc.)
 		return v
 	}
 }

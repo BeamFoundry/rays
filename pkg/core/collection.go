@@ -2,6 +2,7 @@ package core
 
 import (
 	"iter"
+	"reflect"
 
 	. "github.com/BeamFoundry/rays/pkg/lang"
 )
@@ -149,4 +150,25 @@ type Map[K comparable, V any] interface {
 
 	// Size() returns the size of the Map
 	Size() int
+}
+
+// KeyValueEntry represents a key-value pair entry in a map or key-value configuration source.
+type KeyValueEntry[K comparable, V any] interface {
+	// KeyType returns the [reflect.Type] of K.
+	KeyType() reflect.Type
+
+	// ValueType returns the [reflect.Type] of V.
+	ValueType() reflect.Type
+
+	// Key returns the key corresponding to this entry.
+	Key() K
+
+	// Value returns the value corresponding to this entry.
+	Value() V
+
+	// SetValue replaces the value corresponding to this entry with the specified value.
+	SetValue(value V)
+
+	// Equals compares the specified object with this entry's value for equality.
+	Equals(value V) bool
 }

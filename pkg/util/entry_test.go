@@ -23,6 +23,10 @@ var _ = Describe("MapEntry", func() {
 
 		entry.SetValue("hello")
 		Expect(entry.Value()).To(Equal("hello"))
+
+		constructed := NewMapEntry("host", "localhost")
+		Expect(constructed.Key()).To(Equal("host"))
+		Expect(constructed.Value()).To(Equal("localhost"))
 	})
 
 	Context("Equals", func() {
