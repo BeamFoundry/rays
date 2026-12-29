@@ -1,6 +1,8 @@
 package config_test
 
 import (
+	"errors"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -531,5 +533,78 @@ var _ = Describe("Recursive struct validation", func() {
 		Expect(config.Validate(cfg, &EqWrapper{left: &DepthNode{}, right: nil}) != nil).To(Equal(directEqErr != nil))
 		directNeErr := cfg.ValidateExported(&DirectNeWrapper{Left: &DirectDepthNode{}, Right: nil})
 		Expect(config.Validate(cfg, &NeWrapper{left: &DepthNode{}, right: nil}) != nil).To(Equal(directNeErr != nil))
+	})
+
+	It("handles deep left-only chains, dual independent diamond DAGs, and validate:'-' cyclic fields in O(N)", func() {
+		type DualNode struct {
+			left  *DualNode
+			right *DualNode
+		}
+		// 24-element left-only chain would allocate gigabytes if reflect.StructOf expanded siblings
+		chain := &DualNode{}
+		for range 24 {
+			chain = &DualNode{left: chain}
+		}
+		cfg := config.NewConfig()
+		Expect(cfg.InitConfig()).NotTo(HaveOccurred())
+		Expect(config.Validate(cfg, chain)).NotTo(HaveOccurred())
+
+		// Two independent 20-level diamond DAGs in sibling fields (previously exponential mergeShapes)
+		makeDiamond := func(depth int) *DualNode {
+			cur := &DualNode{}
+			for range depth {
+				cur = &DualNode{left: cur, right: cur}
+			}
+			return cur
+		}
+		Expect(config.Validate(cfg, &DualNode{left: makeDiamond(20), right: makeDiamond(20)})).NotTo(HaveOccurred())
+
+		// Cyclic field tagged validate:"-" skips validating child fields while still rejecting runtime cycles
+		type SkippedNode struct {
+			next *SkippedNode `validate:"-"`
+			name string       `validate:"required"`
+		}
+		Expect(config.Validate(cfg, &SkippedNode{name: "root", next: &SkippedNode{name: ""}})).NotTo(HaveOccurred())
+
+		cyclicSkip := &SkippedNode{name: "root"}
+		cyclicSkip.next = cyclicSkip
+		cycleErr := config.Validate(cfg, cyclicSkip)
+		Expect(cycleErr).To(HaveOccurred())
+		Expect(cycleErr.Name()).To(Equal("configError"))
+
+		// Cover tag-free acyclic container fields and value-typed cyclic struct fields inside leaves
+		type InnerCyclic struct {
+			next *InnerCyclic
+		}
+		type RichCyclic struct {
+			ptr   *string
+			meta  map[string]string
+			next  *RichCyclic
+			inner InnerCyclic
+			tags  []string
+			book  Book
+		}
+		type RichWrapper struct {
+			embedded RichCyclic
+		}
+		s := "ok"
+		rw := &RichWrapper{
+			embedded: RichCyclic{
+				ptr:   &s,
+				tags:  []string{"a"},
+				meta:  map[string]string{"k": "v"},
+				book:  Book{pages: 10},
+				inner: InnerCyclic{next: nil},
+				next:  nil,
+			},
+		}
+		Expect(config.Validate(cfg, rw)).NotTo(HaveOccurred())
+
+		// Non-ValidationErrors failure returned by MessageSourceValidator propagates cleanly on cyclic types
+		cFail := config.NewConfig()
+		cFail.SetValidator(failingMessageValidator{err: errors.New("validator boom")})
+		valErr := config.Validate(cFail, rw)
+		Expect(valErr).To(HaveOccurred())
+		Expect(valErr.Error()).To(ContainSubstring("validator boom"))
 	})
 })
