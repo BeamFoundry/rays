@@ -77,14 +77,19 @@ func (e rebasedFieldError) StructNamespace() string {
 
 // validateTagInfo summarizes validator descent directives extracted from a field's validate tag.
 type validateTagInfo struct {
+	diveCount     int
 	skip          bool
 	structOnly    bool
+	noStructLevel bool
 	omitEmpty     bool
+	omitZero      bool
 	dive          bool
 	diveOmitEmpty bool
 }
 
-// parseValidateTag extracts descent-controlling directives from a validator/v10 tag string.
+// parseValidateTag extracts descent-controlling directives from a validator/v10 tag string,
+// distinguishing map-key directives (between keys and endkeys) from value directives and
+// counting outer dive levels for bounded container projection.
 func parseValidateTag(tag string) validateTagInfo {
 	if tag == "-" {
 		return validateTagInfo{skip: true}
@@ -95,14 +100,31 @@ func parseValidateTag(tag string) validateTagInfo {
 		switch part {
 		case "structonly":
 			info.structOnly = true
+		case "nostructlevel":
+			info.noStructLevel = true
 		case "omitempty":
 			info.omitEmpty = true
+		case "omitzero":
+			info.omitZero = true
 		}
 	}
 	if hasDive {
+		info.diveCount = 1
+		inKeys := false
 		for part := range strings.SplitSeq(after, ",") {
-			if part == "omitempty" {
-				info.diveOmitEmpty = true
+			switch part {
+			case "keys":
+				inKeys = true
+			case "endkeys":
+				inKeys = false
+			case "dive":
+				if !inKeys {
+					info.diveCount++
+				}
+			case "omitempty":
+				if !inKeys {
+					info.diveOmitEmpty = true
+				}
 			}
 		}
 	}
@@ -494,8 +516,9 @@ func (this *proxyContext) proxyStaticInto(v reflect.Value, targetType reflect.Ty
 
 // shallowType returns the 1-level shadow reflect.Type for a cyclic struct type t:
 // acyclic fields keep their full static shadow types and validate tags, while cyclic
-// fields use O(1) tag-free leaf types so validator/v10 checks container, unique, required,
-// omitempty, and cross-field eqfield/nefield tags without recursive type expansion.
+// fields use O(1) tag-free leaf types (retaining every container level requested by dive)
+// so validator/v10 checks container, unique, required, omitempty, and cross-field
+// eqfield/nefield tags without recursive type expansion.
 func (this *proxyContext) shallowType(t reflect.Type) reflect.Type {
 	if cached, ok := this.shallowCache[t]; ok {
 		return cached
@@ -504,7 +527,8 @@ func (this *proxyContext) shallowType(t reflect.Type) reflect.Type {
 	for f := range t.Fields() {
 		var ft reflect.Type
 		if this.isCyclic(f.Type) {
-			ft = this.leafType(f.Type)
+			info := parseValidateTag(f.Tag.Get("validate"))
+			ft = this.leafTypeWithDepth(f.Type, info.diveCount)
 		} else {
 			ft = proxyType(f.Type)
 		}
@@ -513,6 +537,22 @@ func (this *proxyContext) shallowType(t reflect.Type) reflect.Type {
 	out := reflect.StructOf(fields)
 	this.shallowCache[t] = out
 	return out
+}
+
+// leafTypeWithDepth preserves depth nested container layers requested by repeated dive
+// directives before terminating at the bounded leaf shadow type.
+func (this *proxyContext) leafTypeWithDepth(t reflect.Type, depth int) reflect.Type {
+	if depth <= 1 {
+		return this.leafType(t)
+	}
+	switch t.Kind() {
+	case reflect.Slice:
+		return reflect.SliceOf(this.leafTypeWithDepth(t.Elem(), depth-1))
+	case reflect.Map:
+		return reflect.MapOf(this.leafMapKeyType(t.Key()), this.leafTypeWithDepth(t.Elem(), depth-1))
+	default:
+		return this.leafType(t)
+	}
 }
 
 // leafType returns an O(1) tag-free shadow reflect.Type for a cyclic field type t,
@@ -549,14 +589,18 @@ func (this *proxyContext) leafMapKeyType(t reflect.Type) reflect.Type {
 	return this.leafElemType(t)
 }
 
-// leafElemType returns the depth-0 leaf type for a struct element or the kind-preserving
-// terminal shape for nested cyclic containers so collection element kinds remain intact.
+// leafElemType returns the depth-0 leaf type for a struct or pointer-to-struct element
+// (preserving exported fields for rules such as unique=Field), or the kind-preserving
+// terminal shape for nested cyclic containers.
 func (this *proxyContext) leafElemType(t reflect.Type) reflect.Type {
 	if !this.isCyclic(t) {
 		return this.proxyNoTagType(t)
 	}
 	if t.Kind() == reflect.Struct {
 		return this.leafStructType(t)
+	}
+	if t.Kind() == reflect.Pointer && t.Elem().Kind() == reflect.Struct {
+		return reflect.PointerTo(this.leafStructType(t.Elem()))
 	}
 	return this.leafTerminalType(t)
 }
@@ -807,11 +851,11 @@ func childValidationMode(parentMode validationMode, f *reflect.StructField, fiel
 	}
 	info := parseValidateTag(f.Tag.Get("validate"))
 	switch {
-	case info.skip || info.structOnly:
+	case info.skip || info.structOnly || info.noStructLevel:
 		return modeSkip
 	case (fieldVal.Kind() == reflect.Slice || fieldVal.Kind() == reflect.Map) && !info.dive:
 		return modeSkip
-	case info.omitEmpty && fieldVal.Kind() == reflect.Struct && fieldVal.IsZero():
+	case (info.omitEmpty || info.omitZero) && fieldVal.Kind() == reflect.Struct && fieldVal.IsZero():
 		return modeSkip
 	case info.dive && info.diveOmitEmpty:
 		return modeOmitZero

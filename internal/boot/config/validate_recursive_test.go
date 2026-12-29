@@ -731,4 +731,70 @@ var _ = Describe("Recursive struct validation", func() {
 			m:     map[string]MultiErrNode{"bad": {name: ""}},
 		})).NotTo(HaveOccurred())
 	})
+
+	It("handles Cycle 5 validation semantics: keys/endkeys omitempty, nested dive depths, unique=Field on []*N, omitzero, and nostructlevel", func() {
+		cfg := config.NewConfig()
+		Expect(cfg.InitConfig()).NotTo(HaveOccurred())
+
+		// 1. Map-key omitempty between keys and endkeys must not suppress required validation on zero map values
+		type ReqValNode struct {
+			next *ReqValNode
+			name string `validate:"required"`
+		}
+		type KeyOmitMapWrap struct {
+			items map[string]ReqValNode `validate:"dive,keys,omitempty,endkeys"`
+		}
+		keyOmitErr := config.Validate(cfg, &KeyOmitMapWrap{items: map[string]ReqValNode{"a": {}}})
+		Expect(keyOmitErr).To(HaveOccurred())
+		Expect(keyOmitErr.Name()).To(Equal("ValidationError"))
+
+		// 2. Preserve every container level requested by repeated dive directives (slices and maps)
+		type SimpleNode struct {
+			next *SimpleNode
+		}
+		type TripleDiveSlice struct {
+			items [][][]SimpleNode `validate:"dive,dive,dive"`
+		}
+		Expect(config.Validate(cfg, &TripleDiveSlice{items: [][][]SimpleNode{{{{next: nil}}}}})).NotTo(HaveOccurred())
+
+		type DoubleDiveMap struct {
+			items map[string]map[string]SimpleNode `validate:"dive,dive"`
+		}
+		Expect(config.Validate(cfg, &DoubleDiveMap{items: map[string]map[string]SimpleNode{"a": {"b": {next: nil}}}})).NotTo(HaveOccurred())
+
+		// Extra dive on an empty slice hits leafTypeWithDepth fallback cleanly without panicking
+		type EmptyExtraDive struct {
+			items []SimpleNode `validate:"dive,dive,dive"`
+		}
+		Expect(config.Validate(cfg, &EmptyExtraDive{items: []SimpleNode{}})).NotTo(HaveOccurred())
+
+		// 3. unique=Name on recursive pointer slice ([]*N) must not panic and must catch duplicates
+		type UniquePtrNode struct {
+			name     string           `validate:"required"`
+			children []*UniquePtrNode `validate:"unique=Name,dive"`
+		}
+		Expect(config.Validate(cfg, &UniquePtrNode{
+			name:     "root",
+			children: []*UniquePtrNode{{name: "alpha"}, {name: "beta"}},
+		})).NotTo(HaveOccurred())
+
+		dupPtrErr := config.Validate(cfg, &UniquePtrNode{
+			name:     "root",
+			children: []*UniquePtrNode{{name: "dup"}, {name: "dup"}},
+		})
+		Expect(dupPtrErr).To(HaveOccurred())
+		Expect(dupPtrErr.Name()).To(Equal("ValidationError"))
+
+		// 4. omitzero on zero struct and nostructlevel skip child field validation
+		type OmitZeroNode struct {
+			next  *OmitZeroNode
+			inner ReqValNode `validate:"omitzero"`
+		}
+		Expect(config.Validate(cfg, &OmitZeroNode{next: nil, inner: ReqValNode{next: nil}})).NotTo(HaveOccurred())
+
+		type NoStructLevelNode struct {
+			inner ReqValNode `validate:"nostructlevel"`
+		}
+		Expect(config.Validate(cfg, &NoStructLevelNode{inner: ReqValNode{name: ""}})).NotTo(HaveOccurred())
+	})
 })
