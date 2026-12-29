@@ -440,4 +440,96 @@ var _ = Describe("Recursive struct validation", func() {
 		Expect(cycleErr).To(HaveOccurred())
 		Expect(cycleErr.Name()).To(Equal("configError"))
 	})
+
+	It("memoizes shared DAG references across pointers, slices, and maps without exponential blowup", func() {
+		type DAG struct {
+			left  *DAG `validate:"-"`
+			right *DAG `validate:"-"`
+		}
+		// 20-level diamond DAG would have 2^20 = 1,048,576 paths without memoization
+		cur := &DAG{}
+		for range 20 {
+			cur = &DAG{left: cur, right: cur}
+		}
+		cfg := config.NewConfig()
+		Expect(cfg.InitConfig()).NotTo(HaveOccurred())
+		Expect(config.Validate(cfg, cur)).NotTo(HaveOccurred())
+
+		// Shared slice and map references reuse cached shapes and shadow containers
+		type SharedSlice struct {
+			items []SharedSlice
+		}
+		leafSlice := []SharedSlice{{items: nil}}
+		type SlicePair struct {
+			first  []SharedSlice
+			second []SharedSlice
+		}
+		Expect(config.Validate(cfg, &SlicePair{first: leafSlice, second: leafSlice})).NotTo(HaveOccurred())
+
+		type SharedMap struct {
+			items map[string]SharedMap
+		}
+		leafMap := map[string]SharedMap{"a": {items: nil}}
+		type MapPair struct {
+			first  map[string]SharedMap
+			second map[string]SharedMap
+		}
+		Expect(config.Validate(cfg, &MapPair{first: leafMap, second: leafMap})).NotTo(HaveOccurred())
+
+		// Pure mergeShapes branches: merging shallower then deeper and nil-keyed map with concrete map
+		type MapDepth struct {
+			items map[string]MapDepth
+			name  string
+		}
+		Expect(config.Validate(cfg, &MapDepth{
+			items: map[string]MapDepth{
+				"nilFirst": {name: "a"},
+				"deeper":   {name: "b", items: map[string]MapDepth{"c": {name: "c"}}},
+				"empty":    {name: "d", items: map[string]MapDepth{}},
+			},
+		})).NotTo(HaveOccurred())
+	})
+
+	It("preserves eqfield and nefield semantics for same-typed cyclic sibling fields of unequal depth", func() {
+		type DepthNode struct {
+			child *DepthNode
+		}
+		type EqWrapper struct {
+			left  *DepthNode
+			right *DepthNode `validate:"eqfield=Left"`
+		}
+		type NeWrapper struct {
+			left  *DepthNode
+			right *DepthNode `validate:"nefield=Left"`
+		}
+		cfg := config.NewConfig()
+		Expect(cfg.InitConfig()).NotTo(HaveOccurred())
+
+		// Equal depth
+		Expect(config.Validate(cfg, &EqWrapper{left: &DepthNode{}, right: &DepthNode{}})).NotTo(HaveOccurred())
+		Expect(config.Validate(cfg, &NeWrapper{left: &DepthNode{}, right: &DepthNode{}})).To(HaveOccurred())
+
+		// Unequal depth (left deeper than right, and right deeper than left)
+		Expect(config.Validate(cfg, &EqWrapper{left: &DepthNode{child: &DepthNode{}}, right: &DepthNode{}})).NotTo(HaveOccurred())
+		Expect(config.Validate(cfg, &EqWrapper{left: &DepthNode{}, right: &DepthNode{child: &DepthNode{}}})).NotTo(HaveOccurred())
+		Expect(config.Validate(cfg, &NeWrapper{left: &DepthNode{child: &DepthNode{}}, right: &DepthNode{}})).To(HaveOccurred())
+		Expect(config.Validate(cfg, &NeWrapper{left: &DepthNode{}, right: &DepthNode{child: &DepthNode{}}})).To(HaveOccurred())
+
+		// Non-nil vs nil matches direct validator/v10 semantics (same pointer type string).
+		type DirectDepthNode struct {
+			Child *DirectDepthNode
+		}
+		type DirectEqWrapper struct {
+			Left  *DirectDepthNode
+			Right *DirectDepthNode `validate:"eqfield=Left"`
+		}
+		type DirectNeWrapper struct {
+			Left  *DirectDepthNode
+			Right *DirectDepthNode `validate:"nefield=Left"`
+		}
+		directEqErr := cfg.ValidateExported(&DirectEqWrapper{Left: &DirectDepthNode{}, Right: nil})
+		Expect(config.Validate(cfg, &EqWrapper{left: &DepthNode{}, right: nil}) != nil).To(Equal(directEqErr != nil))
+		directNeErr := cfg.ValidateExported(&DirectNeWrapper{Left: &DirectDepthNode{}, Right: nil})
+		Expect(config.Validate(cfg, &NeWrapper{left: &DepthNode{}, right: nil}) != nil).To(Equal(directNeErr != nil))
+	})
 })

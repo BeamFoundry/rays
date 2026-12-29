@@ -29,9 +29,16 @@ type visitKey struct {
 	length int
 }
 
+// fillKey uniquely identifies a materialized shadow reference value so shared DAG nodes
+// are allocated once per target reflect.Type instead of expanded exponentially.
+type fillKey struct {
+	targetType reflect.Type
+	ref        visitKey
+}
+
 // shadowShape describes the unified concrete shadow type structure derived from one or
 // more runtime values of a cyclic Go type, preserving exact value-vs-pointer types across
-// heterogeneous recursion depths in slices and maps.
+// heterogeneous recursion depths in slices, maps, and same-typed sibling struct fields.
 type shadowShape struct {
 	staticType reflect.Type
 	origType   reflect.Type
@@ -41,13 +48,13 @@ type shadowShape struct {
 	kind       reflect.Kind
 }
 
-// mergeShapes unifies two shadowShape trees derived from the same original Go type,
-// returning a single shape compatible with every observed element depth.
+// mergeShapes returns a unified shadowShape tree compatible with both a and b without
+// mutating either input, preserving cached shapes used by shared DAG references.
 func mergeShapes(a, b *shadowShape) *shadowShape {
 	if a == nil {
 		return b
 	}
-	if b == nil {
+	if b == nil || a == b {
 		return a
 	}
 	if a.staticType != nil {
@@ -55,24 +62,44 @@ func mergeShapes(a, b *shadowShape) *shadowShape {
 	}
 	switch a.kind {
 	case reflect.Pointer, reflect.Slice:
-		a.elem = mergeShapes(a.elem, b.elem)
+		elem := mergeShapes(a.elem, b.elem)
+		if elem == a.elem {
+			return a
+		}
+		return &shadowShape{kind: a.kind, origType: a.origType, elem: elem}
 	case reflect.Map:
-		a.key = mergeShapes(a.key, b.key)
-		a.elem = mergeShapes(a.elem, b.elem)
+		k := mergeShapes(a.key, b.key)
+		e := mergeShapes(a.elem, b.elem)
+		if k == a.key && e == a.elem {
+			return a
+		}
+		return &shadowShape{kind: a.kind, origType: a.origType, key: k, elem: e}
 	default:
 		// Non-static shadow shapes only represent Pointer, Slice, Map, or Struct.
+		changed := false
+		fields := make([]*shadowShape, len(a.fields))
 		for i := range a.fields {
-			a.fields[i] = mergeShapes(a.fields[i], b.fields[i])
+			merged := mergeShapes(a.fields[i], b.fields[i])
+			fields[i] = merged
+			if merged != a.fields[i] {
+				changed = true
+			}
 		}
+		if !changed {
+			return a
+		}
+		return &shadowShape{kind: a.kind, origType: a.origType, fields: fields}
 	}
-	return a
 }
 
-// proxyContext caches type-cycle checks and tracks active ancestor references while
-// building validation shadow structs for a single validation pass.
+// proxyContext caches type-cycle checks, memoizes completed DAG shapes/types/values, and tracks
+// active ancestor references while building validation shadow structs for a single validation pass.
 type proxyContext struct {
 	cyclicCache map[reflect.Type]bool
 	active      map[visitKey]struct{}
+	shapeCache  map[visitKey]*shadowShape
+	typeCache   map[*shadowShape]reflect.Type
+	fillCache   map[fillKey]reflect.Value
 }
 
 // newProxyContext constructs a fresh proxyContext for a single validation invocation.
@@ -80,6 +107,9 @@ func newProxyContext() *proxyContext {
 	return &proxyContext{
 		cyclicCache: map[reflect.Type]bool{},
 		active:      map[visitKey]struct{}{},
+		shapeCache:  map[visitKey]*shadowShape{},
+		typeCache:   map[*shadowShape]reflect.Type{},
+		fillCache:   map[fillKey]reflect.Value{},
 	}
 }
 
@@ -243,7 +273,8 @@ func (this *configValidator) validateExported(obj any) Error {
 // validate validates struct fields on obj using the configured MessageSourceValidator,
 // dynamically proxying unexported fields to shadow exported fields while preserving validation tags.
 // Self-referential and mutually recursive struct types are proxied into unified concrete shadow
-// types derived from runtime values, returning a structured configError on runtime cycles.
+// types derived from runtime values, returning a structured configError if a runtime reference
+// cycle is encountered across pointers, slices, maps, or structs.
 func (this *configValidator) validate(obj any) Error {
 	val := reflect.ValueOf(obj)
 
@@ -305,8 +336,8 @@ func proxyType(t reflect.Type) reflect.Type {
 }
 
 // proxyValue builds a shadow value for v. Acyclic types use the static proxyType path;
-// cyclic types build a unified concrete shadowShape (rejecting runtime cycles with configError),
-// materialize exact Go reflect.Types without interface wrappers, and populate the shadow value.
+// cyclic types build a unified concrete shadowShape (rejecting runtime cycles with configError
+// and reusing completed DAG nodes), materialize exact Go reflect.Types, and populate the shadow value.
 func (this *proxyContext) proxyValue(v reflect.Value) (reflect.Value, Error) {
 	if !this.isCyclic(v.Type()) {
 		return this.proxyStaticValue(v), nil
@@ -380,7 +411,8 @@ func (this *proxyContext) proxyStaticValue(v reflect.Value) reflect.Value {
 	}
 }
 
-// buildShape walks v to compute a unified shadowShape tree while detecting active runtime cycles.
+// buildShape walks v to compute a unified shadowShape tree while detecting active runtime cycles
+// and reusing completed reference shapes across shared DAG edges.
 func (this *proxyContext) buildShape(v reflect.Value) (*shadowShape, Error) {
 	t := v.Type()
 	if !this.isCyclic(t) {
@@ -399,13 +431,17 @@ func (this *proxyContext) buildShape(v reflect.Value) (*shadowShape, Error) {
 	}
 }
 
-// buildPointerShape computes the shadowShape for a cyclic pointer, rejecting active pointer cycles.
+// buildPointerShape computes the shadowShape for a cyclic pointer, rejecting active pointer cycles
+// and memoizing completed shapes for shared DAG targets.
 func (this *proxyContext) buildPointerShape(v reflect.Value) (*shadowShape, Error) {
 	shape := &shadowShape{kind: reflect.Pointer, origType: v.Type()}
 	if v.IsNil() {
 		return shape, nil
 	}
 	key := visitKey{typ: v.Type(), ptr: v.Pointer()}
+	if cached, ok := this.shapeCache[key]; ok {
+		return cached, nil
+	}
 	if _, exists := this.active[key]; exists {
 		return nil, NewError(configErrorName, fmt.Sprintf("cyclic reference detected while validating type %s", v.Type()))
 	}
@@ -417,10 +453,13 @@ func (this *proxyContext) buildPointerShape(v reflect.Value) (*shadowShape, Erro
 		return nil, err
 	}
 	shape.elem = elemShape
+	this.shapeCache[key] = shape
 	return shape, nil
 }
 
-// buildStructShape computes the shadowShape for a cyclic struct across all its fields.
+// buildStructShape computes the shadowShape for a cyclic struct across all its fields,
+// unifying same-typed cyclic sibling fields so cross-field comparisons (such as eqfield
+// and nefield) observe matching shadow types.
 func (this *proxyContext) buildStructShape(v reflect.Value) (*shadowShape, Error) {
 	if !v.CanAddr() {
 		addrVal := reflect.New(v.Type())
@@ -431,6 +470,7 @@ func (this *proxyContext) buildStructShape(v reflect.Value) (*shadowShape, Error
 	t := v.Type()
 	numFields := t.NumField()
 	fieldShapes := make([]*shadowShape, numFields)
+	var byType map[reflect.Type]*shadowShape
 	for i := range numFields {
 		f := t.Field(i)
 		fieldVal := v.Field(i)
@@ -442,19 +482,33 @@ func (this *proxyContext) buildStructShape(v reflect.Value) (*shadowShape, Error
 			return nil, err
 		}
 		fieldShapes[i] = fs
+		if fs.staticType == nil {
+			if byType == nil {
+				byType = map[reflect.Type]*shadowShape{}
+			}
+			byType[f.Type] = mergeShapes(byType[f.Type], fs)
+		}
+	}
+	for i, fs := range fieldShapes {
+		if fs.staticType == nil {
+			fieldShapes[i] = byType[t.Field(i).Type]
+		}
 	}
 	return &shadowShape{kind: reflect.Struct, origType: t, fields: fieldShapes}, nil
 }
 
 // buildSliceShape computes the unified shadowShape across all elements of a cyclic slice,
-// keying active cycle checks on type, starting pointer, and slice length so prefix views
-// sharing a backing array are not mistaken for cycles.
+// keying active cycle checks and shape memoization on type, starting pointer, and slice length
+// so prefix views sharing a backing array are not mistaken for cycles.
 func (this *proxyContext) buildSliceShape(v reflect.Value) (*shadowShape, Error) {
 	shape := &shadowShape{kind: reflect.Slice, origType: v.Type()}
 	if v.IsNil() || v.Len() == 0 {
 		return shape, nil
 	}
 	key := visitKey{typ: v.Type(), ptr: v.Pointer(), length: v.Len()}
+	if cached, ok := this.shapeCache[key]; ok {
+		return cached, nil
+	}
 	if _, exists := this.active[key]; exists {
 		return nil, NewError(configErrorName, fmt.Sprintf("cyclic reference detected while validating type %s", v.Type()))
 	}
@@ -470,17 +524,21 @@ func (this *proxyContext) buildSliceShape(v reflect.Value) (*shadowShape, Error)
 		elemShape = mergeShapes(elemShape, es)
 	}
 	shape.elem = elemShape
+	this.shapeCache[key] = shape
 	return shape, nil
 }
 
 // buildMapShape computes the unified shadowShape across all keys and values of a cyclic map,
-// rejecting active map cycles.
+// rejecting active map cycles and memoizing completed shapes for shared maps.
 func (this *proxyContext) buildMapShape(v reflect.Value) (*shadowShape, Error) {
 	shape := &shadowShape{kind: reflect.Map, origType: v.Type()}
 	if v.IsNil() || v.Len() == 0 {
 		return shape, nil
 	}
 	key := visitKey{typ: v.Type(), ptr: v.Pointer()}
+	if cached, ok := this.shapeCache[key]; ok {
+		return cached, nil
+	}
 	if _, exists := this.active[key]; exists {
 		return nil, NewError(configErrorName, fmt.Sprintf("cyclic reference detected while validating type %s", v.Type()))
 	}
@@ -503,6 +561,7 @@ func (this *proxyContext) buildMapShape(v reflect.Value) (*shadowShape, Error) {
 	}
 	shape.key = keyShape
 	shape.elem = elemShape
+	this.shapeCache[key] = shape
 	return shape, nil
 }
 
@@ -518,7 +577,8 @@ func (this *proxyContext) materializeMapSideType(side *shadowShape, origSide ref
 	return proxyType(origSide)
 }
 
-// materializeType converts a unified shadowShape into a concrete Go reflect.Type.
+// materializeType converts a unified shadowShape into a concrete Go reflect.Type,
+// caching results by shape pointer to avoid re-materializing shared DAG subgraphs.
 func (this *proxyContext) materializeType(s *shadowShape) reflect.Type {
 	if s == nil {
 		return placeholderType
@@ -526,15 +586,19 @@ func (this *proxyContext) materializeType(s *shadowShape) reflect.Type {
 	if s.staticType != nil {
 		return s.staticType
 	}
+	if cached, ok := this.typeCache[s]; ok {
+		return cached
+	}
+	var materialized reflect.Type
 	switch s.kind {
 	case reflect.Pointer:
-		return reflect.PointerTo(this.materializeType(s.elem))
+		materialized = reflect.PointerTo(this.materializeType(s.elem))
 	case reflect.Slice:
-		return reflect.SliceOf(this.materializeType(s.elem))
+		materialized = reflect.SliceOf(this.materializeType(s.elem))
 	case reflect.Map:
 		kt := this.materializeMapSideType(s.key, s.origType.Key())
 		et := this.materializeMapSideType(s.elem, s.origType.Elem())
-		return reflect.MapOf(kt, et)
+		materialized = reflect.MapOf(kt, et)
 	default:
 		// Non-static shadow shapes only represent Pointer, Slice, Map, or Struct.
 		fields := make([]reflect.StructField, len(s.fields))
@@ -542,12 +606,15 @@ func (this *proxyContext) materializeType(s *shadowShape) reflect.Type {
 			f := s.origType.Field(i)
 			fields[i] = shadowStructField(&f, this.materializeType(s.fields[i]))
 		}
-		return reflect.StructOf(fields)
+		materialized = reflect.StructOf(fields)
 	}
+	this.typeCache[s] = materialized
+	return materialized
 }
 
 // fillValue populates a newly constructed shadow value of type targetType from runtime value v
-// according to the unified shape computed by buildShape.
+// according to the unified shape computed by buildShape, memoizing shared reference values
+// per targetType so DAGs are populated in linear time relative to unique objects.
 func (this *proxyContext) fillValue(v reflect.Value, s *shadowShape, targetType reflect.Type) reflect.Value {
 	if s.staticType != nil {
 		return this.proxyStaticValue(v)
@@ -557,24 +624,44 @@ func (this *proxyContext) fillValue(v reflect.Value, s *shadowShape, targetType 
 		if v.IsNil() {
 			return reflect.Zero(targetType)
 		}
+		fk := fillKey{targetType: targetType, ref: visitKey{typ: v.Type(), ptr: v.Pointer()}}
+		if cached, ok := this.fillCache[fk]; ok {
+			return cached
+		}
 		elem := this.fillValue(v.Elem(), s.elem, targetType.Elem())
 		ptr := reflect.New(targetType.Elem())
 		ptr.Elem().Set(elem)
+		this.fillCache[fk] = ptr
 		return ptr
 
 	case reflect.Slice:
 		if v.IsNil() {
 			return reflect.Zero(targetType)
 		}
+		if v.Len() == 0 {
+			return reflect.MakeSlice(targetType, 0, v.Cap())
+		}
+		fk := fillKey{targetType: targetType, ref: visitKey{typ: v.Type(), ptr: v.Pointer(), length: v.Len()}}
+		if cached, ok := this.fillCache[fk]; ok {
+			return cached
+		}
 		pval := reflect.MakeSlice(targetType, v.Len(), v.Cap())
 		for i := range v.Len() {
 			pval.Index(i).Set(this.fillValue(v.Index(i), s.elem, targetType.Elem()))
 		}
+		this.fillCache[fk] = pval
 		return pval
 
 	case reflect.Map:
 		if v.IsNil() {
 			return reflect.Zero(targetType)
+		}
+		if v.Len() == 0 {
+			return reflect.MakeMap(targetType)
+		}
+		fk := fillKey{targetType: targetType, ref: visitKey{typ: v.Type(), ptr: v.Pointer()}}
+		if cached, ok := this.fillCache[fk]; ok {
+			return cached
 		}
 		pval := reflect.MakeMap(targetType)
 		iter := v.MapRange()
@@ -583,6 +670,7 @@ func (this *proxyContext) fillValue(v reflect.Value, s *shadowShape, targetType 
 			pv := this.fillValue(iter.Value(), s.elem, targetType.Elem())
 			pval.SetMapIndex(pk, pv)
 		}
+		this.fillCache[fk] = pval
 		return pval
 
 	default:
