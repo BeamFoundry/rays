@@ -238,6 +238,12 @@ type ConfigurationParser interface {
 	ParseConfigurationFilesystem(fsys fs.FS, loader func(m map[string]any, profile string)) Error
 }
 
+// KeyValueConfigurationParser represents the interface an object parsing a filesystem for flat
+// key-value configuration files (such as Java .properties) needs to implement.
+type KeyValueConfigurationParser interface {
+	ParseKeyValueFilesystem(fsys fs.FS, loader func(entries []KeyValueEntry[string, string], profile string) Error) Error
+}
+
 // InitializingContext represent a limited set of container functions avaiiable during a container initializing.
 // Mainly used by [BeamProvider] implementations.
 type InitializingContext interface {

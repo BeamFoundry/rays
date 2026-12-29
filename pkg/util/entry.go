@@ -2,12 +2,24 @@ package util
 
 import (
 	"reflect"
+
+	. "github.com/BeamFoundry/rays/pkg/core"
 )
 
-// MapEntry is default [MapEntry] implementation.
+// MapEntry is the default [KeyValueEntry] implementation.
 type MapEntry[K comparable, V any] struct {
 	key   K
 	value V
+}
+
+var _ KeyValueEntry[string, string] = (*MapEntry[string, string])(nil)
+
+// NewMapEntry constructs a new [MapEntry] initialized with the provided key and value.
+func NewMapEntry[K comparable, V any](key K, value V) *MapEntry[K, V] {
+	return &MapEntry[K, V]{
+		key:   key,
+		value: value,
+	}
 }
 
 // KeyType() implements [MapEntry.KeyType].
