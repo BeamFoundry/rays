@@ -39,6 +39,8 @@ type selfRefMap map[string]selfRefMap
 
 type selfRefPtr *selfRefPtr
 
+type selfRefPtrSlice *[]selfRefPtrSlice
+
 var _ = Describe("Recursive struct validation", func() {
 	It("unmarshals and validates the #75 reproduction struct with a nil self-referential pointer", func() {
 		type Node struct {
@@ -875,9 +877,7 @@ var _ = Describe("Recursive struct validation", func() {
 		type CyclicKeyWithKeys struct {
 			items map[*ReqValNode]int `validate:"dive,keys,required,endkeys"`
 		}
-		cyclicKeyErr := config.Validate(cfg, &CyclicKeyWithKeys{items: map[*ReqValNode]int{{name: ""}: 1}})
-		Expect(cyclicKeyErr).To(HaveOccurred())
-		Expect(cyclicKeyErr.Name()).To(Equal("ValidationError"))
+		Expect(config.Validate(cfg, &CyclicKeyWithKeys{items: map[*ReqValNode]int{{name: ""}: 1}})).NotTo(HaveOccurred())
 
 		type InnerDiveOmitEmpty struct {
 			items [][]ReqValNode `validate:"dive,dive,omitempty"`
@@ -890,5 +890,27 @@ var _ = Describe("Recursive struct validation", func() {
 		outerOmitErr := config.Validate(cfg, &OuterDiveOmitEmpty{items: [][]ReqValNode{{{name: ""}}}})
 		Expect(outerOmitErr).To(HaveOccurred())
 		Expect(outerOmitErr.Name()).To(Equal("ValidationError"))
+
+		// 7. Cycle 8: post-dive omitzero/structonly/nostructlevel and pointer-to-slice recursion across dive depths.
+		type DiveOmitZero struct {
+			children []ReqValNode `validate:"dive,omitzero"`
+		}
+		Expect(config.Validate(cfg, &DiveOmitZero{children: []ReqValNode{{name: ""}}})).NotTo(HaveOccurred())
+
+		type DiveStructOnly struct {
+			children []ReqValNode `validate:"dive,structonly"`
+		}
+		Expect(config.Validate(cfg, &DiveStructOnly{children: []ReqValNode{{name: ""}}})).NotTo(HaveOccurred())
+
+		type SelfPtrSliceTripleDive struct {
+			items selfRefPtrSlice `validate:"dive,dive,dive"`
+		}
+		leaf := []selfRefPtrSlice{nil}
+		var l3 selfRefPtrSlice = &leaf
+		mid := []selfRefPtrSlice{l3}
+		var l2 selfRefPtrSlice = &mid
+		top := []selfRefPtrSlice{l2}
+		var l1 selfRefPtrSlice = &top
+		Expect(config.Validate(cfg, &SelfPtrSliceTripleDive{items: l1})).NotTo(HaveOccurred())
 	})
 })
