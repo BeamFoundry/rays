@@ -2193,7 +2193,7 @@ var _ = Describe("config", func() {
 		Expect(target.regions["east"]).To(Equal("plain-east"))
 		Expect(target.regions["[east]"]).To(Equal("override-bracket-east"))
 
-		// childMapSubConfig formats error components canonically when a mapped key contains brackets.
+		// childMapSubConfig formats error components canonically when a mapped key contains brackets or raw non-UTF-8 bytes.
 		type BracketedNested struct {
 			Section struct {
 				Host string
@@ -2208,6 +2208,27 @@ var _ = Describe("config", func() {
 		Expect(nestedErr.Name()).To(Equal("InvalidTypeKeyError"))
 		nestedAttrs := core.UnprotectValue(reflect.ValueOf(nestedErr).Elem().FieldByName("DefaultError").Elem().FieldByName("attributes")).Interface()
 		Expect(nestedAttrs).To(Equal([]any{"key", "a[b]", "components", `[a\[b\]]`}))
+
+		type NonUTF8Nested struct {
+			Section struct {
+				Host string
+			} `config:"a\xff[b]"`
+		}
+		cBadRaw := config.NewConfigFor(map[string]any{
+			"a\xff[b]": []any{"not-a-map"},
+		})
+		Expect(cBadRaw.InitConfig()).NotTo(HaveOccurred())
+		rawErr := cBadRaw.UnmarshalExported(&NonUTF8Nested{})
+		Expect(rawErr).To(HaveOccurred())
+		Expect(rawErr.Name()).To(Equal("InvalidTypeKeyError"))
+		rawAttrs := core.UnprotectValue(reflect.ValueOf(rawErr).Elem().FieldByName("DefaultError").Elem().FieldByName("attributes")).Interface()
+		Expect(rawAttrs).To(Equal([]any{"key", "a\xff[b]", "components", "[a\xff\\[b\\]]"}))
+
+		cRawLookup := config.NewConfigFor(map[string]any{
+			"a\xff[b]": "raw-byte-val",
+		})
+		Expect(cRawLookup.InitConfig()).NotTo(HaveOccurred())
+		Expect(cRawLookup.GetConfigValue("[a\xff\\[b\\]]")).To(Equal("raw-byte-val"))
 	})
 
 	It("preserves literal brackets in raw map keys and distinguishes leading-zero keys while canonicalizing [+1] slice indices", func() {

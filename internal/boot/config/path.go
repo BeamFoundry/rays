@@ -78,13 +78,18 @@ func writeBracketEscapedRune(b *bytes.Buffer, r rune) {
 	b.WriteRune(r)
 }
 
-// formatBracketSegment wraps a literal segment value in [...] with '\', '[', and ']' escaped.
+// formatBracketSegment wraps a literal segment value in [...] with '\', '[', and ']' escaped,
+// iterating byte-wise so arbitrary non-UTF-8 bytes are preserved verbatim.
 func formatBracketSegment(seg string) string {
 	var b bytes.Buffer
 	b.Grow(len(seg) + 2)
 	b.WriteByte('[')
-	for _, r := range seg {
-		writeBracketEscapedRune(&b, r)
+	for i := range len(seg) {
+		ch := seg[i]
+		if ch == '\\' || ch == '[' || ch == ']' {
+			b.WriteByte('\\')
+		}
+		b.WriteByte(ch)
 	}
 	b.WriteByte(']')
 	return b.String()
