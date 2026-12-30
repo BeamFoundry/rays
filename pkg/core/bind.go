@@ -285,6 +285,13 @@ func scanPlaceholderBody(raw string, start int) (endIdx, colonIdx int, err Error
 	for i := start; i < len(raw); i++ {
 		c := raw[i]
 		if colonIdx < 0 {
+			if inBracket && c == '\\' && i+1 < len(raw) {
+				next := raw[i+1]
+				if next == '[' || next == ']' || next == '\\' {
+					i++
+					continue
+				}
+			}
 			if c == '[' {
 				inBracket = true
 				continue

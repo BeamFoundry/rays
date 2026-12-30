@@ -590,12 +590,20 @@ var _ = Describe("Tag Parsing & Struct Binding", func() {
 					"app.env":       "prod",
 					"app.cache.ttl": "45s",
 					"[a:b].c":       "bracketed-val",
+					`[a\]b:c]`:      "escaped-right-val",
+					`[a\[b\]:c]`:    "escaped-both-val",
+					`[a\\]`:         "escaped-slash-val",
 				},
 				subs: map[string]func(dst any) Error{
 					"app.cache.method": func(dst any) Error {
 						s := dst.(*CacheMethodSpec)
 						s.TTL = 5 * time.Minute
 						s.CacheNil = true
+						return nil
+					},
+					`[a\[b\]].cache`: func(dst any) Error {
+						s := dst.(*CacheMethodSpec)
+						s.TTL = 2 * time.Minute
 						return nil
 					},
 				},
@@ -614,6 +622,17 @@ var _ = Describe("Tag Parsing & Struct Binding", func() {
 			Expect(spec.TTL).To(Equal(45 * time.Second))
 			Expect(spec.CacheNil).To(BeTrue())
 			Expect(spec.AliasKey).To(Equal("cache-prod-redis:primary-bracketed-val"))
+
+			type escapedHost struct {
+				Fn func() `@:"Cache${[a\\[b\\]].cache}{AliasKey=${[a\\]b:c]:fb1}-${[a\\[b\\]:c]:fb2}-${[a\\\\]:fb3}-${[missing\\]k:c]:def:val}}"`
+			}
+			fEsc, _ := reflect.TypeFor[escapedHost]().FieldByName("Fn")
+			var escSpec CacheMethodSpec
+			present, err = tc.BindMember(&fEsc, "Cache", &escSpec)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(present).To(BeTrue())
+			Expect(escSpec.TTL).To(Equal(2 * time.Minute))
+			Expect(escSpec.AliasKey).To(Equal("escaped-right-val-escaped-both-val-escaped-slash-val-def:val"))
 		})
 
 		It("errors on missing config key without default, missing config section, unknown keys, and unexported target fields", func() {
@@ -1033,7 +1052,7 @@ var _ = Describe("Tag Parsing & Struct Binding", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(resolved).To(Equal("prod-suffix"))
 
-			for _, badExpr := range []string{"${unclosed", "${}", "${:fallback}", "${[a.b}", "${app.broken}"} {
+			for _, badExpr := range []string{"${unclosed", "${}", "${:fallback}", "${[a.b}", `${[a\]}`, `${[a\}`, "${app.broken}"} {
 				_, err = tc.ResolveTagValue(badExpr)
 				Expect(err).To(HaveOccurred(), "expected error for %q", badExpr)
 			}

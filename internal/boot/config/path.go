@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"strconv"
 	"strings"
 
@@ -37,9 +38,67 @@ func parseSliceIndexSegment(seg string) (idx int, rank sliceMatchRank, ok bool) 
 	}, true
 }
 
+// parseBracketedSegment parses a leading or dot-separated bracketed segment ([...]) starting at
+// start (where path[start] == '['), decoding strict backslash escapes (\[, \], \\) and rejecting
+// empty segments, unescaped '[', unknown escapes, and unclosed brackets.
+func parseBracketedSegment(path string, start int) (decoded string, nextIdx int, err Error) {
+	var b bytes.Buffer
+	for j := start + 1; j < len(path); j++ {
+		switch path[j] {
+		case '\\':
+			if j+1 >= len(path) {
+				return "", 0, NewInvalidPathError(path)
+			}
+			next := path[j+1]
+			if next != '[' && next != ']' && next != '\\' {
+				return "", 0, NewInvalidPathError(path)
+			}
+			b.WriteByte(next)
+			j++
+		case '[':
+			return "", 0, NewInvalidPathError(path)
+		case ']':
+			if b.Len() == 0 {
+				return "", 0, NewInvalidPathError(path)
+			}
+			return b.String(), j + 1, nil
+		default:
+			b.WriteByte(path[j])
+		}
+	}
+	return "", 0, NewInvalidPathError(path)
+}
+
+// writeBracketEscapedRune writes r to b, prefixing literal '\', '[', and ']' with '\'
+// so it can safely appear inside a bracketed Rays configuration path segment.
+func writeBracketEscapedRune(b *bytes.Buffer, r rune) {
+	if r == '\\' || r == '[' || r == ']' {
+		b.WriteByte('\\')
+	}
+	b.WriteRune(r)
+}
+
+// formatBracketSegment wraps a literal segment value in [...] with '\', '[', and ']' escaped,
+// iterating byte-wise so arbitrary non-UTF-8 bytes are preserved verbatim.
+func formatBracketSegment(seg string) string {
+	var b bytes.Buffer
+	b.Grow(len(seg) + 2)
+	b.WriteByte('[')
+	for i := range len(seg) {
+		ch := seg[i]
+		if ch == '\\' || ch == '[' || ch == ']' {
+			b.WriteByte('\\')
+		}
+		b.WriteByte(ch)
+	}
+	b.WriteByte(']')
+	return b.String()
+}
+
 // parsePathSegments parses and validates a dot-separated configuration path into decoded segments.
 // Unbracketed segments must consist of ASCII word characters ([A-Za-z0-9_]+); dot-separated
-// bracketed segments ([...]) may contain any non-bracket characters and must be non-empty.
+// bracketed segments ([...]) must be non-empty and support strict backslash escaping for literal
+// brackets and backslashes (\[, \], \\), rejecting unescaped '[' and unknown escapes.
 // Attached index brackets (e.g. books[0].title, matrix[0][1]) are parsed as explicit slice-index
 // segments when their inner value is a valid non-negative integer.
 func parsePathSegments(path string) ([]pathSegment, Error) {
@@ -51,16 +110,12 @@ func parsePathSegments(path string) ([]pathSegment, Error) {
 	i := 0
 	for i < len(path) {
 		if path[i] == '[' {
-			end := strings.IndexByte(path[i+1:], ']')
-			if end <= 0 {
-				return nil, NewInvalidPathError(path)
-			}
-			inner := path[i+1 : i+1+end]
-			if strings.ContainsRune(inner, '[') {
-				return nil, NewInvalidPathError(path)
+			inner, nextIdx, err := parseBracketedSegment(path, i)
+			if err != nil {
+				return nil, err
 			}
 			segments = append(segments, pathSegment{value: inner})
-			i += end + 2
+			i = nextIdx
 		} else {
 			start := i
 			for i < len(path) && isWordByte(path[i]) {

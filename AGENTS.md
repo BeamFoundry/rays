@@ -57,9 +57,12 @@ Underscore-import (`_`) both external Rays modules and your own application pack
     pairs), and verbatim values (no parse-time `${...}` expansion). `.properties` files can define brand-new keys
     standalone **and** replace existing YAML/JSON keys case-insensitively in place (preserving original key casing),
     index/extend slices with attached `books[0].title` or dotted `books.0.title` paths, use unescaped non-word segment
-    characters (such as hyphens or slashes, e.g. `server.max-conns=10`) or Java escapes (such as `\.`, `\:`, `\=`, or
-    escaped spaces) automatically canonicalized into bracketed Rays segments (`[max-conns]`, `[a.b]`)—except literal
-    `[` and `]` characters, which are reserved for path/index syntax and not supported in key segments—and bind
+    characters (such as hyphens or slashes, e.g. `server.max-conns=10`) or Java escapes (such as `\.`, `\:`, `\=`,
+    escaped spaces, `\[`, `\]`, `\u005B`, `\u005D`, or `\\`) automatically canonicalized into bracketed Rays segments
+    (`[max-conns]`, `[a.b]`, `[a\[b\]]`, `[a\\b]`)—bracketed Rays path segments support strict backslash escaping for
+    literal `[`, `]`, and `\` (`\[`, `\]`, `\\`, rejecting unescaped `[` and unknown escapes with `InvalidPathError`),
+    while unescaped brackets in `.properties` retain structural Rays syntax (`books[0]`, `[a.b]`, with malformed
+    unescaped brackets such as `port]=8080` or `[a[b]]=1` still returning `InvalidPathError`)—and bind
     comma-separated values into scalar slices (e.g. `app.brokers=a,b` → `[]string`, also supported for whole-slice
     `AddOverride`). Structural conflicts (e.g. `a=1` and `a.b=2`, or `a.foo=1` and `a[0]=2`) return an error during
     `InitConfig()`.
