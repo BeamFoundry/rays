@@ -7,7 +7,7 @@ require (
 	github.com/go-playground/universal-translator v0.18.2
 	github.com/go-playground/validator/v10 v10.30.6
 	github.com/onsi/ginkgo/v2 v2.39.1
-	github.com/onsi/gomega v1.47.1
+	github.com/onsi/gomega v1.47.6
 	github.com/timandy/routine v1.1.6
 	golang.org/x/sys v0.51.0
 	golang.org/x/term v0.49.0
