@@ -2075,7 +2075,7 @@ var _ = Describe("config", func() {
 			"server.port": map[string]any{"host": "localhost"},
 		})
 
-		for _, invalid := range []string{"", ".", ".port", "port.", "a..b", "[]", "[port", "port]", "[a]b", "[a[b]]", "-port"} {
+		for _, invalid := range []string{"", ".", ".port", "port.", "a..b", "[]", "[port", "port]", "[a]b", "[a[b]]", "-port", `[a\`, `[a\]`, `[a\x]`, `[a\t]`, `[a\\\]`, `books[\[0\]]`} {
 			addErr := c.AddOverride(invalid, "x")
 			Expect(addErr).To(HaveOccurred(), invalid)
 			Expect(addErr.Name()).To(Equal("InvalidPathError"), invalid)
@@ -2117,6 +2117,97 @@ var _ = Describe("config", func() {
 		v, err = c.GetConfigValue("[server.port].host")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(v).To(Equal("127.0.0.1"))
+	})
+
+	It("supports escaped literal brackets and backslashes in bracketed path segments across all config operations", func() {
+		c := config.NewConfig()
+		Expect(c.LoadDefaultConfig(map[string]any{
+			"a[b]": map[string]any{
+				"host": "default-host",
+				"port": 8080,
+			},
+		})).NotTo(HaveOccurred())
+		Expect(c.CopyDefaultConfig(`[a\[b\]]`, "copied")).NotTo(HaveOccurred())
+		Expect(c.LoadConfig(map[string]any{
+			"regions": map[string]any{
+				"east":   "plain-east",
+				"[east]": "bracket-east",
+			},
+			"a[b]": map[string]any{
+				"host": "base-host",
+				"port": 9090,
+			},
+			"a]b":  "right-bracket",
+			"a[b":  "left-bracket",
+			`a\b`:  "backslash",
+			`a\]b`: "backslash-right-bracket",
+			"[":    "open-only",
+			"]":    "close-only",
+			`\`:    "slash-only",
+			"a[0]": []any{"zero", "one"},
+		})).NotTo(HaveOccurred())
+
+		Expect(c.AddOverride(`regions.[\[east\]]`, "override-bracket-east")).NotTo(HaveOccurred())
+		Expect(c.AddOverride(`[a\[b\]].host`, "override-host")).NotTo(HaveOccurred())
+		Expect(c.AddOverride(`[a\]b]`, "override-right")).NotTo(HaveOccurred())
+		Expect(c.AddOverride(`[a\[b]`, "override-left")).NotTo(HaveOccurred())
+		Expect(c.AddOverride(`[a\\b]`, "override-slash")).NotTo(HaveOccurred())
+		Expect(c.AddOverride(`[a\\\]b]`, "override-slash-right")).NotTo(HaveOccurred())
+		Expect(c.AddOverride(`[\[]`, "override-open")).NotTo(HaveOccurred())
+		Expect(c.AddOverride(`[\]]`, "override-close")).NotTo(HaveOccurred())
+		Expect(c.AddOverride(`[\\]`, "override-slash-only")).NotTo(HaveOccurred())
+		Expect(c.AddOverride(`[a\[0\]][1]`, "override-one")).NotTo(HaveOccurred())
+		Expect(c.InitConfig()).NotTo(HaveOccurred())
+
+		Expect(c.GetConfigValue("regions.east")).To(Equal("plain-east"))
+		Expect(c.GetConfigValue(`regions.[\[east\]]`)).To(Equal("override-bracket-east"))
+		Expect(c.GetConfigValue(`[a\[b\]].host`)).To(Equal("override-host"))
+		Expect(c.GetConfigValue(`[a\[b\]].port`)).To(Equal("9090"))
+		Expect(c.GetConfigValue("copied.host")).To(Equal("default-host"))
+		Expect(c.GetConfigValue("copied.port")).To(Equal("8080"))
+		Expect(c.GetConfigValue(`[a\]b]`)).To(Equal("override-right"))
+		Expect(c.GetConfigValue(`[a\[b]`)).To(Equal("override-left"))
+		Expect(c.GetConfigValue(`[a\\b]`)).To(Equal("override-slash"))
+		Expect(c.GetConfigValue(`[a\\\]b]`)).To(Equal("override-slash-right"))
+		Expect(c.GetConfigValue(`[\[]`)).To(Equal("override-open"))
+		Expect(c.GetConfigValue(`[\]]`)).To(Equal("override-close"))
+		Expect(c.GetConfigValue(`[\\]`)).To(Equal("override-slash-only"))
+		Expect(c.GetConfigValue(`[a\[0\]][0]`)).To(Equal("zero"))
+		Expect(c.GetConfigValue(`[a\[0\]][1]`)).To(Equal("override-one"))
+
+		sub, err := c.GetMapSubConfig(`[a\[b\]]`)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(sub.GetConfigValue("host")).To(Equal("override-host"))
+		Expect(sub.GetConfigValue("port")).To(Equal("9090"))
+
+		sliceSub, err := c.GetSubConfig(`[a\[0\]]`)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(sliceSub.IsWrappedSlice()).To(BeTrue())
+		Expect(sliceSub.GetConfigValue(`[a\[0\]][1]`)).To(Equal("override-one"))
+
+		type RegionMap struct {
+			regions map[string]string
+		}
+		target := &RegionMap{}
+		Expect(c.Unmarshal(target)).NotTo(HaveOccurred())
+		Expect(target.regions["east"]).To(Equal("plain-east"))
+		Expect(target.regions["[east]"]).To(Equal("override-bracket-east"))
+
+		// childMapSubConfig formats error components canonically when a mapped key contains brackets.
+		type BracketedNested struct {
+			Section struct {
+				Host string
+			} `config:"a[b]"`
+		}
+		cBadNested := config.NewConfigFor(map[string]any{
+			"a[b]": []any{"not-a-map"},
+		})
+		Expect(cBadNested.InitConfig()).NotTo(HaveOccurred())
+		nestedErr := cBadNested.UnmarshalExported(&BracketedNested{})
+		Expect(nestedErr).To(HaveOccurred())
+		Expect(nestedErr.Name()).To(Equal("InvalidTypeKeyError"))
+		nestedAttrs := core.UnprotectValue(reflect.ValueOf(nestedErr).Elem().FieldByName("DefaultError").Elem().FieldByName("attributes")).Interface()
+		Expect(nestedAttrs).To(Equal([]any{"key", "a[b]", "components", `[a\[b\]]`}))
 	})
 
 	It("preserves literal brackets in raw map keys and distinguishes leading-zero keys while canonicalizing [+1] slice indices", func() {

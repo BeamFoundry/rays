@@ -116,7 +116,7 @@ func (this *configUnmarshaler) childForMap(key string, m map[string]any) *config
 // childMapSubConfig extracts a nested map section for literal key, rejecting slices and scalars.
 func (this *configUnmarshaler) childMapSubConfig(key string) (*configUnmarshaler, Error) {
 	segments := []string{key}
-	fullKey := "[" + key + "]"
+	fullKey := formatBracketSegment(key)
 	sliceIndices := map[int]int{}
 	subMap, wrappedSlice, err := getMapValue(this.store.activeConfig().Map(), segments, fullKey, 0, sliceIndices)
 	if err != nil {
