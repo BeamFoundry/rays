@@ -610,6 +610,129 @@ var _ = Describe("PropertiesConfigFSLoader and Layer Precedence", func() {
 		Expect(badErr.Name()).To(Equal("InvalidPathError"))
 	})
 
+	It("supports escaped literal brackets and backslashes in .properties keys while rejecting malformed unescaped brackets", func() {
+		raw := strings.Join([]string{
+			`a\[b\] = both`,
+			`a\]b = right`,
+			`a\[b = left`,
+			`\[east\] = wrapped`,
+			`\[ = open`,
+			`\] = close`,
+			`u\u005Bk\u005D = unicode-brackets`,
+			`a\\b = backslash`,
+			`\\ = slash-only`,
+			`a\\\[b\] = slash-and-brackets`,
+			`a\\[0] = slash-slice`,
+			`a\[0\][1].name = bracket-slice-nested`,
+			`a\.b\[c\][0] = dot-and-bracket-slice`,
+			`[in\[br\]] = inside-brackets`,
+			`[in\\br] = inside-slash`,
+			`[\[] = explicit-open`,
+			`[\]] = explicit-close`,
+			`[\\] = explicit-slash`,
+		}, "\n")
+
+		fsys := fstest.MapFS{
+			"app.properties": &fstest.MapFile{Data: []byte(raw)},
+		}
+
+		var parsed []core.KeyValueEntry[string, string]
+		loader := &config.PropertiesConfigFSLoader{}
+		Expect(loader.ParseKeyValueFilesystem(fsys, func(entries []core.KeyValueEntry[string, string], _ string) lang.Error {
+			parsed = entries
+			return nil
+		})).NotTo(HaveOccurred())
+
+		gotKeys := make([]string, 0, len(parsed))
+		for _, e := range parsed {
+			gotKeys = append(gotKeys, e.Key())
+		}
+		Expect(gotKeys).To(Equal([]string{
+			`[a\[b\]]`,
+			`[a\]b]`,
+			`[a\[b]`,
+			`[\[east\]]`,
+			`[\[]`,
+			`[\]]`,
+			`[u\[k\]]`,
+			`[a\\b]`,
+			`[\\]`,
+			`[a\\\[b\]]`,
+			`[a\\][0]`,
+			`[a\[0\]][1].name`,
+			`[a.b\[c\]][0]`,
+			`[in\[br\]]`,
+			`[in\\br]`,
+			`[\[]`,
+			`[\]]`,
+			`[\\]`,
+		}))
+
+		c := config.NewConfig()
+		Expect(c.AddConfigFS(fsys)).NotTo(HaveOccurred())
+		Expect(c.InitConfig()).NotTo(HaveOccurred())
+
+		Expect(c.GetConfigValue(`[a\[b\]]`)).To(Equal("both"))
+		Expect(c.GetConfigValue(`[a\]b]`)).To(Equal("right"))
+		Expect(c.GetConfigValue(`[a\[b]`)).To(Equal("left"))
+		Expect(c.GetConfigValue(`[\[east\]]`)).To(Equal("wrapped"))
+		Expect(c.GetConfigValue(`[\[]`)).To(Equal("explicit-open"))
+		Expect(c.GetConfigValue(`[\]]`)).To(Equal("explicit-close"))
+		Expect(c.GetConfigValue(`[u\[k\]]`)).To(Equal("unicode-brackets"))
+		Expect(c.GetConfigValue(`[a\\b]`)).To(Equal("backslash"))
+		Expect(c.GetConfigValue(`[\\]`)).To(Equal("explicit-slash"))
+		Expect(c.GetConfigValue(`[a\\\[b\]]`)).To(Equal("slash-and-brackets"))
+		Expect(c.GetConfigValue(`[a\\][0]`)).To(Equal("slash-slice"))
+		Expect(c.GetConfigValue(`[a\[0\]][1].name`)).To(Equal("bracket-slice-nested"))
+		Expect(c.GetConfigValue(`[a.b\[c\]][0]`)).To(Equal("dot-and-bracket-slice"))
+		Expect(c.GetConfigValue(`[in\[br\]]`)).To(Equal("inside-brackets"))
+		Expect(c.GetConfigValue(`[in\\br]`)).To(Equal("inside-slash"))
+
+		sub, err := c.GetSubConfig(`[a\[0\]][1]`)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(sub.GetConfigValue("name")).To(Equal("bracket-slice-nested"))
+
+		// Case-insensitive in-place override of YAML key containing brackets + AddOverride precedence
+		cMerge := config.NewConfig()
+		Expect(cMerge.AddConfigFS(fstest.MapFS{
+			"app.yaml": &fstest.MapFile{
+				Data: []byte("\"A[B]\":\n  Val: from-yaml\n  Other: keep\n"),
+			},
+			"app.properties": &fstest.MapFile{
+				Data: []byte("a\\[b\\].val = from-props\n"),
+			},
+		})).NotTo(HaveOccurred())
+		Expect(cMerge.AddOverride(`[a\[b\]].other`, "from-override")).NotTo(HaveOccurred())
+		Expect(cMerge.InitConfig()).NotTo(HaveOccurred())
+		Expect(cMerge.GetConfigValue(`[A\[B\]].Val`)).To(Equal("from-props"))
+		Expect(cMerge.GetConfigValue(`[A\[B\]].Other`)).To(Equal("from-override"))
+		_, dupErr := cMerge.GetConfigValue(`[a\[b\]].val`)
+		Expect(dupErr).To(HaveOccurred())
+
+		// Malformed unescaped brackets remain rejected with InvalidPathError
+		malformed := []string{
+			"port]=8080\n",
+			"a-b]=1\n",
+			`a\[b]=1` + "\n",
+			`a]\[b=1` + "\n",
+			"]a-b=1\n",
+			"[a[b]]=1\n",
+			"[unclosed=1\n",
+			"books[foo]=x\n",
+			"books[a[0]]=x\n",
+			`books[\[0\]]=x` + "\n",
+		}
+		for _, body := range malformed {
+			cBad := config.NewConfig()
+			Expect(cBad.AddConfigFS(fstest.MapFS{
+				"app.properties": &fstest.MapFile{Data: []byte(body)},
+			})).NotTo(HaveOccurred())
+			badErr := cBad.InitConfig()
+			Expect(badErr).To(HaveOccurred(), body)
+			Expect(badErr.Name()).To(Equal("InvalidPathError"), body)
+		}
+	})
+
 	It("handles large flat .properties maps efficiently with O(N) case-fold indexing", func() {
 		var b bytes.Buffer
 		for i := range 2000 {

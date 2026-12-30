@@ -2,6 +2,8 @@ package container_test
 
 import (
 	"reflect"
+	"strings"
+	"testing/fstest"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -499,5 +501,39 @@ var _ = Describe("Container Tag Binding & Placeholder Integration", func() {
 		AddBeamFor(&BlankPlaceholderHavingValueBeam{})
 		Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
 		Expect(GetContainer().FindBeams(reflect.TypeFor[*BlankPlaceholderHavingValueBeam]())).To(HaveLen(1))
+	})
+
+	It("resolves escaped bracketed keys from .properties files in @ tag placeholders and direct config objects", func() {
+		fsys := fstest.MapFS{
+			"app.properties": &fstest.MapFile{
+				Data: []byte(strings.Join([]string{
+					`a\[b\]\:c = from-props`,
+					`a\\b = slash-val`,
+					`a\[b\].cache.name = users`,
+					`a\[b\].cache.ttl = 3m`,
+				}, "\n")),
+			},
+		}
+		Expect(GetContainer().AddConfigFS(fsys)).NotTo(HaveOccurred())
+		Expect(GetContainer().Initialize()).NotTo(HaveOccurred())
+
+		type bracketedHost struct {
+			RepoCacheable `@:"${[a\\[b\\]].cache}"`
+			Evict         func() `@:"Evict{Key=${[a\\[b\\]:c]:fb}-${[a\\\\b]:fb}-${[missing\\]k:c]:def:val}}"`
+		}
+
+		var structSpec RepoCacheableSpec
+		present, err := DefaultTypeCache.BindAnnotation[RepoCacheable](reflect.TypeFor[*bracketedHost](), &structSpec)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(present).To(BeTrue())
+		Expect(structSpec.Name).To(Equal("users"))
+		Expect(structSpec.TTL).To(Equal(3 * time.Minute))
+
+		f, _ := reflect.TypeFor[bracketedHost]().FieldByName("Evict")
+		var evictSpec RepoEvictSpec
+		present, err = DefaultTypeCache.BindMember(&f, "Evict", &evictSpec)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(present).To(BeTrue())
+		Expect(evictSpec.Key).To(Equal("from-props-slash-val-def:val"))
 	})
 })

@@ -17,8 +17,9 @@ const utf8BOM = "\xEF\xBB\xBF"
 // parseProperties parses UTF-8 Java .properties content into ordered Entry[string, string] items.
 // Supports # and ! comments, = / : / whitespace key-value separators, trailing backslash line
 // continuations, standard Java escapes (\t, \n, \r, \f, \\, \=, \:, \ , \uXXXX), and canonicalizes
-// escaped-dot (\.) key segments into bracketed Rays path syntax ([...]). Values are kept verbatim
-// with no parse-time ${...} interpolation.
+// non-word and Java-escaped key segments (including escaped literal brackets \[ and \] and
+// backslashes \\) into bracketed Rays path syntax ([...]). Values are kept verbatim with no
+// parse-time ${...} interpolation.
 func parseProperties(data []byte) ([]KeyValueEntry[string, string], error) {
 	text := strings.TrimPrefix(string(data), utf8BOM)
 	lines := joinLogicalLines(text)
@@ -180,7 +181,7 @@ func parsePropertyLine(line string) (KeyValueEntry[string, string], error) {
 			if !inBracket && !isWordRune(decoded) {
 				curNeedsBracket = true
 			}
-			curSeg.WriteRune(decoded)
+			writeBracketEscapedRune(&curSeg, decoded)
 			i = nextIdx
 			continue
 		}
