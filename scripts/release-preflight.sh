@@ -318,17 +318,22 @@ find_unsynced_merges() {
 
 # Discover tracked root go.mod and any sub-module go.mod files under pkg/
 # at the given commit SHA (skipping docs/go.mod and testdata/ fixtures).
+# Emits NUL-delimited raw pathnames (unaffected by core.quotePath).
 discover_gomod_files() {
 	local sha="$1"
-	local files
-	files="$(git ls-tree -r --name-only "$sha")" || {
+	local tree_list="$TMP_DIR/tree.nul"
+	local path
+	git ls-tree -r -z --name-only "$sha" > "$tree_list" || {
 		echo "ERROR: Could not list tracked files at '${sha:0:7}'." >&2
 		return 1
 	}
-	printf '%s\n' "$files" | awk '
-		$0 == "go.mod" { print; next }
-		$0 ~ /^pkg\/(.+\/)?go\.mod$/ && $0 !~ /(^|\/)testdata\// { print }
-	' | LC_ALL=C sort
+	while IFS= read -r -d '' path; do
+		if [[ "$path" == "go.mod" ]]; then
+			printf '%s\0' "$path"
+		elif [[ ( "$path" == "pkg/go.mod" || ( "$path" == pkg/* && "$path" == */go.mod ) ) && "$path" != testdata/* && "$path" != */testdata/* ]]; then
+			printf '%s\0' "$path"
+		fi
+	done < "$tree_list"
 }
 
 # Compare require versions in <main_sha>:<mod_file> vs <head_sha>:<mod_file>.
@@ -340,11 +345,10 @@ check_gomod_regressions() {
 	local head_sha="$2"
 	local mod_file="${3:-go.mod}"
 	local main_label="${4:-$main_sha}"
-	local slug="${mod_file//\//_}"
-	local main_mod="$TMP_DIR/main.${slug}"
-	local head_mod="$TMP_DIR/head.${slug}"
-	local main_printed="$TMP_DIR/main.${slug}.printed"
-	local head_printed="$TMP_DIR/head.${slug}.printed"
+	local main_mod="$TMP_DIR/main.go.mod"
+	local head_mod="$TMP_DIR/head.go.mod"
+	local main_printed="$TMP_DIR/main.printed"
+	local head_printed="$TMP_DIR/head.printed"
 
 	if ! git cat-file -e "${main_sha}:${mod_file}" 2>/dev/null; then
 		return 0
@@ -369,7 +373,7 @@ check_gomod_regressions() {
 	}
 
 	local awk_rc=0
-	awk '
+	MAIN_LABEL="$main_label" MOD_FILE="$mod_file" awk '
 		function parse_reqs(file, arr,    line, in_req, mod, ver) {
 			in_req = 0
 			while ((getline line < file) > 0) {
@@ -448,18 +452,20 @@ check_gomod_regressions() {
 			return 0
 		}
 		BEGIN {
+			main_label = ENVIRON["MAIN_LABEL"]
+			mod_file = ENVIRON["MOD_FILE"]
 			parse_reqs(ARGV[1], main_req)
 			parse_reqs(ARGV[2], head_req)
 			regressions = 0
 			for (mod in main_req) {
 				if ((mod in head_req) && cmp_semver(main_req[mod], head_req[mod]) > 0) {
-					printf "  [%s] %s: next has %s, %s has %s\n", ARGV[4], mod, head_req[mod], ARGV[3], main_req[mod]
+					printf "  [%s] %s: next has %s, %s has %s\n", mod_file, mod, head_req[mod], main_label, main_req[mod]
 					regressions++
 				}
 			}
 			exit (regressions > 0 ? 1 : 0)
 		}
-	' "$main_printed" "$head_printed" "$main_label" "$mod_file" || awk_rc=$?
+	' "$main_printed" "$head_printed" || awk_rc=$?
 	return "$awk_rc"
 }
 
@@ -478,9 +484,8 @@ check_gomod_regressions() {
 check_gomod_dev_versions() {
 	local head_sha="$1"
 	local mod_file="${2:-go.mod}"
-	local slug="${mod_file//\//_}"
-	local head_mod="$TMP_DIR/dev.${slug}"
-	local head_printed="$TMP_DIR/dev.${slug}.printed"
+	local head_mod="$TMP_DIR/dev.go.mod"
+	local head_printed="$TMP_DIR/dev.printed"
 
 	git show "${head_sha}:${mod_file}" > "$head_mod" || {
 		echo "ERROR: Could not read '${head_sha:0:7}:${mod_file}'." >&2
@@ -493,7 +498,7 @@ check_gomod_dev_versions() {
 	}
 
 	local awk_rc=0
-	awk '
+	MOD_FILE="$mod_file" awk '
 		# Split a go.mod line into code (out[1]) and trailing // comment (out[2]),
 		# ignoring // sequences inside double-quoted or backtick-quoted strings.
 		function split_code_comment(line, out,    i, n, ch, next_ch, in_dq, in_bq, esc, cpos) {
@@ -684,7 +689,7 @@ check_gomod_dev_versions() {
 		}
 
 		BEGIN {
-			mod_file = ARGV[2]
+			mod_file = ENVIRON["MOD_FILE"]
 			file = ARGV[1]
 			in_req = 0
 			in_rep = 0
@@ -736,7 +741,7 @@ check_gomod_dev_versions() {
 			close(file)
 			exit (violations > 0 ? 1 : 0)
 		}
-	' "$head_printed" "$mod_file" || awk_rc=$?
+	' "$head_printed" || awk_rc=$?
 	return "$awk_rc"
 }
 
@@ -808,12 +813,12 @@ if [[ "$LOCAL_SHA" != "$REMOTE_SHA" ]]; then
 fi
 echo "Branch '${EXPECTED_BRANCH}' is clean and matches '${EXPECTED_REF}' (${LOCAL_SHA:0:7})."
 
-discovered_mods="$(discover_gomod_files "$LOCAL_SHA")" || fail "Could not discover go.mod files at ${LOCAL_SHA:0:7}."
+discovered_mods_file="$TMP_DIR/gomod_files.nul"
+discover_gomod_files "$LOCAL_SHA" > "$discovered_mods_file" || fail "Could not discover go.mod files at ${LOCAL_SHA:0:7}."
 GO_MOD_FILES=()
-while IFS= read -r mod_file; do
-	[[ -n "$mod_file" ]] || continue
+while IFS= read -r -d '' mod_file; do
 	GO_MOD_FILES+=("$mod_file")
-done <<< "$discovered_mods"
+done < "$discovered_mods_file"
 if (( ${#GO_MOD_FILES[@]} == 0 )); then
 	fail "No root or pkg/**/go.mod files found at ${LOCAL_SHA:0:7}."
 fi
