@@ -329,6 +329,7 @@ check_gomod_regressions() {
 	local head_sha="$2"
 	local mod_file="${3:-go.mod}"
 	local main_label="${4:-$main_sha}"
+	local head_label="${5:-next}"
 	local main_mod="$TMP_DIR/main.go.mod"
 	local head_mod="$TMP_DIR/head.go.mod"
 	local main_printed="$TMP_DIR/main.printed"
@@ -357,7 +358,7 @@ check_gomod_regressions() {
 	}
 
 	local awk_rc=0
-	MAIN_LABEL="$main_label" MOD_FILE="$mod_file" awk '
+	MAIN_LABEL="$main_label" HEAD_LABEL="$head_label" MOD_FILE="$mod_file" awk '
 		function parse_reqs(file, arr,    line, in_req, mod, ver) {
 			in_req = 0
 			while ((getline line < file) > 0) {
@@ -437,13 +438,14 @@ check_gomod_regressions() {
 		}
 		BEGIN {
 			main_label = ENVIRON["MAIN_LABEL"]
+			head_label = ENVIRON["HEAD_LABEL"]
 			mod_file = ENVIRON["MOD_FILE"]
 			parse_reqs(ARGV[1], main_req)
 			parse_reqs(ARGV[2], head_req)
 			regressions = 0
 			for (mod in main_req) {
 				if ((mod in head_req) && cmp_semver(main_req[mod], head_req[mod]) > 0) {
-					printf "  [%s] %s: next has %s, %s has %s\n", mod_file, mod, head_req[mod], main_label, main_req[mod]
+					printf "  [%s] %s: %s has %s, %s has %s\n", mod_file, mod, head_label, head_req[mod], main_label, main_req[mod]
 					regressions++
 				}
 			}

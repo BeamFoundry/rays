@@ -298,7 +298,10 @@ if [[ -z "$RELEASE_BRANCH" ]]; then
 	RELEASE_BRANCH="$(derive_release_branch "$NEXT_START_SHA")"
 fi
 
-if ! git check-ref-format --branch "$RELEASE_BRANCH" >/dev/null 2>&1; then
+# Validate the literal branch name (without `--branch`, which expands `@{-1}`
+# checkout-history shortcuts) and reject leading '-', 'HEAD', and '@'.
+if [[ -z "$RELEASE_BRANCH" || "$RELEASE_BRANCH" == -* || "$RELEASE_BRANCH" == "HEAD" || "$RELEASE_BRANCH" == "@" ]] || \
+	! git check-ref-format "refs/heads/${RELEASE_BRANCH}" >/dev/null 2>&1; then
 	fail "Invalid RELEASE_BRANCH name: '${RELEASE_BRANCH}'."
 fi
 if [[ "$RELEASE_BRANCH" == "$MAIN_BRANCH" || "$RELEASE_BRANCH" == "$NEXT_BRANCH" ]]; then
@@ -392,6 +395,24 @@ fi
 
 diff_paths_file="$TMP_DIR/actual_diffs.nul"
 git diff --name-only -z "$NEXT_START_SHA" "$PREPARED_SHA" > "$diff_paths_file"
+
+# Guard against go.mod dependency regressions vs origin/next even if a
+# chore(main): release commit touched go.mod and placed it in the allowed list.
+post_regressions=""
+for mod_file in "${GO_MOD_FILES[@]}"; do
+	reg_status=0
+	regressions="$(check_gomod_regressions "$NEXT_START_SHA" "$PREPARED_SHA" "$mod_file" "$NEXT_REF" "$RELEASE_BRANCH")" || reg_status=$?
+	if [[ "$reg_status" -eq 1 ]]; then
+		post_regressions+="${regressions}"$'\n'
+	elif [[ "$reg_status" -ne 0 ]]; then
+		fail "Could not compare ${mod_file} on '${RELEASE_BRANCH}' against ${NEXT_REF} (${NEXT_START_SHA:0:7})."
+	fi
+done
+if [[ -n "$post_regressions" ]]; then
+	echo "Prepared branch '${RELEASE_BRANCH}' has go.mod versions older than ${NEXT_REF} (${NEXT_START_SHA:0:7}):" >&2
+	printf '%s' "$post_regressions" >&2
+	fail "Inspect '${RELEASE_BRANCH}' or remove it with 'git checkout $(shell_quote "$START_REF_DISPLAY") && git branch -D $(shell_quote "$RELEASE_BRANCH")'."
+fi
 
 expected_diffs=()
 unexpected_diffs=()
