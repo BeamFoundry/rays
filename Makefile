@@ -111,7 +111,7 @@ prerelease: ## Preflight checks before cutting an RC on next (branch sync, go.mo
 	@MAKE_BIN="$(MAKE_CMD)" GO="$(GO)" ./scripts/release-preflight.sh prerelease
 
 .PHONY: release
-release: ## Preflight checks before cutting a stable release on main (branch state, gates, build, vulncheck)
+release: ## Preflight checks before cutting a stable release on main (branch state, go.mod dev-version check, gates, build, vulncheck)
 	@MAKE_BIN="$(MAKE_CMD)" GO="$(GO)" ./scripts/release-preflight.sh release
 
 ##@ Informative (Non-Gating)

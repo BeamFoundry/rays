@@ -879,8 +879,8 @@ the initial fetch and live tip re-checks and labels the pass as cached-refs only
 
 | Target | Command / Dependencies | Purpose |
 | :--- | :--- | :--- |
-| `make prerelease` | `scripts/release-preflight.sh prerelease` | Preflight before cutting an RC on `next`: enforces clean `next` == `origin/next`, verifies all non-release `origin/main` commits (`git cherry` + `-x` trailers) and `go.mod` updates are synced, runs `check`, `build-check`, and `vulncheck`, and reports `deps-outdated` + commits since the last tag |
-| `make release` | `scripts/release-preflight.sh release` | Preflight before cutting a stable release on `main`: enforces clean `main` == `origin/main`, runs `check`, `build-check`, and `vulncheck`, and prints `deps-outdated`, a `main` ↔ `next` sync summary, and commits since the last tag |
+| `make prerelease` | `scripts/release-preflight.sh prerelease` | Preflight before cutting an RC on `next`: enforces clean `next` == `origin/next`, verifies all non-release `origin/main` commits (`git cherry` + `-x` trailers, including octopus merges) and root/`pkg/**/go.mod` updates are synced, runs `check`, `build-check`, and `vulncheck`, and reports `deps-outdated` + commits since the last root release tag |
+| `make release` | `scripts/release-preflight.sh release` | Preflight before cutting a stable release on `main`: enforces clean `main` == `origin/main`, checks root and `pkg/**/go.mod` (skipping `docs/go.mod` and `testdata/`) for disallowed development versions (SemVer prereleases in direct/indirect `require`s, direct pseudo-versions, and local-path or prerelease/pseudo-version `replace`s unless marked with exact `// x-release-please-version`), runs `check`, `build-check`, and `vulncheck`, and prints `deps-outdated`, a `main` ↔ `next` sync summary, and commits since the last root release tag |
 
 #### Informative (Non-Gating)
 
