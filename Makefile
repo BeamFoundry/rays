@@ -18,7 +18,7 @@ MAKE_CMD            := $(MAKE)
 .PHONY: help
 help: ## Display this categorized help message
 	@awk 'BEGIN {FS = ":.*## "; printf "\nUsage:\n  make \033[36m<target>\033[0m\n"} \
-		/^[a-zA-Z0-9_-]+:.*## / { printf "  \033[36m%-15s\033[0m %s\n", $$1, $$2 } \
+		/^[a-zA-Z0-9_-]+:.*## / { printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2 } \
 		/^##@/ { printf "\n\033[1m%s\033[0m\n", substr($$0, 5) }' $(MAKEFILE_LIST)
 
 .PHONY: all
@@ -113,6 +113,12 @@ prerelease: ## Preflight checks before cutting an RC on next (branch sync, go.mo
 .PHONY: release
 release: ## Preflight checks before cutting a stable release on main (branch state, go.mod dev-version check, gates, build, vulncheck)
 	@MAKE_BIN="$(MAKE_CMD)" GO="$(GO)" ./scripts/release-preflight.sh release
+
+##@ Release Promotion (Mutating)
+
+.PHONY: prepare-release
+prepare-release: ## Create a branch from next rebased linearly onto main (RELEASE_BRANCH, DROP_NEXT_RELEASES=1, RUN_CHECKS=1)
+	@MAKE_BIN="$(MAKE_CMD)" GO="$(GO)" ./scripts/prepare-release.sh
 
 ##@ Informative (Non-Gating)
 
