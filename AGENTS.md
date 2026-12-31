@@ -836,7 +836,8 @@ This repository uses a self-documenting `Makefile` (`.DEFAULT_GOAL := help`, `.N
 
 Tool binaries, Ginkgo test flags, vulnerability scanner version/command, and the coverage output filename can be
 overridden via Make variables (`GO`, `GOLANGCI_LINT`, `GINKGO`, `GINKGO_FLAGS`, `GOVULNCHECK_VERSION`, `GOVULNCHECK`,
-`COVERPROFILE`). Release preflight targets also accept `RELEASE_NO_FETCH=1` and `SKIP_VULNCHECK=1`.
+`COVERPROFILE`). Release preflight targets also accept `RELEASE_NO_FETCH=1` and `SKIP_VULNCHECK=1`; `make prepare-release`
+accepts `RELEASE_BRANCH`, `DROP_NEXT_RELEASES=1`, `RUN_CHECKS=1`, and `RELEASE_NO_FETCH=1`.
 
 ### Target Categories
 
@@ -871,16 +872,27 @@ verification, and strict checks:
 
 #### Release Preflight (Read-Only)
 
-Backed by `scripts/release-preflight.sh` (runs with `export GOWORK=off` so every gate evaluates the standalone `go.mod`
-module graph); never mutates tracked files, `go.mod`, or Git history. These are local maintainer preflights—they
-re-verify `HEAD`, clean tree, and live remote tips at completion (unless `RELEASE_NO_FETCH=1` is set, which skips both
-the initial fetch and live tip re-checks and labels the pass as cached-refs only), but are not enforced automatically by
-`release-please` on GitHub. `make prerelease` also requires a non-shallow clone (`git fetch --unshallow`):
+Backed by `scripts/release-preflight.sh` (sharing read-only Git/`go.mod` helpers in `scripts/release-lib.sh`, running
+with `export GOWORK=off` so every gate evaluates the standalone `go.mod` module graph); never mutates tracked files,
+`go.mod`, or Git history. These are local maintainer preflights—they re-verify `HEAD`, clean tree, and live remote tips
+at completion (unless `RELEASE_NO_FETCH=1` is set, which skips both the initial fetch and live tip re-checks and labels
+the pass as cached-refs only), but are not enforced automatically by `release-please` on GitHub. `make prerelease` also
+requires a non-shallow clone (`git fetch --unshallow`):
 
 | Target | Command / Dependencies | Purpose |
 | :--- | :--- | :--- |
 | `make prerelease` | `scripts/release-preflight.sh prerelease` | Preflight before cutting an RC on `next`: enforces clean `next` == `origin/next`, verifies all non-release `origin/main` commits (`git cherry` + `-x` trailers, including octopus merges) are synced and that `require` versions present in both `origin/main` and `next` have not regressed across root and `pkg/**/go.mod` (skipping `docs/go.mod` and `testdata/`), runs `check`, `build-check`, and `vulncheck`, and reports `deps-outdated` + commits since the last root release tag |
 | `make release` | `scripts/release-preflight.sh release` | Preflight before cutting a stable release on `main`: enforces clean `main` == `origin/main`, checks root and `pkg/**/go.mod` (skipping `docs/go.mod` and `testdata/`) for disallowed development entries — SemVer prereleases in direct/indirect `require` directives, direct pseudo-versions (indirect pure Go pseudo-versions such as `v0.0.0-YYYYMMDDHHMMSS-<hash>` are allowed), and local-path or prerelease/pseudo-version `replace` directives — failing unless an entry (`require` or `replace`) carries the exact trailing comment `// x-release-please-version`, runs `check`, `build-check`, and `vulncheck`, and prints `deps-outdated`, a `main` ↔ `next` sync summary, and commits since the last root release tag |
+
+#### Release Promotion (Mutating)
+
+Backed by `scripts/prepare-release.sh` (sharing read-only audit helpers in `scripts/release-lib.sh`, running with
+`export GOWORK=off`); creates and rebases a new local promotion branch without modifying `main`, `next`, or pushing to
+`origin`:
+
+| Target | Command / Dependencies | Purpose |
+| :--- | :--- | :--- |
+| `make prepare-release` | `scripts/prepare-release.sh` | Prepare a linear promotion branch from `origin/next` rebased onto `origin/main`: verifies clean tree, non-shallow history, local/remote parity for `main` and `next`, full `origin/main` → `origin/next` sync, and clean `go.mod` (no regressions vs. `origin/main`, no disallowed dev versions/local replaces); creates `RELEASE_BRANCH` (auto-derived as `release/vX.Y.Z` from `.release-please-next-manifest.json` when prerelease, else `release/prepare-main`) from `origin/next`, rebases linearly onto `origin/main` with `--no-update-refs` (keeping `chore(next): release ...` commits by default, or dropping them with `DROP_NEXT_RELEASES=1`), verifies tree equivalence against `origin/next` (allowing only `main`-release paths and, when dropping, `.release-please-next-manifest.json`), optionally runs `check` + `build-check` with `RUN_CHECKS=1`, and prints fast-forward/push/`make release` next steps |
 
 #### Informative (Non-Gating)
 
@@ -908,8 +920,13 @@ Diagnostic and reporting targets excluded from `pre-commit`, `check`, and `valid
 - **Syncing `main` → `next`**: Always cherry-pick hotfixes and Dependabot commits from `main` onto `next` with
   `git cherry-pick -x <sha>` (never rebase `next` across published `vX.Y.Z-rc.N` tags). The `-x` trailer allows
   `make prerelease` to recognize synced commits even after `go.mod`/`go.sum` conflict resolution.
-- **Promoting `next` → `main`**: Keep history linear and skip `chore(next): release ...` commits so `release-please` on
-  `main` computes a clean stable release from `.release-please-manifest.json`.
+- **Promoting `next` → `main`**: Run `make prepare-release` (from `next` or any clean branch) to create a local
+  promotion branch (`release/vX.Y.Z` by default) from `origin/next` rebased linearly onto `origin/main`. By default,
+  `chore(next): release ...` commits are kept so `.release-please-next-manifest.json` and `git cherry main next` stay
+  aligned (`release-please` on `main` hides `chore` from `CHANGELOG.md` and keeps `vX.Y.Z-rc.N` tags on `next`); pass
+  `DROP_NEXT_RELEASES=1` if you ever want to omit them. Review and verify (`make check && make build-check`, or pass
+  `RUN_CHECKS=1`), then fast-forward local `main` (`git checkout main && git merge --ff-only <branch> && git push origin main`),
+  run `make release` before merging the `release-please` PR on GitHub, and delete the temporary promotion branch.
 - **Before releasing**: Run `make prerelease` on `next` before cutting an RC, and `make release` on `main` before
   merging a stable `release-please` PR.
 
