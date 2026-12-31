@@ -646,7 +646,7 @@ check_gomod_dev_versions() {
 		function check_require_entry(mod, ver, comment, mod_file,    is_exempt, is_indirect, reason) {
 			is_exempt = (comment == "// x-release-please-version")
 			if (is_exempt) return
-			is_indirect = (comment ~ /^\/\/[[:space:]]*indirect($|;)/)
+			is_indirect = (comment ~ /^\/\/[[:space:]]*indirect($|;[[:space:]]+[^[:space:]])/)
 			reason = classify_dev_version(ver, is_indirect)
 			if (reason != "") {
 				if (is_indirect) {
